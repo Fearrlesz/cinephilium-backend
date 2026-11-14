@@ -42,6 +42,25 @@ function hasFullPayload(body = {}) {
 }
 
 /**
+ * Апсерт оценки с защитой от гонки на уникальном индексе {userId, filmId}.
+ *
+ * DECISION: C-3/upsert — два параллельных upsert'а одного ключа дают E11000.
+ * Вместо 500 повторяем тот же апдейт без upsert: документ уже создан соседним
+ * запросом, и мы просто обновляем его. `includeResultMetadata` нужен, чтобы
+ * отличить вставку от обновления и не начислить баллы дважды.
+ */
+async function upsertRating(filter, update, options = {}) {
+  try {
+    return await Rating.findOneAndUpdate(filter, update, { upsert: true, ...options });
+  } catch (error) {
+    if (error && error.code === 11000) {
+      return Rating.findOneAndUpdate(filter, update, { ...options, upsert: false });
+    }
+    throw error;
+  }
+}
+
+/**
  * Атомарно занимает слот vibe-оценки в скользящем окне пользователя.
  * Одна pipeline-операция: отфильтровать старые отметки, проверить размер,
  * добавить новую. Mongo сериализует обновления одного документа, поэтому
@@ -191,8 +210,13 @@ router.post('/', writeLimiter, ratingLimiter, authenticate, asyncHandler(async (
         );
       }
 
-      const rating = await Rating.findOneAndUpdate(
-        { userId: req.userId, filmId },
+      // DECISION: C-3/transition — «создал ли оценку я» доказывает сам апсерт
+      // (lastErrorObject.updatedExisting), а не предварительное чтение: при
+      // гонке pre-read врёт, и оба запроса начисляли баллы и счётчик.
+      // `completeness: { $ne: 'full' }` не даёт параллельной полной оценке
+      // молча превратиться в vibe и потерять 15 критериев.
+      const write = await upsertRating(
+        { userId: req.userId, filmId, completeness: { $ne: 'full' } },
         {
           $set: {
             completeness: 'vibe',
@@ -206,20 +230,36 @@ router.post('/', writeLimiter, ratingLimiter, authenticate, asyncHandler(async (
           },
           $unset: { scores: 1, blockWeights: 1, genrePreset: 1 }
         },
-        { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+        { new: true, runValidators: true, setDefaultsOnInsert: true, includeResultMetadata: true }
       );
 
-      await incCounter(req.userId, 'vibes', 1);
-      await addPoints(req.userId, req.userId, 'rating', 2, rating._id);
+      const rating = write && write.value;
+      if (!rating) {
+        // Пока занимали слот, соседний запрос поставил полную оценку.
+        throw new AppError(
+          'ALREADY_FULL_RATING',
+          'Полная оценка уже стоит — упростить её нельзя',
+          400
+        );
+      }
 
-      await createEvent('vibe', {
-        userId: req.userId,
-        nickname: req.user?.nickname || 'Пользователь',
-        film: film.title,
-        filmId: film._id,
-        contentId: rating._id,
-        metadata: { vibe, completeness: 'vibe' }
-      });
+      if (write.lastErrorObject?.updatedExisting === false) {
+        const awarded = await addPoints(req.userId, req.userId, 'rating', 2, rating._id);
+        if (awarded) {
+          await incCounter(req.userId, 'vibes', 1);
+          await createEvent('vibe', {
+            userId: req.userId,
+            nickname: req.user?.nickname || 'Пользователь',
+            film: film.title,
+            filmId: film._id,
+            contentId: rating._id,
+            metadata: { vibe, completeness: 'vibe' }
+          });
+        }
+      }
+      // Иначе оценку создал параллельный запрос — он же начислил баллы, счётчик
+      // и событие. Свой слот не возвращаем: лимит — грубая защита, и лишний
+      // «сгоревший» слот дешевле рассинхрона счётчиков.
       // updateAchievements на vibe не вызывается — только на полной оценке.
 
       await linkWatch(rating._id);
@@ -309,77 +349,107 @@ router.post('/', writeLimiter, ratingLimiter, authenticate, asyncHandler(async (
     }
 
     const combinedScore = roundTenth(technicalScore * TECHNICAL_WEIGHT + effectiveVibe * VIBE_WEIGHT);
-    const previousCompleteness = existing ? (existing.completeness || 'full') : null;
     const weight = existing && typeof existing.weight === 'number'
       ? existing.weight
       : trustWeight;
 
-    const rating = await Rating.findOneAndUpdate(
-      { userId: req.userId, filmId },
-      {
-        $set: {
-          completeness: 'full',
-          genrePreset: genrePreset || null,
-          blockWeights: weights,
-          scores,
-          vibe: effectiveVibe,
-          technicalScore,
-          combinedScore,
-          textReview: textReview || '',
-          // Анти-накрутка: вес существующей записи не пересчитываем,
-          // иначе помеченная оценка могла бы «ожиреть» при апдейте.
-          weight,
-          ip: req.ip || ''
-        }
-      },
-      { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true }
+    const fullUpdate = {
+      $set: {
+        completeness: 'full',
+        genrePreset: genrePreset || null,
+        blockWeights: weights,
+        scores,
+        vibe: effectiveVibe,
+        technicalScore,
+        combinedScore,
+        textReview: textReview || '',
+        // Анти-накрутка: вес существующей записи не пересчитываем,
+        // иначе помеченная оценка могла бы «ожиреть» при апдейте.
+        weight,
+        ip: req.ip || ''
+      }
+    };
+
+    // DECISION: C-3/transition — переход состояния доказывает фильтр, а не
+    // предварительное чтение. Апгрейд vibe → full ловится отдельным фильтром
+    // по completeness, поэтому +8 достаётся ровно одному из параллельных
+    // запросов; вставку новой оценки отмечает lastErrorObject.updatedExisting.
+    const upgrade = await Rating.findOneAndUpdate(
+      { userId: req.userId, filmId, completeness: 'vibe' },
+      fullUpdate,
+      { new: true, runValidators: true }
     );
 
-    if (!existing) {
-      await incCounter(req.userId, 'ratings', 1);
+    let rating = upgrade;
+    let inserted = false;
+
+    if (!upgrade) {
+      const write = await upsertRating(
+        { userId: req.userId, filmId },
+        fullUpdate,
+        { new: true, runValidators: true, setDefaultsOnInsert: true, includeResultMetadata: true }
+      );
+      rating = write.value;
+      inserted = write.lastErrorObject?.updatedExisting === false;
+    }
+
+    if (!rating) {
+      throw new AppError('RATING_WRITE_FAILED', 'Не удалось сохранить оценку', 500);
+    }
+
+    if (inserted) {
       const points = req.isAdmin ? 20 : 10;
-      await addPoints(req.userId, req.userId, 'rating', points, rating._id);
+      // Награда — единственный «переключатель» перехода: только тот, кто
+      // вставил Action, двигает счётчик, ленту и достижения.
+      const awarded = await addPoints(req.userId, req.userId, 'rating', points, rating._id);
 
-      await createEvent('rating', {
-        userId: req.userId,
-        nickname: req.user?.nickname || 'Пользователь',
-        film: film.title,
-        filmId: film._id,
-        score: rating.combinedScore,
-        contentId: rating._id,
-        metadata: {
-          technicalScore: rating.technicalScore,
-          combinedScore:  rating.combinedScore,
-          vibe:           rating.vibe
-        }
-      });
+      if (awarded) {
+        await incCounter(req.userId, 'ratings', 1);
 
-      await updateAchievements(req.userId);
-    } else if (previousCompleteness === 'vibe') {
+        await createEvent('rating', {
+          userId: req.userId,
+          nickname: req.user?.nickname || 'Пользователь',
+          film: film.title,
+          filmId: film._id,
+          score: rating.combinedScore,
+          contentId: rating._id,
+          metadata: {
+            technicalScore: rating.technicalScore,
+            combinedScore:  rating.combinedScore,
+            vibe:           rating.vibe
+          }
+        });
+
+        await updateAchievements(req.userId);
+      }
+    } else if (upgrade) {
       // Апгрейд: доплачиваем до 10 (2 уже было за vibe) и пересчитываем достижения.
       // +8 — ровно по спецификации P1; админский множитель остаётся только
       // у новой полной оценки (старый фронт), апгрейд его не получает.
-      await incCounter(req.userId, 'ratings', 1);
-      // Достижения считаем до снятия vibe со счётчика, иначе «Первое впечатление»
-      // никогда не выдастся тем, кто сразу апгрейдится.
-      await updateAchievements(req.userId);
-      await incCounter(req.userId, 'vibes', -1);
-      await addPoints(req.userId, req.userId, 'rating', 8, rating._id);
+      const awarded = await addPoints(req.userId, req.userId, 'rating_upgrade', 8, rating._id);
 
-      await createEvent('rating', {
-        userId: req.userId,
-        nickname: req.user?.nickname || 'Пользователь',
-        film: film.title,
-        filmId: film._id,
-        score: rating.combinedScore,
-        contentId: rating._id,
-        metadata: {
-          technicalScore: rating.technicalScore,
-          combinedScore:  rating.combinedScore,
-          vibe:           rating.vibe,
-          upgradedFrom:   'vibe'
-        }
-      });
+      if (awarded) {
+        await incCounter(req.userId, 'ratings', 1);
+        // Достижения считаем до снятия vibe со счётчика, иначе «Первое впечатление»
+        // никогда не выдастся тем, кто сразу апгрейдится.
+        await updateAchievements(req.userId);
+        await incCounter(req.userId, 'vibes', -1);
+
+        await createEvent('rating', {
+          userId: req.userId,
+          nickname: req.user?.nickname || 'Пользователь',
+          film: film.title,
+          filmId: film._id,
+          score: rating.combinedScore,
+          contentId: rating._id,
+          metadata: {
+            technicalScore: rating.technicalScore,
+            combinedScore:  rating.combinedScore,
+            vibe:           rating.vibe,
+            upgradedFrom:   'vibe'
+          }
+        });
+      }
     }
 
     await linkWatch(rating._id);

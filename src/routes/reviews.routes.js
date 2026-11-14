@@ -1,4 +1,5 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const { body } = require('express-validator');
 const Review  = require('../models/Review');
 const Film    = require('../models/Film');
@@ -221,26 +222,36 @@ router.post('/:id/like', writeLimiter, validateObjectId('id'), authenticate, asy
   if (checkValidation(req, next)) return;
 
   try {
-    const review = await Review.findById(req.params.id);
+    const liker = new mongoose.Types.ObjectId(String(req.userId));
+
+    const review = await Review.findById(req.params.id).select('userId likes');
     if (!review) throw new NotFoundError('Рецензия не найдена');
 
-    if (review.userId.equals(req.userId)) {
+    if (review.userId.equals(liker)) {
       throw new ValidationError('Нельзя лайкать себя');
     }
 
-    if (review.likes.includes(req.userId)) {
+    // DECISION: C-3/like — атомарный $addToSet вместо includes → push → save:
+    // два параллельных лайка не задвоят автора в массиве.
+    const updated = await Review.findOneAndUpdate(
+      { _id: review._id, userId: { $ne: liker }, likes: { $ne: liker } },
+      { $addToSet: { likes: liker } },
+      { new: true }
+    );
+
+    if (!updated) {
       throw new ValidationError('Вы уже лайкнули эту рецензию');
     }
 
-    review.likes.push(req.userId);
-    await review.save();
-
-    await incCounter(review.userId, 'likesReceived', 1);
     const points = req.isAdmin ? 20 : 5;
-    await addPoints(review.userId, req.userId, 'like', points, review._id);
-    await updateAchievements(review.userId);
+    const awarded = await addPoints(review.userId, liker, 'like', points, review._id);
 
-    res.json({ liked: true, likes: review.likes.length });
+    if (awarded) {
+      await incCounter(review.userId, 'likesReceived', 1);
+      await updateAchievements(review.userId);
+    }
+
+    res.json({ liked: true, likes: updated.likes.length });
   } catch (error) {
     throw error;
   }

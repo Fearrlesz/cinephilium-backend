@@ -41,6 +41,16 @@ after(async () => {
 });
 
 function query(value) {
+  if (!value) {
+    // «Ничего не нашлось», но с тем же набором методов, что у Query: роуты
+    // вызывают .select() даже на пустом результате.
+    return {
+      select() { return this; },
+      lean() { return this; },
+      populate() { return this; },
+      then(resolve, reject) { return Promise.resolve(null).then(resolve, reject); }
+    };
+  }
   return Object.assign(value, {
     select() { return this; },
     lean() { return this; },
@@ -117,7 +127,11 @@ test('1. creating a rating increments ratings', async () => {
     ...counterUpdateOverrides(calls),
     [Film, 'findById', async () => film],
     [Rating, 'findOne', async () => null],
-    [Rating, 'findOneAndUpdate', async () => rating]
+    // C-3: апгрейд ловится отдельным фильтром по completeness; вставку
+    // подтверждает updatedExisting === false.
+    [Rating, 'findOneAndUpdate', async filter => filter.completeness === 'vibe'
+      ? null
+      : { value: rating, lastErrorObject: { updatedExisting: false } }]
   ], async () => {
     const response = await request('ratings', { body: { filmId, scores: ratingScores(), vibe: 8 } });
     assert.equal(response.status, 201);
@@ -131,7 +145,9 @@ test('2. updating an upserted rating does not increment ratings', async () => {
     ...counterUpdateOverrides(calls),
     [Film, 'findById', async () => film],
     [Rating, 'findOne', async () => ({ _id: ratingId })],
-    [Rating, 'findOneAndUpdate', async () => ({ _id: ratingId, combinedScore: 80, technicalScore: 80, vibe: 8 })]
+    [Rating, 'findOneAndUpdate', async filter => filter.completeness === 'vibe'
+      ? null
+      : { value: { _id: ratingId, combinedScore: 80, technicalScore: 80, vibe: 8 }, lastErrorObject: { updatedExisting: true } }]
   ], async () => {
     const response = await request('ratings', { body: { filmId, scores: ratingScores(), vibe: 8 } });
     assert.equal(response.status, 201);
@@ -177,11 +193,23 @@ async function testReviewModeration(action, status, expectedDelta) {
   const calls = [];
   const review = { _id: contentId, userId: authorId, filmId, status };
   const route = `admin/reviews/${contentId}/${action}`;
+  const target = action === 'approve' ? 'approved' : 'rejected';
   await withOverrides([
     ...counterUpdateOverrides(calls),
     [User, 'findById', id => query(String(id) === String(userId) ? admin : author)],
     [Review, 'findById', () => query({ ...review })],
-    [Review, 'updateOne', async (_filter, update) => { review.status = update.$set.status; return {}; }]
+    // C-3: статус переводит атомарный findOneAndUpdate; если он уже целевой,
+    // документ не возвращается — перехода не было и начислять нечего.
+    [Review, 'findOneAndUpdate', () => {
+      if (review.status === target) return query(null);
+      const before = { ...review };
+      review.status = target;
+      return query(before);
+    }],
+    [Review, 'exists', async () => ({ _id: contentId })],
+    // Списание награды за одобрение идёт через удаление Action.
+    [Action, 'findOneAndDelete', async () => ({ _id: contentId, points: 30 })],
+    [Event, 'deleteMany', async () => ({ deletedCount: 0 })]
   ], async () => {
     const response = await request(route, { method: 'PUT', token: signAccessToken(userId) });
     assert.equal(response.status, 200);
@@ -221,11 +249,20 @@ test('8. approving and rejecting comments updates commentsApproved only on trans
 async function testCommentModeration(action, status, expectedDelta) {
   const calls = [];
   const comment = { _id: contentId, userId: authorId, filmId, status };
+  const target = action === 'approve' ? 'approved' : 'rejected';
   await withOverrides([
     ...counterUpdateOverrides(calls),
     [User, 'findById', id => query(String(id) === String(userId) ? admin : author)],
     [Comment, 'findById', () => query({ ...comment })],
-    [Comment, 'updateOne', async (_filter, update) => { comment.status = update.$set.status; return {}; }]
+    [Comment, 'findOneAndUpdate', () => {
+      if (comment.status === target) return query(null);
+      const before = { ...comment };
+      comment.status = target;
+      return query(before);
+    }],
+    [Comment, 'exists', async () => ({ _id: contentId })],
+    [Action, 'findOneAndDelete', async () => ({ _id: contentId, points: 2 })],
+    [Event, 'deleteMany', async () => ({ deletedCount: 0 })]
   ], async () => {
     const response = await request(`admin/comments/${contentId}/${action}`, { method: 'PUT', token: signAccessToken(userId) });
     assert.equal(response.status, 200);
@@ -237,10 +274,12 @@ async function testCommentModeration(action, status, expectedDelta) {
 
 test('9. a review like increments likesReceived for its author', async () => {
   const calls = [];
-  const review = { _id: contentId, userId: authorId, likes: [], save: async function save() {} };
+  const review = { _id: contentId, userId: authorId, likes: [] };
   await withOverrides([
     ...counterUpdateOverrides(calls),
-    [Review, 'findById', async () => review]
+    [Review, 'findById', () => query(review)],
+    // C-3: лайк ставится атомарным $addToSet через findOneAndUpdate.
+    [Review, 'findOneAndUpdate', async () => ({ likes: [new mongoose.Types.ObjectId()] })]
   ], async () => {
     const response = await request(`reviews/${contentId}/like`);
     assert.equal(response.status, 200);

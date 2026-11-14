@@ -47,7 +47,27 @@ async function createEvent(type, {
   }
 }
 
-async function updateAchievements(userId) {
+// DECISION: C-3/achievements — раньше это был read-modify-write: два
+// параллельных начисления читали один и тот же массив и второй затирал
+// достижения первого. Теперь массив дополняется атомарно через $addToSet,
+// а «что именно новое» определяется по состоянию документа ДО апдейта,
+// которое возвращает сам findOneAndUpdate. Очередь по userId убирает гонку
+// внутри процесса, чтобы не плодить дубли событий в ленте.
+const achievementQueues = new Map();
+
+function inUserQueue(userId, task) {
+  const key = String(userId);
+  const previous = achievementQueues.get(key) || Promise.resolve();
+  const run = previous.then(task, task);
+  const tail = run.then(() => {}, () => {});
+  achievementQueues.set(key, tail);
+  tail.then(() => {
+    if (achievementQueues.get(key) === tail) achievementQueues.delete(key);
+  });
+  return run;
+}
+
+async function grantAchievements(userId) {
   try {
     const countersUser = await User.findById(userId).select('counters').lean();
     if (!countersUser) return;
@@ -64,20 +84,25 @@ async function updateAchievements(userId) {
       commentsCount
     );
 
-    const user = await User.findById(userId);
-    if (!user) return;
+    if (!allPossible || allPossible.length === 0) return;
 
-    const currentAchievements = user.achievements || [];
+    const before = await User.findOneAndUpdate(
+      { _id: userId },
+      { $addToSet: { achievements: { $each: allPossible } } },
+      { new: false }
+    ).select('achievements nickname');
+
+    if (!before) return;
+
+    const currentAchievements = before.achievements || [];
     const newAchievements = allPossible.filter(a => !currentAchievements.includes(a));
 
     if (newAchievements.length > 0) {
-      const updatedAchievements = [...currentAchievements, ...newAchievements];
-      await User.findByIdAndUpdate(userId, { achievements: updatedAchievements });
-      console.log(`🎮 Пользователь ${user.nickname} получил новые достижения: ${newAchievements.join(', ')}`);
+      console.log(`🎮 Пользователь ${before.nickname} получил новые достижения: ${newAchievements.join(', ')}`);
 
       await createEvent('achievement', {
-        userId: user._id,
-        nickname: user.nickname,
+        userId: before._id,
+        nickname: before.nickname,
         film: 'Новое достижение!',
         metadata: { achievements: newAchievements }
       });
@@ -85,6 +110,11 @@ async function updateAchievements(userId) {
   } catch (error) {
     console.error('❌ Ошибка обновления достижений:', error);
   }
+}
+
+async function updateAchievements(userId) {
+  if (!userId) return;
+  return inUserQueue(userId, () => grantAchievements(userId));
 }
 
 module.exports = { existsById, createEvent, updateAchievements };

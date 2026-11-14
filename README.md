@@ -628,14 +628,16 @@ npm run test:tabs        # только B9, тоже со своей in-memory M
 npm run test:rating-privacy  # только C-1, тоже со своей in-memory MongoDB
 npm run test:poster-cors     # только CORS постеров, Mongo не нужен
 npm run test:rate-limit-ip   # только C-2, Mongo не нужен
+npm run test:concurrency     # только C-3, со своей in-memory MongoDB
 ```
 
-334 теста на `node:test`: 112 в основных файлах (нужен MongoDB на `127.0.0.1:27017`),
+348 тестов на `node:test`: 112 в основных файлах (нужен MongoDB на `127.0.0.1:27017`),
 17 в `vibe-rating.test.js`, 14 в `film-aggregates.test.js`, 15 в `comment-gating.test.js`,
 15 в `review-gating.test.js`, 23 в `watch-diary.test.js`, 25 в `privacy.test.js`,
 17 в `watchlist.test.js`, 19 в `film-likes.test.js`, 23 в `comment-targets.test.js`,
-22 в `profile-tabs.test.js`, 6 в `catalog-filters.test.js` и 5 в `rating-privacy.test.js`
-— эти двенадцать сами поднимают in-memory MongoDB; `poster-cors.test.js` (6) и
+22 в `profile-tabs.test.js`, 6 в `catalog-filters.test.js`, 5 в `rating-privacy.test.js`
+и 14 в `concurrency.test.js`
+— эти тринадцать сами поднимают in-memory MongoDB; `poster-cors.test.js` (6) и
 `rate-limit-ip.test.js` (15) работают вообще без БД.
 У каждого файла своя БД, поэтому параллельный запуск безопасен.
 
@@ -662,6 +664,7 @@ npm run test:rate-limit-ip   # только C-2, Mongo не нужен
 | `tests/rating-privacy.test.js` | 5 |
 | `tests/poster-cors.test.js` | 6 |
 | `tests/rate-limit-ip.test.js` | 15 |
+| `tests/concurrency.test.js` | 14 |
 
 `vibe-rating.test.js` не требует внешней Mongo: `npm run test:vibe`.
 `film-aggregates.test.js` тоже: `npm run test:aggregates` — смешанные оценки, только
@@ -705,6 +708,10 @@ pinnedAchievement (установка/снятие/ACHIEVEMENT_NOT_EARNED/пот
 `cf-connecting-ip`/`x-real-ip` от чужого адреса игнорируются, сети Cloudflare и
 `TRUSTED_PROXY_CIDRS` работают, три интеграционных теста на настоящем
 `express-rate-limit` (ротация cf-заголовков с одного IP даёт 429).
+`concurrency.test.js`: `npm run test:concurrency` — C-3: пять параллельных запросов
+на vibe/full/upgrade, двойное одобрение и отклонение модерации, параллельные лайки,
+гонка `addPoints`/`removePointsByAction`, уникальность `Action` и
+`updateAchievements` — баллы, счётчики и события начисляются ровно один раз.
 
 `auth-invite.test.js` проверяет регистрацию по коду, отзыв/просрочку/повторное использование,
 вход по никнейму, ограничения админских роутов и одноразовую ссылку сброса пароля.

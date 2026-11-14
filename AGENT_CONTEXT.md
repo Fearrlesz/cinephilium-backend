@@ -150,7 +150,7 @@
      /api/users/me/pinned-achievement`; `400 ACHIEVEMENT_NOT_EARNED` для неполученного;
      потерянное достижение читается как `null` с `[WARN]`.
    - Миграция `scripts/add-pinned-achievement.js` — нужна до деплоя.
-   - **334 теста, все зелёные** (см. §8).
+   - **348 тестов, все зелёные** (см. §8).
 
 13. **6.0 — серверные фильтры каталога — реализованы в этой ветке.**
     - `GET /api/films` принимает `q` (экранированный regex по `title`, до 100),
@@ -199,6 +199,26 @@
     - `trust proxy` остаётся `1`: поднимать нельзя, иначе ключ станет клиентским XFF.
     - Тесты: `tests/rate-limit-ip.test.js` — 15/15 (без Mongo), включая интеграцию с
       настоящим `express-rate-limit`: ротация cf-заголовков с одного IP даёт 429.
+
+17. **C-3 — гонки при начислениях — реализована в этой ветке.**
+    - Награда выдаётся только по переходу, который подтверждает сама БД:
+      `Action` с уникальным индексом `{userId, actorId, refId, type}` делает
+      `addPoints` идемпотентным (возвращает `true`/`false`), +8 за апгрейд vibe → full
+      имеет отдельный тип `rating_upgrade`.
+    - Оценки пишутся через `upsertRating()` (`ratings.routes.js`) с
+      `includeResultMetadata`; начисление — только при `updatedExisting === false`,
+      апгрейд — отдельным `findOneAndUpdate({ completeness: 'vibe' })`.
+    - `admin.routes.js`: переход статуса через `findOneAndUpdate({ status: { $ne: ... } })`;
+      повторное одобрение не платит, отклонение одобренного снимает баллы, счётчик
+      и событие (`removePointsByAction` + `Event.deleteMany`).
+    - Лайки — `$addToSet` в одном запросе с условиями «не свой» и «не лайкал»;
+      баллы/счётчик только победителю.
+    - `updateAchievements` — `$addToSet` + очередь на пользователя (`inUserQueue`),
+      события `achievement` только для реально новых.
+    - На существующей базе перед деплоем: `node scripts/dedupe-actions.js`
+      (dry-run; `--apply` чистит дубли и вычитает лишние баллы).
+    - Тесты: `tests/concurrency.test.js` — 14/14 на `mongodb-memory-server`,
+      `Promise.all` по 5 параллельных запросов на каждый сценарий.
 
 > Важно: миграция уже прошла. Не запускай её на проде «на всякий случай». Для проверки
 > достаточно `countDocuments` из §7.
@@ -366,7 +386,9 @@ tests/                 node:test
   **одна** запись на пару (`unique`). `Film.likesCount` — публичный агрегат по
   `weight > 0`; `User.counters.filmLikes` — личный счётчик по всем лайкам. Это разные
   числа, путать нельзя.
-- `Action`: типы `rating`, `review`, `comment`, `like`, `import`, `admin_bonus`.
+- `Action`: типы `rating`, `rating_upgrade`, `review`, `comment`, `like`, `import`,
+  `admin_bonus`; уникальный индекс `{userId, actorId, refId, type}` (C-3) — одно
+  действие на ключ, поэтому повторное начисление отсекает сама БД.
 - `Session`: `tokenHash`, TTL по `expiresAt`.
 
 ---
@@ -446,6 +468,12 @@ tests/                 node:test
 На апгрейде достижения считаются **до** `vibes −1`, иначе `FIRST_VIBE` не выдался бы
 тем, кто сразу апгрейдится.
 
+C-3: каждая строка таблицы выдаётся только по подтверждённому переходу. Vibe и full
+начисляются при `updatedExisting === false` из `findOneAndUpdate` с
+`includeResultMetadata`, апгрейд — отдельным `findOneAndUpdate({ completeness: 'vibe' })`
+и `addPoints(..., 'rating_upgrade', ...)`, поэтому из параллельных запросов платит
+ровно один, а `Action` с уникальным индексом не даст записать награду дважды.
+
 ### Достижения
 
 - `effective = counters.ratings + counters.vibes / 5`.
@@ -484,15 +512,16 @@ mongosh "$MONGODB_URI" --quiet --eval 'db.users.countDocuments({ "counters.vibes
 
 ## 8. Тесты
 
-- Всего **334**: 112 в старых файлах + 17 в `tests/vibe-rating.test.js` (B1)
+- Всего **348**: 112 в старых файлах + 17 в `tests/vibe-rating.test.js` (B1)
   + 14 в `tests/film-aggregates.test.js` (B2) + 15 в `tests/comment-gating.test.js` (B3)
   + 15 в `tests/review-gating.test.js` (B4) + 23 в `tests/watch-diary.test.js` (B5)
   + 25 в `tests/privacy.test.js` (B-PRIVACY) + 17 в `tests/watchlist.test.js` (B6)
   + 19 в `tests/film-likes.test.js` (B7) + 23 в `tests/comment-targets.test.js` (B8)
   + 22 в `tests/profile-tabs.test.js` (B9) + 6 в `tests/catalog-filters.test.js` (6.0)
   + 5 в `tests/rating-privacy.test.js` (C-1) + 6 в `tests/poster-cors.test.js`
-  (CORS постеров) + 15 в `tests/rate-limit-ip.test.js` (C-2).
-- Внешняя Mongo не нужна ни одному файлу ниже: двенадцать поднимают
+  (CORS постеров) + 15 в `tests/rate-limit-ip.test.js` (C-2)
+  + 14 в `tests/concurrency.test.js` (C-3).
+- Внешняя Mongo не нужна ни одному файлу ниже: тринадцать поднимают
   `mongodb-memory-server`, `poster-cors` и `rate-limit-ip` работают вообще без БД:
 
   ```bash
@@ -509,6 +538,7 @@ mongosh "$MONGODB_URI" --quiet --eval 'db.users.countDocuments({ "counters.vibes
   npm run test:rating-privacy # 5/5
   npm run test:poster-cors   # 6/6, Mongo не нужен
   npm run test:rate-limit-ip # 15/15, Mongo не нужен
+  npm run test:concurrency   # 14/14
   ```
 
 - Остальные 112 требуют MongoDB на `127.0.0.1:27017`:
@@ -819,7 +849,7 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 | `scripts/reconcile-film-likes.js` | B7: сверка `Film.likesCount` с `FilmLike` (weight > 0) |
 | `scripts/flag-sybil-accounts.js` | помечает фермы: `trustWeight`, `Rating.weight`, `FilmLike.weight` + пересчёт `likesCount` |
 | `scripts/migrate-comment-target.js` | B8: `targetType: 'film'` + `targetId = filmId` у старых комментариев |
-| `tests/vibe-rating.test.js` | 14 тестов B1 |
+| `tests/vibe-rating.test.js` | 17 тестов B1 |
 | `tests/film-aggregates.test.js` | 14 тестов B2 (in-memory MongoDB) |
 | `tests/comment-gating.test.js` | 15 тестов B3 (in-memory MongoDB) |
 | `tests/review-gating.test.js` | 15 тестов B4 (in-memory MongoDB) |
@@ -828,10 +858,12 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 | `tests/watchlist.test.js` | 17 тестов B6 (in-memory MongoDB) |
 | `tests/film-likes.test.js` | 19 тестов B7 (in-memory MongoDB) |
 | `tests/comment-targets.test.js` | 23 теста B8 (in-memory MongoDB) |
-| `tests/profile-tabs.test.js` | 21 тест B9 (in-memory MongoDB) |
+| `tests/profile-tabs.test.js` | 22 теста B9 (in-memory MongoDB) |
 | `tests/counters.test.js` | `vibes`/`watches`/`watchlist`/`filmLikes` в ожиданиях; мокает `Rating.exists` (B3) |
 | `tests/poster.test.js` | заглушка `Watch.countDocuments`: файл работает без Mongo |
-| `tests/rate-limit-ip.test.js` | 14 тестов C-2: `clientIp()` без Mongo + интеграция с `express-rate-limit` |
+| `tests/rate-limit-ip.test.js` | 15 тестов C-2: `clientIp()` без Mongo + интеграция с `express-rate-limit` |
+| `tests/concurrency.test.js` | 14 тестов C-3: гонки наград, счётчиков, событий и достижений (in-memory MongoDB) |
+| `scripts/dedupe-actions.js` | C-3: чистка дублей `Action` перед включением уникального индекса |
 | `README.md`, `CHANGELOG.md` | документация 5.9 |
 
 ---
@@ -844,8 +876,9 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
    `npm run test:watches` (23/23), `npm run test:privacy` (25/25),
    `npm run test:watchlist` (17/17), `npm run test:likes` (19/19),
    `npm run test:targets` (23/23), `npm run test:tabs` (22/22),
-   `npm run test:rate-limit-ip` (15/15) — внешняя Mongo не нужна.
-3. Если есть Mongo — `npm test` — 334/334; если нет — см. §8.
+   `npm run test:rate-limit-ip` (15/15), `npm run test:concurrency` (14/14) —
+   внешняя Mongo не нужна.
+3. Если есть Mongo — `npm test` — 348/348; если нет — см. §8.
 4. Прочитать `// DECISION` в `Rating.js`, `ratings.routes.js`, `filmAggregates.js`,
    `films.routes.js`, `ratingGate.js`, `comments.routes.js`, `Comment.js`,
    `reviews.routes.js`, `admin.routes.js`, `Watch.js`, `watches.routes.js`,

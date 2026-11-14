@@ -277,26 +277,41 @@ router.get('/:filmId', validateObjectId('filmId'), asyncHandler(async (req, res,
 router.post('/:id/like', writeLimiter, validateObjectId('id'), authenticate, asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
 
-  const comment = await Comment.findById(req.params.id);
+  const liker = new mongoose.Types.ObjectId(String(req.userId));
+
+  const comment = await Comment.findById(req.params.id).select('userId likes');
   if (!comment) throw new NotFoundError('Комментарий не найден');
 
-  if (comment.userId.equals(req.userId)) {
+  if (comment.userId.equals(liker)) {
     throw new ValidationError('Нельзя лайкать себя');
   }
 
-  if (comment.likes.includes(req.userId)) {
+  // DECISION: C-3/like — проверка «уже лайкнул» и сама запись слиты в один
+  // атомарный $addToSet: два параллельных лайка не задвоят автора в массиве.
+  // Прежняя проверка `likes.includes(req.userId)` не срабатывала вовсе —
+  // в массиве ObjectId, а в запросе строка, поэтому дубли были возможны даже
+  // последовательно.
+  const updated = await Comment.findOneAndUpdate(
+    { _id: comment._id, userId: { $ne: liker }, likes: { $ne: liker } },
+    { $addToSet: { likes: liker } },
+    { new: true }
+  );
+
+  if (!updated) {
     throw new ValidationError('Вы уже лайкнули этот комментарий');
   }
 
-  comment.likes.push(req.userId);
-  await comment.save();
-
-  await incCounter(comment.userId, 'likesReceived', 1);
   const points = req.isAdmin ? 3 : 1;
-  await addPoints(comment.userId, req.userId, 'like', points, comment._id);
-  await updateAchievements(comment.userId);
+  const awarded = await addPoints(comment.userId, liker, 'like', points, comment._id);
 
-  res.json({ liked: true, likes: comment.likes.length });
+  // Баллы и счётчик двигаются только вместе с Action, иначе счётчик
+  // likesReceived разъезжается с фактическим числом начислений.
+  if (awarded) {
+    await incCounter(comment.userId, 'likesReceived', 1);
+    await updateAchievements(comment.userId);
+  }
+
+  res.json({ liked: true, likes: updated.likes.length });
 }));
 
 module.exports = router;

@@ -5,8 +5,9 @@ const User    = require('../models/User');
 const Invite  = require('../models/Invite');
 const Comment = require('../models/Comment');
 const Review  = require('../models/Review');
+const Event   = require('../models/Event');
 const { authenticate, isAdmin } = require('../middleware/auth');
-const { addPoints } = require('../utils/points');
+const { addPoints, removePointsByAction } = require('../utils/points');
 const { incCounter } = require('../utils/counters');
 const { createEvent, updateAchievements } = require('../utils/helpers');
 const { generateInviteCode, hashToken, generateResetToken } = require('../utils/tokens');
@@ -97,37 +98,52 @@ router.get('/pending/reviews', authenticate, isAdmin, asyncHandler(async (req, r
 // PUT /api/admin/comments/:id/approve
 router.put('/comments/:id/approve', authenticate, isAdmin, asyncHandler(async (req, res, next) => {
   try {
-    const before = await Comment.findById(req.params.id).select('status userId').lean();
-    if (!before) throw new NotFoundError('Комментарий не найден');
-    await Comment.updateOne({ _id: req.params.id }, { $set: { status: 'approved' } });
+    // DECISION: C-3/transition — переход статуса доказывает сам атомарный
+    // фильтр: только один из параллельных approve получит документ в статусе
+    // «до перехода», остальные увидят null и ничего не начислят.
+    const before = await Comment.findOneAndUpdate(
+      { _id: req.params.id, status: { $ne: 'approved' } },
+      { $set: { status: 'approved' } },
+      { new: false }
+    ).select('status userId');
+
+    if (!before) {
+      const exists = await Comment.exists({ _id: req.params.id });
+      if (!exists) throw new NotFoundError('Комментарий не найден');
+    }
+
     const comment = await Comment.findById(req.params.id)
       .populate('userId', 'nickname isAdmin')
       .populate('filmId', 'title');
-    if (before.status !== 'approved') await incCounter(before.userId, 'commentsApproved', 1);
 
     // Награда начисляется только при переходе в approved, иначе повторное
-    // нажатие «одобрить» бесконечно фармит баллы и события.
-    if (before.status !== 'approved') {
+    // нажатие «одобрить» бесконечно фармит баллы и события. Переход уже
+    // доказан фильтром, осталось не начислить дважды сам Action.
+    if (before) {
       const authorIsAdmin = comment.userId?.isAdmin || false;
       const authorPoints = authorIsAdmin ? 10 : 2;
 
-      await addPoints(comment.userId._id, comment.userId._id, 'comment', authorPoints, comment._id);
+      const awarded = await addPoints(comment.userId._id, comment.userId._id, 'comment', authorPoints, comment._id);
 
-      // DECISION: B8/7B — событие в ленту только для комментариев к ФИЛЬМУ.
-      // Комментарий к рецензии — ответ автору в треде, а не активность для всех:
-      // лента не должна забиваться тредами под рецензиями (тот же принцип, что
-      // B7/event для лайков). Новый тип события тоже не заводим.
-      if ((comment.targetType || 'film') === 'film') {
-        await createEvent('comment', {
-          userId: comment.userId._id,
-          nickname: comment.userId.nickname,
-          film: comment.filmId.title,
-          filmId: comment.filmId._id,
-          contentId: comment._id
-        });
+      if (awarded) {
+        await incCounter(comment.userId._id, 'commentsApproved', 1);
+
+        // DECISION: B8/7B — событие в ленту только для комментариев к ФИЛЬМУ.
+        // Комментарий к рецензии — ответ автору в треде, а не активность для всех:
+        // лента не должна забиваться тредами под рецензиями (тот же принцип, что
+        // B7/event для лайков). Новый тип события тоже не заводим.
+        if ((comment.targetType || 'film') === 'film') {
+          await createEvent('comment', {
+            userId: comment.userId._id,
+            nickname: comment.userId.nickname,
+            film: comment.filmId.title,
+            filmId: comment.filmId._id,
+            contentId: comment._id
+          });
+        }
+
+        await updateAchievements(comment.userId._id);
       }
-
-      await updateAchievements(comment.userId._id);
     }
 
     res.json(comment);
@@ -139,11 +155,31 @@ router.put('/comments/:id/approve', authenticate, isAdmin, asyncHandler(async (r
 // PUT /api/admin/comments/:id/reject
 router.put('/comments/:id/reject', authenticate, isAdmin, asyncHandler(async (req, res, next) => {
   try {
-    const before = await Comment.findById(req.params.id).select('status userId').lean();
-    if (!before) throw new NotFoundError('Комментарий не найден');
-    await Comment.updateOne({ _id: req.params.id }, { $set: { status: 'rejected' } });
+    const before = await Comment.findOneAndUpdate(
+      { _id: req.params.id, status: { $ne: 'rejected' } },
+      { $set: { status: 'rejected' } },
+      { new: false }
+    ).select('status userId');
+
+    if (!before) {
+      const exists = await Comment.exists({ _id: req.params.id });
+      if (!exists) throw new NotFoundError('Комментарий не найден');
+    }
+
     const comment = await Comment.findById(req.params.id).populate('userId', 'nickname');
-    if (before.status === 'approved') await incCounter(before.userId, 'commentsApproved', -1);
+
+    // DECISION: C-3/reject — отклонение отменяет награду за одобрение (баллы,
+    // счётчик, событие). Иначе «одобрил → отклонил → одобрил» фармило баллы
+    // бесконечно. removePointsByAction удаляет Action атомарно, поэтому два
+    // параллельных reject спишут баллы ровно один раз.
+    if (before && before.status === 'approved') {
+      const removed = await removePointsByAction(before.userId, before.userId, before._id, 'comment');
+
+      if (removed) {
+        await incCounter(before.userId, 'commentsApproved', -1);
+        await Event.deleteMany({ userId: before.userId, type: 'comment', contentId: before._id });
+      }
+    }
 
     res.json(comment);
   } catch (error) {
@@ -154,27 +190,39 @@ router.put('/comments/:id/reject', authenticate, isAdmin, asyncHandler(async (re
 // PUT /api/admin/reviews/:id/approve
 router.put('/reviews/:id/approve', authenticate, isAdmin, asyncHandler(async (req, res, next) => {
   try {
-    const before = await Review.findById(req.params.id).select('status userId').lean();
-    if (!before) throw new NotFoundError('Рецензия не найдена');
-    await Review.updateOne({ _id: req.params.id }, { $set: { status: 'approved' } });
+    const before = await Review.findOneAndUpdate(
+      { _id: req.params.id, status: { $ne: 'approved' } },
+      { $set: { status: 'approved' } },
+      { new: false }
+    ).select('status userId');
+
+    if (!before) {
+      const exists = await Review.exists({ _id: req.params.id });
+      if (!exists) throw new NotFoundError('Рецензия не найдена');
+    }
+
     const review = await Review.findById(req.params.id)
       .populate('userId', 'nickname isAdmin')
       .populate('filmId', 'title');
-    if (before.status !== 'approved') await incCounter(before.userId, 'reviewsApproved', 1);
 
-    if (before.status !== 'approved') {
+    if (before) {
       const authorIsAdmin = review.userId?.isAdmin || false;
       const authorPoints = authorIsAdmin ? 50 : 30;
 
-      await addPoints(review.userId._id, review.userId._id, 'review', authorPoints, review._id);
-      await createEvent('review', {
-        userId: review.userId._id,
-        nickname: review.userId.nickname,
-        film: review.filmId.title,
-        filmId: review.filmId._id,
-        contentId: review._id
-      });
-      await updateAchievements(review.userId._id);
+      const awarded = await addPoints(review.userId._id, review.userId._id, 'review', authorPoints, review._id);
+
+      if (awarded) {
+        await incCounter(review.userId._id, 'reviewsApproved', 1);
+
+        await createEvent('review', {
+          userId: review.userId._id,
+          nickname: review.userId.nickname,
+          film: review.filmId.title,
+          filmId: review.filmId._id,
+          contentId: review._id
+        });
+        await updateAchievements(review.userId._id);
+      }
     }
 
     res.json(review);
@@ -186,13 +234,29 @@ router.put('/reviews/:id/approve', authenticate, isAdmin, asyncHandler(async (re
 // PUT /api/admin/reviews/:id/reject
 router.put('/reviews/:id/reject', authenticate, isAdmin, asyncHandler(async (req, res, next) => {
   try {
-    const before = await Review.findById(req.params.id).select('status userId').lean();
-    if (!before) throw new NotFoundError('Рецензия не найдена');
-    await Review.updateOne({ _id: req.params.id }, { $set: { status: 'rejected' } });
+    const before = await Review.findOneAndUpdate(
+      { _id: req.params.id, status: { $ne: 'rejected' } },
+      { $set: { status: 'rejected' } },
+      { new: false }
+    ).select('status userId');
+
+    if (!before) {
+      const exists = await Review.exists({ _id: req.params.id });
+      if (!exists) throw new NotFoundError('Рецензия не найдена');
+    }
+
     const review = await Review.findById(req.params.id)
       .populate('userId', 'nickname')
       .populate('filmId', 'title');
-    if (before.status === 'approved') await incCounter(before.userId, 'reviewsApproved', -1);
+
+    if (before && before.status === 'approved') {
+      const removed = await removePointsByAction(before.userId, before.userId, before._id, 'review');
+
+      if (removed) {
+        await incCounter(before.userId, 'reviewsApproved', -1);
+        await Event.deleteMany({ userId: before.userId, type: 'review', contentId: before._id });
+      }
+    }
 
     res.json(review);
   } catch (error) {

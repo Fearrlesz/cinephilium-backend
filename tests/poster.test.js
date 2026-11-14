@@ -101,6 +101,7 @@ test('POST /api/films/import persists posterPath and leaves poster empty', async
   const originalSave = Film.prototype.save;
   const originalUserFindById = User.findById;
   const originalUserFindByIdAndUpdate = User.findByIdAndUpdate;
+  const originalUserUpdateOne = User.updateOne;
   const originalActionCreate = Action.create;
   const originalEventCreate = Event.create;
   const originalRatingCount = Rating.countDocuments;
@@ -115,6 +116,9 @@ test('POST /api/films/import persists posterPath and leaves poster empty', async
   Film.prototype.save = async function save() { return this; };
   User.findById = async () => user;
   User.findByIdAndUpdate = async () => user;
+  // C-3: addPoints начисляет баллы через updateOne — без заглушки запрос
+  // упирается в буферизацию (в этом тесте нет подключения к Mongo).
+  User.updateOne = async () => ({ matchedCount: 1, modifiedCount: 1 });
   Action.create = async () => ({});
   Event.create = async () => ({});
   Rating.countDocuments = async () => 0;
@@ -165,6 +169,7 @@ test('POST /api/films/import persists posterPath and leaves poster empty', async
     Film.prototype.save = originalSave;
     User.findById = originalUserFindById;
     User.findByIdAndUpdate = originalUserFindByIdAndUpdate;
+    User.updateOne = originalUserUpdateOne;
     Action.create = originalActionCreate;
     Event.create = originalEventCreate;
     Rating.countDocuments = originalRatingCount;
