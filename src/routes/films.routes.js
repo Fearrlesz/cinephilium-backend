@@ -2,6 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const { body } = require('express-validator');
 const Film    = require('../models/Film');
+const User    = require('../models/User');
 const Rating  = require('../models/Rating');
 const Watch   = require('../models/Watch');
 const FilmLike = require('../models/FilmLike');
@@ -289,32 +290,44 @@ router.get('/:id/ratings', validateObjectId('id'), asyncHandler(async (req, res,
     // Раньше роут отдавал все оценки фильма разом — на популярном фильме это
     // тяжёлый ответ и лишняя нагрузка; страница фильма грузит первую страницу.
     const { ratings, pagination } = await listFilmRatings(req.params.id, req, {
-      populate: { path: 'userId', select: 'nickname avatar isAdmin' },
+      populate: { path: 'userId', select: 'nickname avatar isAdmin privacy.hideProfile' },
       select: 'technicalScore combinedScore vibe textReview likes createdAt genrePreset blockWeights scores completeness'
     });
 
-    const formattedRatings = ratings.map(r => ({
-      rating: {
-        _id:            r._id,
-        technicalScore: r.technicalScore,
-        combinedScore:  r.combinedScore,
-        finalScore:     r.combinedScore,
-        vibe:           r.vibe,
-        completeness:   r.completeness || 'full',
-        textReview:     r.textReview,
-        likes:          r.likes,
-        createdAt:      r.createdAt,
-        genrePreset:    r.genrePreset,
-        blockWeights:   r.blockWeights,
-        scores:         r.scores
-      },
-      user: {
-        _id:      r.userId?._id,
-        nickname: r.userId?.nickname || 'Пользователь',
-        avatar:   r.userId?.avatar,
-        isAdmin:  r.userId?.isAdmin || false
-      }
-    }));
+    // DECISION: оценка скрытого профиля остаётся в списке и в среднем — это
+    // публичный вклад в агрегат. Прячем только личность: _id/ник/аватар.
+    // Фильтровать саму оценку нельзя, иначе средние на странице разойдутся
+    // с агрегатом фильма (B-PRIVACY/F1).
+    const formattedRatings = ratings.map(r => {
+      const hidden = r.userId?.privacy?.hideProfile === true;
+      return {
+        rating: {
+          _id:            r._id,
+          technicalScore: r.technicalScore,
+          combinedScore:  r.combinedScore,
+          finalScore:     r.combinedScore,
+          vibe:           r.vibe,
+          completeness:   r.completeness || 'full',
+          textReview:     r.textReview,
+          likes:          r.likes,
+          createdAt:      r.createdAt,
+          genrePreset:    r.genrePreset,
+          blockWeights:   r.blockWeights,
+          scores:         r.scores
+        },
+        user: hidden ? {
+          _id:      null,
+          nickname: 'Скрытый профиль',
+          avatar:   null,
+          isAdmin:  false
+        } : {
+          _id:      r.userId?._id,
+          nickname: r.userId?.nickname || 'Пользователь',
+          avatar:   r.userId?.avatar,
+          isAdmin:  r.userId?.isAdmin || false
+        }
+      };
+    });
 
     res.json({ ratings: formattedRatings, pagination });
   } catch (err) {
@@ -328,10 +341,21 @@ router.get('/:id/users', validateObjectId('id'), asyncHandler(async (req, res, n
   if (checkValidation(req, next)) return;
 
   try {
+    // DECISION: «Все оценки» — это список людей, а не вклад в среднее.
+    // Скрытый профиль в нём не показываем; исключаем его id на уровне запроса,
+    // чтобы countDocuments и find работали одним фильтром и pagination.total
+    // не обещал страниц, которых нет. Сами оценки при этом остаются в /ratings
+    // и в агрегате фильма.
+    const hiddenUsers = await User.find({ 'privacy.hideProfile': true }).select('_id').lean();
+    const extraFilter = hiddenUsers.length > 0
+      ? { userId: { $nin: hiddenUsers.map(user => user._id) } }
+      : {};
+
     // Те же оценки, что и /ratings, но лёгкая проекция для модалки «Все оценки».
     const { ratings, pagination } = await listFilmRatings(req.params.id, req, {
       populate: { path: 'userId', select: 'nickname isAdmin' },
-      select: 'combinedScore technicalScore completeness'
+      select: 'combinedScore technicalScore completeness',
+      extraFilter
     });
 
     const result = ratings.map(r => ({

@@ -36,6 +36,7 @@ let canViewProfile;
 let privacyOf;
 let migrateEventUserId;
 let migratePrivacyFields;
+let checkLegacyEvents;
 
 function signAccessToken(userId) {
   return jwt.sign(
@@ -132,6 +133,7 @@ before(async () => {
   ({ canViewProfile, privacyOf } = require('../src/utils/privacy'));
   migrateEventUserId = require('../scripts/add-event-userid').migrate;
   migratePrivacyFields = require('../scripts/add-privacy-fields').migrate;
+  ({ checkLegacyEvents } = require('../scripts/check-legacy-events'));
 
   await Promise.all([
     User.init(), Film.init(), Rating.init(), Review.init(),
@@ -315,6 +317,40 @@ test('публичный контент скрытого остаётся вид
   assert.equal(ratings.json.ratings.length, 1, 'оценка скрытого пропала');
 });
 
+test('скрытый профиль: оценка остаётся, личность заменена заглушкой, в /users его нет', async () => {
+  // DECISION B-PRIVACY: оценка — публичный вклад в среднее, но личность скрыта.
+  // В «Все оценки» (список людей) скрытого не показываем вовсе.
+  const hidden = await createUser({ avatar: '/hidden.png' });
+  const visible = await createUser({ avatar: '/visible.png' });
+  const film = await createFilm('Скрытая личность');
+  await createRating({ userId: hidden._id, filmId: film._id, technicalScore: 60, combinedScore: 60 });
+  await createRating({ userId: visible._id, filmId: film._id, technicalScore: 80, combinedScore: 80 });
+  await hide(hidden, { hideProfile: true });
+
+  const ratings = await call(`/api/films/${film._id}/ratings`);
+  assert.equal(ratings.status, 200);
+  assert.equal(ratings.json.ratings.length, 2, 'оценка скрытого пропала из среднего');
+
+  const hiddenRating = ratings.json.ratings.find(item => item.rating.technicalScore === 60);
+  assert.ok(hiddenRating, 'оценки скрытого нет в списке');
+  assert.deepEqual(hiddenRating.user, {
+    _id: null,
+    nickname: 'Скрытый профиль',
+    avatar: null,
+    isAdmin: false
+  });
+
+  const visibleRating = ratings.json.ratings.find(item => item.rating.technicalScore === 80);
+  assert.equal(visibleRating.user.nickname, visible.nickname);
+  assert.equal(visibleRating.user.avatar, '/visible.png');
+
+  const users = await call(`/api/films/${film._id}/users`);
+  assert.equal(users.status, 200);
+  assert.equal(users.json.users.length, 1, 'скрытый профиль попал в список людей');
+  assert.equal(String(users.json.users[0].user._id), String(visible._id));
+  assert.equal(users.json.pagination.total, 1, 'pagination.total считает скрытых');
+});
+
 test('оценки скрытого участвуют в агрегатах фильма', async () => {
   // DECISION B-PRIVACY/F1.
   const hidden = await createUser();
@@ -418,6 +454,24 @@ test('миграция Event.userId матчит по нику и идемпот
   const again = await migrateEventUserId();
   assert.equal(again.total, 0);
   assert.equal(again.updated, 0);
+});
+
+test('check-legacy-events считает события без userId и подсказывает миграцию', async () => {
+  const film = await createFilm('Проверка данных');
+  await Event.create({ type: 'rating', user: 'legacy', film: film.title, filmId: film._id });
+
+  const errors = [];
+  const count = await checkLegacyEvents({
+    logger: { log: () => {}, error: message => errors.push(message) }
+  });
+
+  assert.equal(count, 1);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /add-event-userid\.js/);
+
+  const author = await createUser();
+  await Event.updateOne({ user: 'legacy' }, { $set: { userId: author._id } });
+  assert.equal(await checkLegacyEvents({ logger: { log: () => {}, error: () => {} } }), 0);
 });
 
 test('миграция Event.userId: одно осиротевшее событие пропускается', async () => {

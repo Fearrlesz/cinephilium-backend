@@ -9,10 +9,14 @@ const FILM_RATINGS_FILTER = { weight: { $ne: 0 } };
 /**
  * DECISION: сортировка фиксированная — createdAt:-1. «Сортировка оценок»
  * (по баллам, полезности и т.п.) — отдельная задача, здесь её не добавляем.
+ *
+ * extraFilter позволяет вызвавшему роуту сузить выборку (например, «Все оценки»
+ * исключает скрытые профили) — и find, и countDocuments получают его вместе
+ * с базовым фильтром, поэтому pagination.total остаётся честным.
  */
-async function listFilmRatings(filmId, req, { select, populate }) {
+async function listFilmRatings(filmId, req, { select, populate, extraFilter = {} }) {
   const { page, limit, skip } = parsePaging(req.query);
-  const filter = { filmId, ...FILM_RATINGS_FILTER };
+  const filter = { filmId, ...FILM_RATINGS_FILTER, ...extraFilter };
 
   const [ratings, total] = await Promise.all([
     Rating.find(filter)

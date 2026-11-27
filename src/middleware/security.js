@@ -262,6 +262,19 @@ const tmdbLimiter = rateLimit({
   handler: rateLimitHandler('Слишком много поисков в TMDB, подождите')
 });
 
+/* 4g. Лимит на ввод секрета администратора: 5 попыток / 15 минут с одного IP.
+   DECISION: отдельное ведро от authLimiter — /admin/make не логин, но это
+   подбор секрета; 5 попыток хватает на опечатку и не даёт брутфорсить ключ.
+   Считаются все попытки, включая успешную: ключ вводят один раз. */
+const adminSecretLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: clientIp,
+  handler: rateLimitHandler('Слишком много попыток ввода секретного ключа. Попробуйте через 15 минут')
+});
+
 /* 5. Ограничение размера JSON-тела */
 const bodyLimit = '100kb';
 
@@ -331,6 +344,7 @@ module.exports = {
   watchlistLimiter,
   likeLimiter,
   tmdbLimiter,
+  adminSecretLimiter,
   bodyLimit,
   noSqlSanitizer,
   clientIp,

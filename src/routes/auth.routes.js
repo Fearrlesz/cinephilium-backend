@@ -26,6 +26,7 @@ const { checkValidation } = require('../utils/validate');
 const { hashToken, normalizeInviteCode } = require('../utils/tokens');
 const { signAccessToken, signRefreshToken, verifyRefreshToken } = require('../utils/jwt');
 const { setRefreshCookie, clearRefreshCookie } = require('../utils/cookies');
+const { toPublicSelf } = require('../utils/userView');
 
 const router = express.Router();
 
@@ -405,10 +406,13 @@ router.post('/logout-all', authenticate, asyncHandler(async (req, res) => {
 }));
 
 // GET /api/auth/me
+// DECISION: белый список вместо `...user.toObject()`. passwordReset.tokenHash —
+// секрет одноразовой ссылки сброса; registeredIp и consent — персональные
+// данные, которые владельцу в UI не нужны. Даже владельцу аккаунта секрет
+// в ответе не место: он успеет утечь через лог, DevTools или XSS.
 router.get('/me', authenticate, asyncHandler(async (req, res) => {
-  const user = await User.findById(req.userId).select('-password');
-  const isExclusive = user.nickname === EXCLUSIVE_NICKNAME;
-  res.json({ ...user.toObject(), isExclusive });
+  const isExclusive = req.user.nickname === EXCLUSIVE_NICKNAME;
+  res.json({ ...toPublicSelf(req.user), isExclusive });
 }));
 
 module.exports = router;
