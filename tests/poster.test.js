@@ -97,8 +97,7 @@ test('GET /api/films/:id includes a posterUrl based on posterPath', async () => 
 });
 
 test('POST /api/films/import persists posterPath and leaves poster empty', async () => {
-  const originalFindOne = Film.findOne;
-  const originalSave = Film.prototype.save;
+  const originalFindOneAndUpdate = Film.findOneAndUpdate;
   const originalUserFindById = User.findById;
   const originalUserFindByIdAndUpdate = User.findByIdAndUpdate;
   const originalUserUpdateOne = User.updateOne;
@@ -112,8 +111,20 @@ test('POST /api/films/import persists posterPath and leaves poster empty', async
   const userId = '507f1f77bcf86cd799439012';
   const user = { _id: userId, nickname: 'Tester', isAdmin: false, achievements: [] };
 
-  Film.findOne = async () => null;
-  Film.prototype.save = async function save() { return this; };
+  // Роут делает один upsert и читает результат из lastErrorObject (C-3):
+  // updatedExisting === false — это вставка, поэтому ответ 201.
+  Film.findOneAndUpdate = async () => ({
+    value: {
+      _id: '507f1f77bcf86cd799439013',
+      tmdbId: 123,
+      title: 'Test film',
+      posterPath: '/abc.jpg',
+      poster: '',
+      createdBy: userId,
+      likesCount: 0
+    },
+    lastErrorObject: { updatedExisting: false, upserted: '507f1f77bcf86cd799439013' }
+  });
   User.findById = async () => user;
   User.findByIdAndUpdate = async () => user;
   // C-3: addPoints начисляет баллы через updateOne — без заглушки запрос
@@ -165,8 +176,7 @@ test('POST /api/films/import persists posterPath and leaves poster empty', async
     // poster сохранён для обратной совместимости: старый фронтенд читает его как готовый URL
     assert.equal(body.film.poster, 'https://api.film.ru/api/tmdb-image?size=w500&path=%2Fabc.jpg');
   } finally {
-    Film.findOne = originalFindOne;
-    Film.prototype.save = originalSave;
+    Film.findOneAndUpdate = originalFindOneAndUpdate;
     User.findById = originalUserFindById;
     User.findByIdAndUpdate = originalUserFindByIdAndUpdate;
     User.updateOne = originalUserUpdateOne;

@@ -21,11 +21,13 @@ const {
 } = require('../utils/filmAggregates');
 const { addPoints }  = require('../utils/points');
 const { createEvent, updateAchievements } = require('../utils/helpers');
+const { fetchFilm, buildCreateFields, buildEnrichment } = require('../services/tmdb/filmPayload');
 const { withPosterUrl } = require('../utils/poster');
+const { toPublicFilm } = require('../utils/filmView');
 const { toPublicRating } = require('../utils/ratingView');
 
 const asyncHandler = require('../utils/asyncHandler');
-const { NotFoundError, ValidationError, AppError } = require('../utils/errors');
+const { NotFoundError, ValidationError } = require('../utils/errors');
 const { checkValidation } = require('../utils/validate');
 
 const router = express.Router();
@@ -410,82 +412,69 @@ router.post('/import', writeLimiter, authenticate, [
 ], asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
 
+  const filmData = await fetchFilm(req.body.tmdbId);
+
+  // DECISION: создание и обогащение разделены. $setOnInsert срабатывает
+  // только на вставке, поэтому poster (легаси-ссылка), createdBy и createdAt
+  // существующего фильма не перезаписываются никогда. В $set попадают только
+  // непустые значения: пустой overview/release_date/trailer не затирает то,
+  // что уже сохранено.
+  const createFields = buildCreateFields(filmData, req.userId);
+  const enrichment = buildEnrichment(filmData);
+
+  let write;
   try {
-    const { tmdbId } = req.body;
-    const apiKey = process.env.TMDB_API_KEY;
+    // DECISION: один upsert вместо findOne + findOneAndUpdate закрывает гонку
+    // двух одновременных импортов: уникальный индекс tmdbId решает, кто
+    // создаёт документ, а второй запрос обогащает его же.
+    write = await Film.findOneAndUpdate(
+      { tmdbId: filmData.tmdbId },
+      { $setOnInsert: createFields, $set: enrichment },
+      { upsert: true, new: true, setDefaultsOnInsert: true, includeResultMetadata: true }
+    );
+  } catch (error) {
+    // DECISION: E11000 — проигранная гонка, а не ошибка сервера. Документ уже
+    // создан параллельным запросом, поэтому отвечаем тем же 200, что и на
+    // обычный повторный импорт, и не начисляем баллы второй раз.
+    if (error?.code !== 11000) throw error;
 
-    const [ruResponse, enResponse] = await (async () => {
-      try {
-        return await Promise.all([
-          fetch(`https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${apiKey}&language=ru-RU&append_to_response=credits,videos`),
-          fetch(`https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${apiKey}&language=en-US`)
-        ]);
-      } catch {
-        throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен', 502);
-      }
-    })();
+    const existing = await Film.findOne({ tmdbId: filmData.tmdbId });
+    if (!existing) throw error;
 
-    if (ruResponse.status === 404) throw new NotFoundError('Фильм не найден в TMDB');
-    if (!ruResponse.ok) {
-      throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен', 502);
-    }
+    return res.status(200).json({
+      film: withPosterUrl(toPublicFilm(existing), req),
+      alreadyExists: true,
+      message: 'Фильм уже есть в каталоге, данные обновлены'
+    });
+  }
 
-    const filmData = await ruResponse.json();
-    const enData   = enResponse.ok ? await enResponse.json() : {};
+  const savedFilm = write.value;
 
-    if (!filmData.title) throw new NotFoundError('Фильм не найден в TMDB');
+  // DECISION: факт создания берём из метаданных самой записи, а не из
+  // предварительного findOne (C-3): при гонке предварительное чтение может
+  // не увидеть документ, который вставил соседний запрос. upserted или
+  // updatedExisting === false доказывают, что это была вставка.
+  const lastErrorObject = write.lastErrorObject || {};
+  const created = lastErrorObject.upserted != null || lastErrorObject.updatedExisting === false;
 
-    const posterPath = filmData.poster_path || enData.poster_path || null;
-
-    const filmDataForSave = {
-      tmdbId:      filmData.id,
-      title:       filmData.title,
-      year:        filmData.release_date ? new Date(filmData.release_date).getFullYear() : null,
-      posterPath:  posterPath || '',
-      poster:      '',
-      description: (filmData.overview || enData.overview || '').slice(0, 1000),
-      genres:      filmData.genres?.map(g => g.name) || [],
-      director:    filmData.credits?.crew?.find(c => c.job === 'Director')?.name || 'Неизвестен',
-      actors:      filmData.credits?.cast?.slice(0, 5).map(a => a.name) || [],
-      trailer:     filmData.videos?.results?.find(v => v.type === 'Trailer')?.key
-        ? `https://www.youtube.com/embed/${filmData.videos.results.find(v => v.type === 'Trailer').key}`
-        : '',
-      createdBy:   req.userId
-    };
-
-    let film = await Film.findOne({ tmdbId: filmData.id });
-
-    if (!film) {
-      film = new Film(filmDataForSave);
-      await film.save();
-    } else {
-      await Film.findOneAndUpdate({ tmdbId: filmData.id }, filmDataForSave);
-      const updatedFilm = await Film.findOne({ tmdbId: filmData.id });
-      return res.status(200).json({
-        film: withPosterUrl(updatedFilm, req),
-        alreadyExists: true,
-        message: 'Фильм уже есть в каталоге, данные обновлены'
-      });
-    }
-
+  // Баллы, событие и достижения — только за реально созданный фильм.
+  if (created) {
     const points = req.isAdmin ? 5 : 2;
-    await addPoints(req.userId, req.userId, 'import', points, film._id);
+    await addPoints(req.userId, req.userId, 'import', points, savedFilm._id);
     await createEvent('film_add', {
       userId: req.userId,
       nickname: req.user.nickname,
-      film: film.title,
-      filmId: film._id
+      film: savedFilm.title,
+      filmId: savedFilm._id
     });
     await updateAchievements(req.userId);
-
-    res.status(201).json({
-      film: withPosterUrl(film, req),
-      alreadyExists: false,
-      message: 'Фильм успешно добавлен'
-    });
-  } catch (error) {
-    throw error;
   }
+
+  res.status(created ? 201 : 200).json({
+    film: withPosterUrl(toPublicFilm(savedFilm), req),
+    alreadyExists: !created,
+    message: created ? 'Фильм успешно добавлен' : 'Фильм уже есть в каталоге, данные обновлены'
+  });
 }));
 
 module.exports = router;
