@@ -49,7 +49,11 @@ function escapeRegex(value) {
 // участников, а не все фильмы базы.
 router.get('/top', asyncHandler(async (req, res, next) => {
   const sort  = req.query.sort || 'technical';
-  const limit = Math.min(parseInt(req.query.limit) || 5, 20);
+  // DECISION: нижняя граница обязательна. Раньше сюда попадал ?limit=-1, и
+  // $limit:-1 в Mongo — это ошибка выполнения, то есть 500 вместо пустого или
+  // короткого топа. Каталог уже ограничивает limit снизу единицей; здесь то же
+  // правило: 1 ≤ limit ≤ 20.
+  const limit = Math.min(20, Math.max(1, parseInt(req.query.limit, 10) || 5));
   const sortField = sortFieldFor(sort);
 
   const [result = {}] = await Film.aggregate([
@@ -95,8 +99,15 @@ router.get('/top', asyncHandler(async (req, res, next) => {
 // ⚠️ ДОЛЖЕН быть до /:id — иначе :id перехватит "search-by-title"
 router.get('/search-by-title', asyncHandler(async (req, res, next) => {
   try {
-    const title = req.query.title;
-    if (!title) throw new ValidationError('Название фильма не указано');
+    // DECISION: req.query.title может быть массивом (?title[]=a) или объектом.
+    // Mongoose в таком случае бросает CastError, и запрос падает в 500. Явная
+    // проверка типа превращает это в понятный 400. Обрезаем до 200 символов:
+    // regex по произвольно длинной строке — лишнее сканирование коллекции.
+    const rawTitle = req.query.title;
+    if (typeof rawTitle !== 'string' || !rawTitle.trim()) {
+      throw new ValidationError('Название фильма не указано');
+    }
+    const title = rawTitle.trim().slice(0, 200);
 
     let film = await Film.findOne({ title });
     if (!film) film = await Film.findOne({ title: { $regex: new RegExp(escapeRegex(title), 'i') } });

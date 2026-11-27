@@ -139,6 +139,39 @@ async function fetchFilm(tmdbId) {
   };
 }
 
+const SEARCH_RESULT_LIMIT = 20;
+
+/**
+ * Поиск фильмов в TMDB для GET /api/tmdb/search.
+ *
+ * DECISION: наружу отдаём не сырой ответ TMDB, а проекцию из пяти полей.
+ * page/total_results/adult/genre_ids/vote_average и прочие служебные поля
+ * клиенту не нужны и только расширяют контракт, который потом придётся
+ * поддерживать. Лимит 20 — размер выдачи на страницу поиска; TMDB по умолчанию
+ * отдаёт 20, но полагаться на это нельзя.
+ */
+async function searchFilms(query) {
+  const data = await tmdbGet(
+    `/search/movie?query=${encodeURIComponent(query)}`,
+    { language: 'ru-RU' }
+  );
+
+  const list = Array.isArray(data?.results) ? data.results.slice(0, SEARCH_RESULT_LIMIT) : [];
+
+  return list
+    .map(item => {
+      const tmdbId = Number(item?.id);
+      return {
+        tmdbId,
+        title: text(item?.title),
+        year: yearFromReleaseDate(item?.release_date),
+        posterPath: text(item?.poster_path),
+        overview: text(item?.overview)
+      };
+    })
+    .filter(item => Number.isInteger(item.tmdbId) && item.tmdbId > 0 && item.title);
+}
+
 // Поля, которые разрешено обогащать у уже существующего фильма.
 const ENRICHABLE_FIELDS = [
   'title',
@@ -184,6 +217,7 @@ function buildEnrichment(payload) {
 
 module.exports = {
   fetchFilm,
+  searchFilms,
   buildCreateFields,
   buildEnrichment,
   ENRICHABLE_FIELDS

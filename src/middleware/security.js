@@ -249,6 +249,19 @@ const likeLimiter = rateLimit({
   handler: rateLimitHandler('Слишком много лайков с этого адреса. Попробуйте позже')
 });
 
+/* 4f. Лимит на поиск в TMDB: 60 запросов / 15 минут с одного IP.
+   DECISION: поиск ходит во внешний сервис и стоит денег/квоты, поэтому у него
+   отдельное ведро, а не общий 200/мин. Ключ — clientIp: лимитер ставится ДО
+   authenticate, чтобы неавторизованный перебор тоже расходовал квоту. */
+const tmdbLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: clientIp,
+  handler: rateLimitHandler('Слишком много поисков в TMDB, подождите')
+});
+
 /* 5. Ограничение размера JSON-тела */
 const bodyLimit = '100kb';
 
@@ -317,6 +330,7 @@ module.exports = {
   contactLimiter,
   watchlistLimiter,
   likeLimiter,
+  tmdbLimiter,
   bodyLimit,
   noSqlSanitizer,
   clientIp,

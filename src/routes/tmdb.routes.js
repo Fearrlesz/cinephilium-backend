@@ -2,29 +2,30 @@ const express = require('express');
 
 const asyncHandler = require('../utils/asyncHandler');
 const { ValidationError } = require('../utils/errors');
+const { authenticate } = require('../middleware/auth');
+const { tmdbLimiter } = require('../middleware/security');
+const { searchFilms } = require('../services/tmdb/filmPayload');
 
 const router = express.Router();
 
 // GET /api/tmdb/search
-router.get('/search', asyncHandler(async (req, res, next) => {
-  const query = req.query.query || req.body.query;
-  if (!query || query.trim() === '') {
+// DECISION: поиск только для авторизованных — он ходит во внешний TMDB и
+// расходует квоту, а открытый прокси превращался в бесплатный поиск для ботов.
+// DECISION: tmdbLimiter стоит ДО authenticate: неавторизованный перебор тоже
+// должен упираться в лимит, а не бесплатно получать 401 и продолжать.
+router.get('/search', tmdbLimiter, authenticate, asyncHandler(async (req, res) => {
+  // DECISION: query может быть массивом (?query[]=a) или объектом — тогда
+  // encodeURIComponent и .trim() дают мусор или 500. Проверяем тип явно.
+  const rawQuery = req.query.query ?? req.body?.query;
+  if (typeof rawQuery !== 'string' || !rawQuery.trim()) {
     throw new ValidationError('Введите поисковый запрос');
   }
+  const query = rawQuery.trim().slice(0, 200);
 
-  try {
-    const apiKey = process.env.TMDB_API_KEY;
-    const response = await fetch(
-      `https://api.themoviedb.org/3/search/movie?api_key=${apiKey}&query=${encodeURIComponent(query)}&language=ru-RU`
-    );
-
-    if (!response.ok) throw new Error(`TMDB API error: ${response.status}`);
-
-    const data = await response.json();
-    res.json(data);
-  } catch (error) {
-    throw error;
-  }
+  // Ключ TMDB уходит только заголовком Authorization: Bearer внутри
+  // searchFilms/tmdbGet; в URL его нет. Наружу — проекция из пяти полей.
+  const results = await searchFilms(query);
+  res.json({ results });
 }));
 
 module.exports = router;
