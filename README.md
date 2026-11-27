@@ -361,6 +361,14 @@ cookie с vercel.app на onrender.com), `path: '/api/auth'`.
 `sort=new` сортирует по дате добавления и нужен, чтобы только что импортированный фильм
 было где увидеть (DECISION B2/2B).
 
+Списки и топы отдают только карточку фильма — белый список `FILM_CARD_FIELDS`:
+`_id`, `tmdbId`, `title`, `year`, `posterPath`, `poster`, `genres`, `likesCount`
+плюс `averageTechnical`/`averageRating`/`averageVibe`/`averageCombined` и счётчики.
+`description`, `director`, `actors`, `trailer`, `createdBy`, а с B-FILM ещё и
+credits/медиа, в списки не попадают: их отдаёт только `GET /api/films/:id`.
+Белый список применяется дважды — `$project` в Mongo-пайплайне (тяжёлые поля не
+приезжают из базы) и `shapeFilmAggregates` (страховка на уровне ответа).
+
 ### Контент
 
 | Метод | Путь | Доступ | Описание |
@@ -643,13 +651,13 @@ npm run test:concurrency     # только C-3, со своей in-memory Mongo
 npm run test:bootstrap       # только C-4 auth, тоже со своей in-memory MongoDB
 ```
 
-359 тестов на `node:test`: 113 в основных файлах (нужен MongoDB на `127.0.0.1:27017`),
+363 теста на `node:test`: 113 в основных файлах (нужен MongoDB на `127.0.0.1:27017`),
 17 в `vibe-rating.test.js`, 14 в `film-aggregates.test.js`, 15 в `comment-gating.test.js`,
 15 в `review-gating.test.js`, 23 в `watch-diary.test.js`, 25 в `privacy.test.js`,
 17 в `watchlist.test.js`, 19 в `film-likes.test.js`, 23 в `comment-targets.test.js`,
 22 в `profile-tabs.test.js`, 6 в `catalog-filters.test.js`, 5 в `rating-privacy.test.js`,
-10 в `auth-bootstrap.test.js` и 14 в `concurrency.test.js`
-— эти четырнадцать сами поднимают in-memory MongoDB; `poster-cors.test.js` (6) и
+10 в `auth-bootstrap.test.js`, 4 в `film-card-fields.test.js` и 14 в `concurrency.test.js`
+— эти пятнадцать сами поднимают in-memory MongoDB; `poster-cors.test.js` (6) и
 `rate-limit-ip.test.js` (15) работают вообще без БД.
 У каждого файла своя БД, поэтому параллельный запуск безопасен.
 
@@ -674,6 +682,7 @@ npm run test:bootstrap       # только C-4 auth, тоже со своей i
 | `tests/comment-targets.test.js` | 23 |
 | `tests/profile-tabs.test.js` | 22 |
 | `tests/catalog-filters.test.js` | 6 |
+| `tests/film-card-fields.test.js` | 4 |
 | `tests/rating-privacy.test.js` | 5 |
 | `tests/poster-cors.test.js` | 6 |
 | `tests/rate-limit-ip.test.js` | 15 |
@@ -711,6 +720,9 @@ pinnedAchievement (установка/снятие/ACHIEVEMENT_NOT_EARNED/пот
 порядок роутов, нетронутые разделы, миграция.
 `catalog-filters.test.js` — серверные фильтры каталога (6.0): `q`, жанры, годы, рейтинг,
 сортировки, пагинация и счётчики.
+`film-card-fields.test.js` — списки и топ не отдают `createdBy`/`description`/
+`director`/`actors`/`trailer`, `sort=new` работает при проекции, а `GET /api/films/:id`
+по-прежнему отдаёт полный документ.
 `rating-privacy.test.js`: `npm run test:rating-privacy` — C-1: ни один из одиннадцати
 публичных ответов не содержит `ip`, `weight` и `vibeCreatedAt`, контракт фронта сохранён
 (`scores`, `blockWeights`, `nickname`), `ip` пишется в БД, но по умолчанию не читается.

@@ -2,6 +2,36 @@
 
 **Дата и время среза: 03.11.2026 (Europe/Moscow, UTC+03:00)**
 
+## B-FILM — списки фильмов отдают только карточку
+
+**Дата: 27.11.2026.**
+
+### Смысл
+
+`shapeFilmAggregates` собирал ответ через `...film`, поэтому `GET /api/films` и
+`GET /api/films/top` отдавали документ целиком: `createdBy`, `description`,
+`director`, `actors`, `trailer`. С B-FILM в каждый список попали бы ещё и
+credits/медиа, которые нужны только странице фильма. Это не только лишний
+трафик: списки — самый частый запрос, и они тянули из Mongo поля, которые
+никто не читает.
+
+Теперь у карточки есть явный белый список `FILM_CARD_FIELDS`: `_id`, `tmdbId`,
+`title`, `year`, `posterPath`, `poster`, `genres`, `likesCount` плюс средние и
+счётчики. Белый список стоит в двух местах: `$project` в пайплайне
+(`FILM_CARD_STAGES`) не даёт тяжёлым полям приехать из Mongo, а
+`shapeFilmAggregates` собирает ответ только из разрешённых полей. `createdAt`
+остаётся внутри пайплайна для `sort=new`, но наружу не выходит.
+
+`GET /api/films/:id` — единственное место, где документ отдаётся целиком:
+`description`, `director`, `actors`, `trailer`, `createdBy` и будущие
+credits/медиа B-FILM.
+
+### Проверка
+
+`tests/film-card-fields.test.js` (4): каталог и топ не содержат
+`createdBy`/`description`/`director`/`actors`/`trailer`, `sort=new` не ломается,
+страница фильма отдаёт полный документ. Всего **363 теста**, все зелёные.
+
 ## C-4 (auth) — бутстрап-админ на пустой базе
 
 **Дата: 27.11.2026.**

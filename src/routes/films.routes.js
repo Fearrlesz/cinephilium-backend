@@ -14,6 +14,7 @@ const {
   SORT_AXES,
   sortFieldFor,
   FILM_STATS_STAGES,
+  FILM_CARD_STAGES,
   participantMatch,
   shapeFilmAggregates,
   shapeFilmDetail
@@ -50,7 +51,7 @@ router.get('/top', asyncHandler(async (req, res, next) => {
   const sortField = sortFieldFor(sort);
 
   const [result = {}] = await Film.aggregate([
-    ...FILM_STATS_STAGES,
+    ...FILM_CARD_STAGES,
     {
       $facet: {
         films: [
@@ -373,7 +374,7 @@ router.get('/', asyncHandler(async (req, res, next) => {
   const isTitle = sort === 'title';
   const sortField = sortFieldFor(sort);
 
-  const pipeline = [{ $match: match }, ...FILM_STATS_STAGES];
+  const pipeline = [{ $match: match }, ...FILM_CARD_STAGES];
   if (rated === 'rated') pipeline.push({ $match: { votesCount: { $gt: 0 } } });
   if (rated === 'unrated') pipeline.push({ $match: { votesCount: 0 } });
 
