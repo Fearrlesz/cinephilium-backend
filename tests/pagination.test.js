@@ -228,7 +228,7 @@ test('GET /reviews/user листается и отдаёт { reviews, pagination
 
 // ─────────────────────────── КОММЕНТАРИИ: LEGACY-РОУТ ───────────────────────────
 
-test('legacy GET /comments/:filmId: пагинация, Deprecation/Link и временный ?legacy=array', async () => {
+test('GET /comments/:filmId: пагинация без временных legacy-флагов', async () => {
   const user = await createUser();
   const film = await createFilm('Пятнадцать комментариев');
   for (let i = 0; i < 15; i += 1) {
@@ -239,10 +239,8 @@ test('legacy GET /comments/:filmId: пагинация, Deprecation/Link и вр
   assert.equal(first.status, 200, first.text);
   assert.equal(first.json.comments.length, 10, 'default limit legacy-роута — 10');
   assert.deepEqual(first.json.pagination, { page: 1, limit: 10, total: 15, pages: 2 });
-  assert.equal(first.headers.get('deprecation'), 'true');
-  const link = first.headers.get('link') || '';
-  assert.match(link, /rel="successor-version"/);
-  assert.match(link, new RegExp(`targetId=${film._id}`));
+  assert.equal(first.headers.get('deprecation'), null, 'заголовок Deprecation удалён');
+  assert.equal(first.headers.get('link'), null, 'заголовок Link удалён');
 
   const second = await call(`/api/comments/${film._id}?page=2&limit=10`);
   assert.equal(second.status, 200, second.text);
@@ -252,10 +250,13 @@ test('legacy GET /comments/:filmId: пагинация, Deprecation/Link и вр
   assert.equal(capped.status, 200, capped.text);
   assert.equal(capped.json.pagination.limit, 100);
 
+  // DECISION: ?legacy=array больше не поддерживается — параметр игнорируется,
+  // роут всегда отдаёт конверт { comments, pagination }.
   const legacy = await call(`/api/comments/${film._id}?legacy=array`);
   assert.equal(legacy.status, 200, legacy.text);
-  assert.ok(Array.isArray(legacy.json), '?legacy=array должен вернуть старый массив');
-  assert.equal(legacy.json.length, 15);
+  assert.ok(!Array.isArray(legacy.json), '?legacy=array больше не возвращает массив');
+  assert.equal(legacy.json.comments.length, 10);
+  assert.deepEqual(legacy.json.pagination, { page: 1, limit: 10, total: 15, pages: 2 });
 });
 
 test('новый GET /comments по targetType+targetId листается', async () => {
