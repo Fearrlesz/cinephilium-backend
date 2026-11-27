@@ -3,15 +3,16 @@ const { body } = require('express-validator');
 const User = require('../models/User');
 const ContactRequest = require('../models/ContactRequest');
 const { contactLimiter } = require('../middleware/security');
-const { ADMIN_TELEGRAMS } = require('../config/env');
 const asyncHandler = require('../utils/asyncHandler');
 const { checkValidation } = require('../utils/validate');
 
 const router = express.Router();
 
 // GET /api/contact/admins — кого показывать на странице «Связь с админами».
-// Берём телеграмы админов из базы и добавляем запасные из ADMIN_TELEGRAMS:
-// контакты видны, даже пока ни у одного админа не заполнен профиль.
+// DECISION C-4: единственный источник правды — база. Показываем только тех, у кого
+// прямо сейчас есть права админа, поэтому снятый с должности человек исчезает
+// со страницы сразу. Список из ADMIN_TELEGRAMS убран: он жил отдельно от прав и
+// продолжал висеть на публичной странице после снятия админки.
 router.get('/admins', asyncHandler(async (req, res) => {
   const admins = await User.find({ isAdmin: true, telegram: { $nin: ['', null] } })
     .select('nickname telegram')
@@ -25,13 +26,6 @@ router.get('/admins', asyncHandler(async (req, res) => {
     if (seen.has(key)) continue;
     seen.add(key);
     list.push({ nickname: admin.nickname, telegram: admin.telegram });
-  }
-
-  for (const handle of ADMIN_TELEGRAMS) {
-    const key = handle.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    list.push({ nickname: null, telegram: handle });
   }
 
   res.json({ admins: list });

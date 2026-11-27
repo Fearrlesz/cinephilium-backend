@@ -6,7 +6,6 @@ process.env.TMDB_API_KEY = 'test-tmdb-key';
 process.env.ADMIN_SECRET_KEY = 'test-admin-key';
 process.env.CORS_ORIGIN = 'https://film.ru';
 process.env.CLIENT_URL = 'https://front.example.com';
-process.env.ADMIN_TELEGRAMS = 'fearrlez,asduna_piu';
 
 const { after, before, beforeEach, test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -86,25 +85,29 @@ after(async () => {
 
 // ─────────────────── ПУБЛИЧНЫЕ КОНТАКТЫ ───────────────────
 
-test('страница связи показывает телеграмы из ADMIN_TELEGRAMS', async () => {
+test('страница связи показывает телеграм действующего админа', async () => {
+  await seedUser({ nickname: 'admin/', isAdmin: true, telegram: 'fearrlez' });
+
   const response = await call('/api/contact/admins');
   assert.equal(response.status, 200);
-
-  const handles = response.json.admins.map(admin => admin.telegram);
-  assert.deepEqual(handles, ['fearrlez', 'asduna_piu']);
-  assert.equal(response.json.admins[0].nickname, null, 'запасной контакт идёт без никнейма');
+  assert.deepEqual(response.json.admins, [{ nickname: 'admin/', telegram: 'fearrlez' }]);
 });
 
-test('телеграм админа из базы добавляется к контактам без дублей', async () => {
-  await seedUser({ nickname: 'ss', isAdmin: true, telegram: 'asduna_piu' });
-  await seedUser({ nickname: 'Дмитрий', isAdmin: true, telegram: 'fearrlez' });
+test('снятый с должности админ со страницы исчезает', async () => {
+  await seedUser({ nickname: 'ss', isAdmin: false, telegram: 'former_admin' });
 
   const response = await call('/api/contact/admins');
-  const handles = response.json.admins.map(admin => admin.telegram);
-  assert.deepEqual(handles.sort(), ['asduna_piu', 'fearrlez'], 'дубли не должны появляться');
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.json.admins, [], 'без прав админа контакт не показывается');
+});
 
-  const ss = response.json.admins.find(admin => admin.nickname === 'ss');
-  assert.equal(ss.telegram, 'asduna_piu');
+test('телеграмы админов из базы отдаются без дублей', async () => {
+  await seedUser({ nickname: 'ss', isAdmin: true, telegram: 'shared_handle' });
+  await seedUser({ nickname: 'Дмитрий', isAdmin: true, telegram: 'shared_handle' });
+
+  const response = await call('/api/contact/admins');
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.json.admins.map(admin => admin.telegram), ['shared_handle'], 'дубли не должны появляться');
 });
 
 // ─────────────────── ЗАЯВКИ ───────────────────
@@ -233,12 +236,12 @@ test('админ задаёт телеграм, ссылка принимает�
   const saved = await call(`/api/admin/users/${target._id}/telegram`, {
     method: 'POST',
     token,
-    body: { telegram: 'https://t.me/asduna_piu' }
+    body: { telegram: 'https://t.me/cinephile' }
   });
   assert.equal(saved.status, 200);
-  assert.equal(saved.json.telegram, 'asduna_piu');
+  assert.equal(saved.json.telegram, 'cinephile');
 
-  assert.equal((await User.findById(target._id)).telegram, 'asduna_piu');
+  assert.equal((await User.findById(target._id)).telegram, 'cinephile');
 });
 
 test('кривой телеграм не сохраняется', async () => {

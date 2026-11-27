@@ -2,10 +2,10 @@
 /**
  * Задать телеграм пользователя (обычно админа) из терминала.
  *
- *   node scripts/set-telegram.js ss asduna_piu
- *   node scripts/set-telegram.js ss @asduna_piu
- *   node scripts/set-telegram.js ss https://t.me/asduna_piu
- *   node scripts/set-telegram.js ss ""            # очистить
+ *   node scripts/set-telegram.js "admin/" fearrlez
+ *   node scripts/set-telegram.js "admin/" @fearrlez
+ *   node scripts/set-telegram.js "admin/" https://t.me/fearrlez
+ *   node scripts/set-telegram.js "admin/" ""            # очистить
  *
  * Телеграм показывается на странице «Связь с админами».
  */
