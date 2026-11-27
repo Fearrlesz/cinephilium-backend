@@ -186,13 +186,24 @@ test('занятый никнейм не даёт создать второй а
   assert.equal(duplicate.json.error.code, 'CONFLICT');
 });
 
-test('первый пользователь пустой базы — админ без инвайта', async () => {
-  const response = await call('/api/auth/register', {
+test('первый пользователь пустой базы не становится админом автоматически', async () => {
+  // Без инвайта на пустой базе — отказ, как и на любой другой базе.
+  const withoutInvite = await call('/api/auth/register', {
     method: 'POST',
     body: { nickname: 'Основатель', password: 'password123', consent }
   });
-  assert.equal(response.status, 201);
-  assert.equal(response.json.user.isAdmin, true);
+  assert.equal(withoutInvite.status, 403);
+  assert.equal(withoutInvite.json.error.code, 'INVITE_REQUIRED');
+  assert.equal(await User.countDocuments({}), 0);
+
+  // С инвайтом первый пользователь — обычный аккаунт, без прав админа.
+  const { code } = await seedInvite();
+  const invited = await call('/api/auth/register', {
+    method: 'POST',
+    body: { nickname: 'Основатель', password: 'password123', inviteCode: code, consent }
+  });
+  assert.equal(invited.status, 201);
+  assert.equal(invited.json.user.isAdmin, false);
 });
 
 test('без согласий аккаунт не создаётся', async () => {

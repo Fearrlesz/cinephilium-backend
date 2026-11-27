@@ -19,8 +19,10 @@
     "test:poster-cors": "node --test tests/poster-cors.test.js",
     "test:rate-limit-ip": "node --test tests/rate-limit-ip.test.js",
     "test:concurrency": "node --test tests/concurrency.test.js",
+    "test:bootstrap": "node --test tests/auth-bootstrap.test.js",
     "hooks:install": "git config core.hooksPath .githooks",
-    "invite:new": "node scripts/new-invite.js"
+    "invite:new": "node scripts/new-invite.js",
+    "create-admin": "node scripts/create-admin.js"
   },
   "engines": {
     "node": ">=20.19.0"
@@ -36,6 +38,7 @@
     "express-validator": "^7.3.2",
     "helmet": "^8.3.0",
     "jsonwebtoken": "^9.0.3",
+    "mongodb": "^7.9.1",
     "mongoose": "^9.11.0"
   },
   "devDependencies": {

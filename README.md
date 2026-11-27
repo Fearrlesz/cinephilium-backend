@@ -70,6 +70,8 @@ npm start                 # http://localhost:3000/api/health
 | `REGISTRATION_MODE` | `invite` | `invite` — только по коду от админа, `open` — свободная регистрация |
 | `INVITE_TTL_DAYS` | `0` | срок жизни выданного инвайта в днях; 0 — бессрочно |
 | `PASSWORD_RESET_TTL_MIN` | `30` | сколько живёт ссылка сброса пароля от админа |
+| `ADMIN_BOOTSTRAP_TOKEN` | — | одноразовый секрет для `POST /api/auth/bootstrap`; пусто или короче 32 символов — роут отвечает 404. После создания первого админа переменную можно удалить |
+| `ADMIN_EMAIL` | — | если задан, email в запросе бутстрапа обязан совпасть с ним (регистр не важен) |
 
 Страница «Связь с админами» настраивается не через окружение, а через базу:
 на ней видны телеграмы **только действующих админов** (`User.isAdmin` + `User.telegram`).
@@ -85,7 +87,7 @@ src/server.js          точка входа: env → Mongo → listen
 src/app.js             сборка Express: cors → helmet → постеры → limiter → json → cookie → sanitizer → роуты → 404 → ошибки
 src/config/            env.js (конфиг), cors.js, scoring.js (формулы)
 src/middleware/        auth.js, security.js, errorHandler.js, validate.js
-src/models/            User, Invite, ContactRequest, Film, Rating, Review, Comment, Event, Action, Session
+src/models/            User, Invite, BootstrapLock, ContactRequest, Film, Rating, Review, Comment, Event, Action, Session
 src/routes/            по одному файлу на домен
 src/utils/             jwt, cookies, tokens, counters, poster, errors, achievements, validate, helpers, points, telegram, counterMaintenance, privacy, paging, profileTabsQuery, asyncHandler
 api/tmdb-image.js      прокси постеров (Vercel + Express)
@@ -222,8 +224,12 @@ cookie с vercel.app на onrender.com), `path: '/api/auth'`.
 (`INVITE_USED`), просроченный — `INVITE_EXPIRED`. Без кода в режиме `invite` — 403
 `INVITE_REQUIRED`, мусорный код — 400 `INVITE_INVALID`.
 
-Первый пользователь пустой базы создаётся без кода и сразу становится админом: иначе на свежей
-установке некому выдать первый инвайт. `GET /api/auth/config` сообщает фронту, нужен ли код.
+Регистрация **никогда** не выдаёт админку: на пустой базе первый зарегистрировавшийся —
+обычный пользователь, и без кода в режиме `invite` его вообще не создать. Первого админа
+оператор создаёт отдельно: `npm run create-admin -- <никнейм>` (из терминала с доступом к
+базе) или разовым `POST /api/auth/bootstrap` с секретом `ADMIN_BOOTSTRAP_TOKEN`. HTTP-бутстрап
+одноразовый: успешная попытка оставляет уникальный документ `BootstrapLock`, поэтому повтор
+и параллельные запросы получают 409. `GET /api/auth/config` сообщает фронту, нужен ли код.
 
 ### Сброс пароля
 
@@ -240,6 +246,7 @@ cookie с vercel.app на onrender.com), `path: '/api/auth'`.
 |---|---|---|
 | `users` | nickname*, password (bcrypt), email (необязательный контакт), telegram, avatar, isAdmin, invitedBy, passwordReset, totalPoints, counters (ratings, vibes, watches, …), privacy (hideProfile, hideFromFeed), diaryPrivate, achievements, pinnedAchievement (строка из achievements, B9), consent, registeredIp, trustWeight, flagged, vibeWindow (служебное) | `nickname` unique, `email` unique + sparse, `{registeredIp, registeredAt}`, `flagged` |
 | `invites` | codeHash*, codePrefix, note, createdBy, usedBy, usedAt, revokedAt, expiresAt | `codeHash` unique, `{usedAt, revokedAt, expiresAt}` |
+| `bootstraplocks` | `_id` (`admin-bootstrap`), usedAt, usedBy, ip | `_id` unique (замок одноразового бутстрапа) |
 | `contactrequests` | nickname, contact, message, status (`new`/`approved`/`rejected`), ip, inviteId, reviewedBy, reviewedAt | `{status, createdAt}`, `{ip, createdAt}` |
 | `films` | tmdbId*, title, year, posterPath, poster (legacy), description, genres, director, actors, trailer, createdBy, likesCount (публичный агрегат, weight > 0) | `tmdbId` unique |
 | `ratings` | userId, filmId, completeness (`vibe`/`full`), genrePreset, blockWeights, scores (15 полей), vibe, technicalScore, combinedScore (0 = не вычислено), textReview, likes, weight, ip, vibeCreatedAt | `{userId, filmId}` unique, `filmId`, `userId`, `{userId, vibeCreatedAt}` |
@@ -633,23 +640,25 @@ npm run test:rating-privacy  # только C-1, тоже со своей in-mem
 npm run test:poster-cors     # только CORS постеров, Mongo не нужен
 npm run test:rate-limit-ip   # только C-2, Mongo не нужен
 npm run test:concurrency     # только C-3, со своей in-memory MongoDB
+npm run test:bootstrap       # только C-4 auth, тоже со своей in-memory MongoDB
 ```
 
-348 тестов на `node:test`: 112 в основных файлах (нужен MongoDB на `127.0.0.1:27017`),
+359 тестов на `node:test`: 113 в основных файлах (нужен MongoDB на `127.0.0.1:27017`),
 17 в `vibe-rating.test.js`, 14 в `film-aggregates.test.js`, 15 в `comment-gating.test.js`,
 15 в `review-gating.test.js`, 23 в `watch-diary.test.js`, 25 в `privacy.test.js`,
 17 в `watchlist.test.js`, 19 в `film-likes.test.js`, 23 в `comment-targets.test.js`,
-22 в `profile-tabs.test.js`, 6 в `catalog-filters.test.js`, 5 в `rating-privacy.test.js`
-и 14 в `concurrency.test.js`
-— эти тринадцать сами поднимают in-memory MongoDB; `poster-cors.test.js` (6) и
+22 в `profile-tabs.test.js`, 6 в `catalog-filters.test.js`, 5 в `rating-privacy.test.js`,
+10 в `auth-bootstrap.test.js` и 14 в `concurrency.test.js`
+— эти четырнадцать сами поднимают in-memory MongoDB; `poster-cors.test.js` (6) и
 `rate-limit-ip.test.js` (15) работают вообще без БД.
 У каждого файла своя БД, поэтому параллельный запуск безопасен.
 
 | Файл | Тестов |
 |---|---|
 | `tests/auth-invite.test.js` | 14 |
+| `tests/auth-bootstrap.test.js` | 10 |
 | `tests/auth-refresh.test.js` | 13 |
-| `tests/contact.test.js` | 11 |
+| `tests/contact.test.js` | 12 |
 | `tests/counters.test.js` | 15 |
 | `tests/errorHandler.test.js` | 9 |
 | `tests/poster.test.js` | 17 |
@@ -719,6 +728,10 @@ pinnedAchievement (установка/снятие/ACHIEVEMENT_NOT_EARNED/пот
 
 `auth-invite.test.js` проверяет регистрацию по коду, отзыв/просрочку/повторное использование,
 вход по никнейму, ограничения админских роутов и одноразовую ссылку сброса пароля.
+`auth-bootstrap.test.js`: `npm run test:bootstrap` — C-4 auth: обычная регистрация на пустой
+базе не даёт админку, верный токен создаёт ровно одного админа, повтор и параллельные
+запросы получают 409, неверный токен не сжигает замок, `ADMIN_EMAIL` сверяется без учёта
+регистра, CLI-путь `createAdminAccount` работает.
 `regression.test.js` включает сквозной сценарий «регистрация по инвайту → оценка → рецензия →
 модерация» и проверки согласий и анти-накрутки.
 
@@ -737,9 +750,10 @@ pinnedAchievement (установка/снятие/ACHIEVEMENT_NOT_EARNED/пот
    миграция пользователей не нужна: старые записи просто входят под своим ником.
 2. **Достижения и топ будут по нулям.** Они читают `counters`, которого у старых пользователей нет.
    `migrate-counters.js` пересчитывает счётчики по фактическим документам.
-3. **Новым пользователям нужен инвайт.** Если на проде ещё нет ни одного админа — либо выдай код
-   из терминала (`scripts/new-invite.js`), либо разреши бутстрап: на пустой базе первый
-   зарегистрировавшийся становится админом автоматически.
+3. **Новым пользователям нужен инвайт, а первый админ создаётся отдельно.** Если на проде
+   ещё нет ни одного админа, `npm run create-admin -- <никнейм>` (или разовый
+   `POST /api/auth/bootstrap` с `ADMIN_BOOTSTRAP_TOKEN`). Регистрация админку больше не
+   выдаёт: первый зарегистрировавшийся — обычный пользователь. Дальше админ выдаёт коды.
 
 Порядок действий (на сервере, где есть доступ к базе):
 
@@ -754,7 +768,8 @@ export JWT_ACCESS_SECRET=... JWT_REFRESH_SECRET=... TMDB_API_KEY=... ADMIN_SECRE
 # 2. Зависимости и тесты (быстрая проверка, что код рабочий)
 npm ci && npm test
 
-# 3. Инвайт для первого нового пользователя (на пустой базе не нужен)
+# 3. Первый админ (если его ещё нет), затем инвайт для нового пользователя
+npm run create-admin -- <никнейм>
 node scripts/new-invite.js 1
 
 # 4. Счётчики: оценки, рецензии, комментарии, лайки
@@ -975,8 +990,9 @@ node scripts/add-pinned-achievement.js --dry-run
    CORS заблокирует запросы, а ссылка сброса пароля уйдёт не туда.
 
 **Регистрация:** почта и SMTP не используются. По умолчанию `REGISTRATION_MODE=invite` —
-после деплоя войди под админом и выдай коды (`POST /api/admin/invites` или
-`node scripts/new-invite.js`), ссылку сброса пароля также выдаёт админ.
+сначала создай первого админа командой `npm run create-admin -- <никнейм>` (регистрация
+админку больше не выдаёт), затем войди под ним и выдай коды (`POST /api/admin/invites` или
+`node scripts/new-invite.js`). Ссылку сброса пароля также выдаёт админ.
 
 ---
 
@@ -984,6 +1000,7 @@ node scripts/add-pinned-achievement.js --dry-run
 
 ```bash
 node scripts/new-invite.js 5                # выдать 5 инвайт-кодов
+npm run create-admin -- <никнейм>           # создать первого админа (без инвайта)
 node scripts/make-admin.js <никнейм>        # выдать права админа (--revoke снять)
 node scripts/set-telegram.js <никнейм> @tg  # телеграм для страницы связи
 node scripts/migrate-counters.js          # первичный расчёт counters

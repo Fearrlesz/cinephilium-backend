@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 /**
- * Демонстрация механики регистрации: инвайт → аккаунт → вход → сброс пароля.
+ * Демонстрация механики регистрации: бутстрап админа → инвайт → аккаунт → вход → сброс пароля.
  *
- * Перед запуском подними бэкенд на отдельной базе:
- *   PORT=3100 MONGODB_URI=mongodb://127.0.0.1:27017/cinephilium-demo node src/server.js
+ * Перед запуском подними бэкенд на отдельной базе (ADMIN_BOOTSTRAP_TOKEN должен совпадать
+ * с тем, что передаёшь скрипту):
+ *   PORT=3100 ADMIN_BOOTSTRAP_TOKEN=<32+ символа> \
+ *     MONGODB_URI=mongodb://127.0.0.1:27017/cinephilium-demo node src/server.js
  * затем:
- *   node scripts/demo-registration.js
+ *   ADMIN_BOOTSTRAP_TOKEN=<тот же токен> node scripts/demo-registration.js
  *
  * Работает только с локальной базой (127.0.0.1) и очищает её перед прогоном,
  * чтобы шаги были воспроизводимы. Это учебный сценарий, а не часть приложения.
@@ -16,6 +18,7 @@ const mongoose = require('mongoose');
 
 const BASE = process.env.DEMO_BASE_URL || 'http://127.0.0.1:3100/api';
 const DB_URI = 'mongodb://127.0.0.1:27017/cinephilium-demo';
+const BOOTSTRAP_TOKEN = process.env.ADMIN_BOOTSTRAP_TOKEN;
 
 function step(title) {
   console.log(`\n=== ${title} ===`);
@@ -44,6 +47,10 @@ function show(label, result) {
 const consent = { personalData: true, cookies: true };
 
 async function main() {
+  if (!BOOTSTRAP_TOKEN || BOOTSTRAP_TOKEN.length < 32) {
+    throw new Error('Задайте ADMIN_BOOTSTRAP_TOKEN (не короче 32 символов) — тот же, что у сервера');
+  }
+
   // Чистая база — иначе «первый пользователь» не будет первым.
   await mongoose.connect(DB_URI);
   await mongoose.connection.dropDatabase();
@@ -53,14 +60,20 @@ async function main() {
   step('1. Что говорит сервер о регистрации');
   show('GET /auth/config', await call('/auth/config'));
 
-  step('2. Первый пользователь на пустой базе — без инвайта, сразу админ');
-  const admin = await call('/auth/register', {
+  step('2. Первый админ на пустой базе — одноразовый бутстрап, не регистрация');
+  const admin = await call('/auth/bootstrap', {
     method: 'POST',
-    body: { nickname: 'Дмитрий', password: 'admin-password', consent }
+    body: {
+      nickname: 'Дмитрий',
+      password: 'admin-password',
+      bootstrapToken: BOOTSTRAP_TOKEN,
+      consent
+    }
   });
-  show('POST /auth/register', admin);
-  const adminToken = admin.json.accessToken;
-  console.log(`   isAdmin = ${admin.json.user.isAdmin}, токен выдан: ${Boolean(adminToken)}`);
+  show('POST /auth/bootstrap', admin);
+  const adminToken = admin.json?.accessToken;
+  console.log(`   isAdmin = ${admin.json?.user?.isAdmin}, токен выдан: ${Boolean(adminToken)}`);
+  if (admin.status !== 201) return;
 
   step('3. Админ выдаёт инвайт-код');
   const invite = await call('/admin/invites', {

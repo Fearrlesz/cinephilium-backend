@@ -1,9 +1,12 @@
+const crypto   = require('node:crypto');
 const express  = require('express');
 const bcrypt   = require('bcryptjs');
 const { body } = require('express-validator');
 const User     = require('../models/User');
 const Invite   = require('../models/Invite');
 const Session  = require('../models/Session');
+const BootstrapLock = require('../models/BootstrapLock');
+const { createAdminAccount } = require('../services/adminBootstrap');
 const { authLimiter, registerLimiter } = require('../middleware/security');
 const { authenticate } = require('../middleware/auth');
 const {
@@ -12,7 +15,13 @@ const {
   REGISTRATION_MODE
 } = require('../config/env');
 const asyncHandler = require('../utils/asyncHandler');
-const { UnauthorizedError, ConflictError, ValidationError, AppError } = require('../utils/errors');
+const {
+  UnauthorizedError,
+  ConflictError,
+  ValidationError,
+  NotFoundError,
+  AppError
+} = require('../utils/errors');
 const { checkValidation } = require('../utils/validate');
 const { hashToken, normalizeInviteCode } = require('../utils/tokens');
 const { signAccessToken, signRefreshToken, verifyRefreshToken } = require('../utils/jwt');
@@ -43,6 +52,54 @@ async function issueTokens(user, req, res) {
   await session.save();
   setRefreshCookie(res, refreshToken);
   return signAccessToken(user._id);
+}
+
+/* ── Бутстрап первого администратора (C-4 auth) ───────────────────────────
+ *
+ * Регистрация больше никогда не смотрит на количество пользователей: раньше
+ * `estimatedDocumentCount() === 0` давал админку первому зарегистрировавшемуся,
+ * а два параллельных запроса оба видели 0 и оба становились админами.
+ *
+ * Теперь бутстрап — отдельная операция с одноразовым секретом из окружения.
+ * Секрет сверяется в постоянное время, успешная попытка оставляет уникальный
+ * документ BootstrapLock, поэтому повторить её нельзя даже с тем же токеном.
+ */
+
+const BOOTSTRAP_LOCK_ID = 'admin-bootstrap';
+const BOOTSTRAP_TOKEN_MIN_LENGTH = 32;
+let warnedShortBootstrapToken = false;
+
+function configuredBootstrapToken() {
+  const raw = process.env.ADMIN_BOOTSTRAP_TOKEN;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+
+  const token = raw.trim();
+  if (token.length < BOOTSTRAP_TOKEN_MIN_LENGTH) {
+    if (!warnedShortBootstrapToken) {
+      warnedShortBootstrapToken = true;
+      console.warn(
+        `[security] ADMIN_BOOTSTRAP_TOKEN короче ${BOOTSTRAP_TOKEN_MIN_LENGTH} символов — бутстрап отключён`
+      );
+    }
+    return null;
+  }
+  return token;
+}
+
+// Пока токен не задан, роут отвечает 404 так же, как любой неизвестный путь:
+// не раскрываем существование бутстрапа и не гоняем валидаторы.
+function bootstrapEnabled(_req, _res, next) {
+  if (!configuredBootstrapToken()) return next(new NotFoundError('Маршрут не найден'));
+  return next();
+}
+
+function tokensEqual(a, b) {
+  const digest = value => crypto.createHash('sha256').update(String(value)).digest();
+  return crypto.timingSafeEqual(digest(a), digest(b));
+}
+
+function expectedAdminEmail() {
+  return String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
 }
 
 function inviteIsExpired(invite, now = new Date()) {
@@ -111,26 +168,21 @@ router.post('/register', registerLimiter, authLimiter, [
   const existingNickname = await User.findOne({ nickname });
   if (existingNickname) throw new ConflictError('Этот никнейм уже занят');
 
-  // Первый аккаунт на пустой базе создаём без инвайта и сразу админом:
-  // иначе на свежей установке некому выдать первый код.
-  const userCount = await User.estimatedDocumentCount();
-  const isBootstrap = userCount === 0;
-
+  // Бутстрапа здесь больше нет: на пустой базе первый зарегистрировавшийся —
+  // обычный пользователь, а не админ. Первого админа создаёт оператор через
+  // `npm run create-admin` или одноразовый POST /api/auth/bootstrap.
   let invite = null;
-  if (!isBootstrap) {
-    const hasInvite = typeof inviteCode === 'string' && normalizeInviteCode(inviteCode).length > 0;
-    if (hasInvite) {
-      invite = await findUsableInvite(inviteCode);
-    } else if (REGISTRATION_MODE === 'invite') {
-      throw new AppError('INVITE_REQUIRED', 'Для регистрации нужен инвайт-код', 403);
-    }
+  const hasInvite = typeof inviteCode === 'string' && normalizeInviteCode(inviteCode).length > 0;
+  if (hasInvite) {
+    invite = await findUsableInvite(inviteCode);
+  } else if (REGISTRATION_MODE === 'invite') {
+    throw new AppError('INVITE_REQUIRED', 'Для регистрации нужен инвайт-код', 403);
   }
 
   const hashedPassword = await bcrypt.hash(password, 10);
   const user = new User({
     nickname,
     password: hashedPassword,
-    isAdmin: isBootstrap,
     invitedBy: invite?.createdBy || null,
     registeredIp: req.ip,
     consent: {
@@ -155,7 +207,94 @@ router.post('/register', registerLimiter, authLimiter, [
   return res.status(201).json({
     accessToken,
     user: publicUser(user),
-    message: isBootstrap ? 'Аккаунт администратора создан' : 'Аккаунт создан'
+    message: 'Аккаунт создан'
+  });
+}));
+
+// POST /api/auth/bootstrap — одноразовое создание первого администратора.
+//
+// Включается только переменной ADMIN_BOOTSTRAP_TOKEN (не короче 32 символов).
+// Пока в базе есть админ или замок уже использован, роут отвечает 409. Это
+// аварийный/первичный вход для пустой или восстановленной базы; в обычной
+// работе достаточно `npm run create-admin`.
+router.post('/bootstrap', authLimiter, bootstrapEnabled, [
+  body('nickname').trim().isLength({ min: 2, max: 50 }).withMessage('Никнейм должен быть от 2 до 50 символов'),
+  body('password').isLength({ min: 8 }).withMessage('Пароль должен быть минимум 8 символов'),
+  body('bootstrapToken').isString().notEmpty().withMessage('Нужен токен бутстрапа'),
+  body('email').optional({ nullable: true }).isEmail().withMessage('Некорректный email')
+], asyncHandler(async (req, res, next) => {
+  if (checkValidation(req, next)) return;
+
+  const consent = req.body.consent;
+  if (!consent || consent.personalData !== true || consent.cookies !== true) {
+    throw new ValidationError('Нужно согласие на обработку персональных данных и использование cookie');
+  }
+
+  const configuredToken = configuredBootstrapToken();
+  if (!configuredToken || !tokensEqual(req.body.bootstrapToken, configuredToken)) {
+    throw new AppError('BOOTSTRAP_FORBIDDEN', 'Бутстрап недоступен', 403);
+  }
+
+  // Если ADMIN_EMAIL задан, аккаунт можно создать только на этот адрес:
+  // одного украденного токена недостаточно. Если не задан — почта не нужна.
+  const adminEmail = expectedAdminEmail();
+  const providedEmail = String(req.body.email || '').trim().toLowerCase();
+  if (adminEmail && providedEmail !== adminEmail) {
+    throw new AppError('BOOTSTRAP_FORBIDDEN', 'Бутстрап недоступен', 403);
+  }
+
+  if (await User.exists({ isAdmin: true })) {
+    throw new AppError('BOOTSTRAP_NOT_AVAILABLE', 'Администратор уже существует', 409);
+  }
+
+  // Уникальный `_id` — атомарный замок. Из двух параллельных запросов
+  // `create()` проходит ровно у одного, второй получает duplicate key.
+  try {
+    await BootstrapLock.create({ _id: BOOTSTRAP_LOCK_ID, ip: req.ip });
+  } catch (error) {
+    if (error?.code === 11000) {
+      throw new AppError('BOOTSTRAP_ALREADY_USED', 'Бутстрап уже использован', 409);
+    }
+    throw error;
+  }
+
+  let user = null;
+  try {
+    user = await createAdminAccount({
+      nickname: req.body.nickname,
+      password: req.body.password,
+      email: providedEmail || adminEmail || null,
+      registeredIp: req.ip,
+      consent: {
+        personalData: true,
+        cookies: true,
+        version: String(consent.version || '1.0'),
+        acceptedAt: new Date(),
+        ip: req.ip
+      }
+    });
+    await BootstrapLock.updateOne({ _id: BOOTSTRAP_LOCK_ID }, { $set: { usedBy: user._id } });
+  } catch (error) {
+    // Аккаунт не создался — освобождаем замок, чтобы оператор мог повторить.
+    if (user) await User.deleteOne({ _id: user._id }).catch(() => {});
+    await BootstrapLock.deleteOne({ _id: BOOTSTRAP_LOCK_ID }).catch(() => {});
+    throw error;
+  }
+
+  let accessToken;
+  try {
+    accessToken = await issueTokens(user, req, res);
+  } catch (error) {
+    // Админ без сессии бесполезен: откатываем и аккаунт, и замок.
+    await User.deleteOne({ _id: user._id }).catch(() => {});
+    await BootstrapLock.deleteOne({ _id: BOOTSTRAP_LOCK_ID }).catch(() => {});
+    throw error;
+  }
+
+  return res.status(201).json({
+    accessToken,
+    user: publicUser(user),
+    message: 'Аккаунт администратора создан'
   });
 }));
 

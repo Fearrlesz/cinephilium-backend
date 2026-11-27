@@ -132,7 +132,7 @@ after(async () => {
 // ─────────────────────────── AUTH ───────────────────────────
 
 test('регистрация по инвайту: сразу токен, повторный код не срабатывает', async () => {
-  await createUser(); // база не пустая — бутстрап-режим выключен
+  await createUser(); // база не пустая — регистрация идёт только по инвайту
   const code = await createInvite();
 
   const registered = await call('/api/auth/register', {
@@ -194,8 +194,8 @@ test('без инвайта регистрация закрыта, код нуж
   assert.equal(await User.countDocuments({}), 1, 'неудачные попытки не должны создавать аккаунты');
 });
 
-test('первый пользователь пустой базы становится админом без инвайта', async () => {
-  const first = await call('/api/auth/register', {
+test('первый пользователь пустой базы не становится админом без инвайта', async () => {
+  const withoutInvite = await call('/api/auth/register', {
     method: 'POST',
     body: {
       nickname: 'Основатель',
@@ -203,8 +203,22 @@ test('первый пользователь пустой базы станови
       consent: { personalData: true, cookies: true }
     }
   });
-  assert.equal(first.status, 201);
-  assert.equal(first.json.user.isAdmin, true);
+  assert.equal(withoutInvite.status, 403);
+  assert.equal(withoutInvite.json.error.code, 'INVITE_REQUIRED');
+  assert.equal(await User.countDocuments({}), 0);
+
+  const code = await createInvite();
+  const invited = await call('/api/auth/register', {
+    method: 'POST',
+    body: {
+      nickname: 'Основатель',
+      password: 'password123',
+      inviteCode: code,
+      consent: { personalData: true, cookies: true }
+    }
+  });
+  assert.equal(invited.status, 201);
+  assert.equal(invited.json.user.isAdmin, false);
 });
 
 test('логин, /me, ротация refresh и выход', async () => {
