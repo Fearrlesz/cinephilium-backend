@@ -365,9 +365,15 @@ cookie с vercel.app на onrender.com), `path: '/api/auth'`.
 `_id`, `tmdbId`, `title`, `year`, `posterPath`, `poster`, `genres`, `likesCount`
 плюс `averageTechnical`/`averageRating`/`averageVibe`/`averageCombined` и счётчики.
 `description`, `director`, `actors`, `trailer`, `createdBy`, а с B-FILM ещё и
-credits/медиа, в списки не попадают: их отдаёт только `GET /api/films/:id`.
-Белый список применяется дважды — `$project` в Mongo-пайплайне (тяжёлые поля не
-приезжают из базы) и `shapeFilmAggregates` (страховка на уровне ответа).
+credits/медиа, в списки не попадают. Белый список применяется дважды — `$project`
+в Mongo-пайплайне (тяжёлые поля не приезжают из базы) и `shapeFilmAggregates`
+(страховка на уровне ответа).
+
+`GET /api/films/:id` собирает ответ по отдельному белому списку
+`FILM_DETAIL_FIELDS`: поля карточки плюс `description`, `director`, `actors`,
+`trailer`, `createdAt`. `createdBy` не входит и здесь: это служебная ссылка,
+фронтенду она не нужна. Новые поля B-FILM (credits/медиа/studios) нужно добавлять
+в список явно — сами они в ответ не попадут.
 
 ### Контент
 

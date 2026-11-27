@@ -2,6 +2,28 @@
 
 **Дата и время среза: 03.11.2026 (Europe/Moscow, UTC+03:00)**
 
+## B-FILM/2 — страница фильма отдаёт белый список
+
+**Дата: 28.11.2026.**
+
+### Смысл
+
+`GET /api/films/:id` собирал ответ через `...film`: наружу уходили `createdBy`,
+`__v` и любое новое поле схемы. С B-FILM это снова потянуло бы credits/медиа,
+хотя странице нужен предсказуемый контракт.
+
+Теперь у страницы свой белый список `FILM_DETAIL_FIELDS`: `_id`, `tmdbId`,
+`title`, `year`, `posterPath`, `poster`, `description`, `genres`, `director`,
+`actors`, `trailer`, `likesCount`, `createdAt` плюс средние и счётчики.
+`createdBy` в него не входит. `shapeFilmAggregates` и `FILM_CARD_STAGES` не
+менялись.
+
+### Проверка
+
+`tests/film-card-fields.test.js` (4): каталог/топ — только карточка, `sort=new`,
+страница отдаёт все поля `FILM_DETAIL_FIELDS`, не отдаёт `createdBy`/`__v`,
+средние `null → 0`. Всего **372 теста**, все зелёные.
+
 ## B-FILM — списки фильмов отдают только карточку
 
 **Дата: 27.11.2026.**

@@ -77,6 +77,28 @@ const FILM_CARD_FIELDS = Object.freeze([
   'likesCount'
 ]);
 
+// Белый список страницы фильма. Отличие от карточки — текстовые и справочные
+// поля, которые нужны только ей. createdBy сюда сознательно не входит: это
+// служебная ссылка на автора импорта, фронтенд её не читает (ему нужен только
+// _id). B-FILM: enrichment/media/studios появятся позже — добавлять их сюда
+// осознанно, иначе они снова начнут утекать из документа целиком.
+const FILM_DETAIL_FIELDS = Object.freeze([
+  '_id',
+  'tmdbId',
+  'title',
+  'year',
+  'posterPath',
+  'poster',      // legacy-поле, его читает старый фронтенд
+  'description',
+  'genres',
+  'director',
+  'actors',
+  'trailer',
+  'likesCount',
+  'createdAt'
+  // B-FILM: enrichment, media, studios — зарезервировано, в схеме пока нет.
+]);
+
 const FILM_STAT_FIELDS = Object.freeze([
   'averageTechnical',
   'averageVibe',
@@ -184,20 +206,39 @@ function shapeFilmAggregates(film) {
   };
 }
 
+// Собирает только поля страницы. Та же own-property проверка, что в
+// pickCardFields: отсутствующее в документе поле не должно появляться ключом
+// со значением undefined.
+function pickDetailFields(film) {
+  const source = typeof film?.toObject === 'function' ? film.toObject() : film;
+  if (!source) return {};
+
+  const detail = {};
+  for (const field of FILM_DETAIL_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(source, field)) {
+      detail[field] = source[field];
+    }
+  }
+  return detail;
+}
+
 /**
  * Форма страницы фильма. Отличие от списков ровно одно: отсутствующее среднее
  * здесь 0, а не null — «ноль как маркер» это уже язык B1 (DECISION 2A), и фронт
  * показывает на нём «Нет оценок». Не падаем и не отдаём null.
+ *
+ * DECISION: страница больше не спредит документ целиком. Раньше ...film отдавал
+ * createdBy и всё, что появится в схеме; теперь ответ собирается по
+ * FILM_DETAIL_FIELDS, как карточка. Новое поле не утечёт само — его нужно
+ * добавить в список.
  */
 function shapeFilmDetail(film) {
   const averageTechnical = roundNullable(film.averageTechnical) ?? 0;
   const averageVibe = roundNullable(film.averageVibe) ?? 0;
   const averageCombined = roundNullable(film.averageCombined) ?? 0;
 
-  // Страница фильма — единственное место, где документ отдаётся целиком:
-  // описание, режиссёр, актёры, трейлер и будущие credits/медиа B-FILM.
   return {
-    ...film,
+    ...pickDetailFields(film),
     averageTechnical,
     averageRating: averageTechnical,
     averageVibe,
@@ -212,6 +253,7 @@ module.exports = {
   SORT_AXES,
   sortFieldFor,
   FILM_CARD_FIELDS,
+  FILM_DETAIL_FIELDS,
   FILM_STATS_STAGES,
   FILM_CARD_STAGES,
   participantMatch,

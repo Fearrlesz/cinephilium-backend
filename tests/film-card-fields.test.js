@@ -3,7 +3,7 @@
 // Это не косметика: старый shapeFilmAggregates делал ...film, поэтому в каталог
 // и топ попадали createdBy, description, actors, trailer, а с B-FILM попали бы
 // credits/медиа. Проверяем контракт на уровне HTTP: список — белый список,
-// страница фильма — полный документ.
+// страница фильма — отдельный белый список без createdBy.
 process.env.NODE_ENV = 'test';
 process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/placeholder';
 process.env.JWT_ACCESS_SECRET = 'film-card-test-access';
@@ -20,13 +20,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
+const { FILM_DETAIL_FIELDS } = require('../src/utils/filmAggregates');
 
 let mongod;
 let server;
 let baseUrl;
 let dbPath;
 let filmId;
-let ownerId;
 
 const FORBIDDEN_IN_LIST = ['createdBy', 'description', 'director', 'actors', 'trailer'];
 
@@ -69,7 +69,6 @@ before(async () => {
   const User = require('../src/models/User');
 
   const owner = await User.create({ nickname: 'card-owner', password: 'hash' });
-  ownerId = String(owner._id);
 
   const film = await Film.create({
     tmdbId: 12345,
@@ -129,14 +128,36 @@ test('sort=new не ломается: createdAt остаётся внутри п
   assert.deepEqual(data.films.map(film => film.title), ['Карточка']);
 });
 
-test('GET /api/films/:id отдаёт полный документ', async () => {
+test('GET /api/films/:id отдаёт белый список страницы, без createdBy', async () => {
   const { status, data } = await get(`/api/films/${filmId}`);
   assert.equal(status, 200);
+
+  // createdBy — служебная ссылка автора импорта, клиенту не нужна.
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(data, 'createdBy'),
+    false,
+    'страница не должна отдавать createdBy'
+  );
+  // __v и прочие поля документа тоже не должны просочиться через ...film.
+  assert.equal(Object.prototype.hasOwnProperty.call(data, '__v'), false);
+
+  for (const field of FILM_DETAIL_FIELDS) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(data, field),
+      true,
+      `страница должна отдавать ${field}`
+    );
+  }
+
   assert.equal(data.description, 'Описание, которое нужно только странице фильма');
   assert.equal(data.director, 'Режиссёр');
   assert.deepEqual(data.actors, ['Актёр']);
   assert.equal(data.trailer, 'https://youtube.example/trailer');
-  assert.equal(String(data.createdBy), ownerId);
-  assert.equal(data.averageTechnical, 0); // на странице фильма null превращается в 0
+  // Средние: null (нет полных оценок) на странице превращается в 0.
+  assert.equal(data.averageTechnical, 0);
+  assert.equal(data.averageRating, 0);
+  assert.equal(data.averageCombined, 0);
   assert.equal(data.averageVibe, 8);
+  assert.equal(data.fullCount, 0);
+  assert.equal(data.vibesCount, 1);
 });
