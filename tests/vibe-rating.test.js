@@ -551,10 +551,10 @@ test('completeness отдаётся везде, где API возвращает 
   assert.equal(myRatings.json[0].completeness, 'vibe');
 
   const filmRatings = await call(`/api/films/${film._id}/ratings`);
-  assert.equal(filmRatings.json[0].rating.completeness, 'vibe');
+  assert.equal(filmRatings.json.ratings[0].rating.completeness, 'vibe');
 
   const filmUsers = await call(`/api/films/${film._id}/users`);
-  assert.equal(filmUsers.json[0].rating.completeness, 'vibe');
+  assert.equal(filmUsers.json.users[0].rating.completeness, 'vibe');
 
   const details = await call(`/api/ratings/${ratingId}/details`);
   assert.equal(details.json.completeness, 'vibe');

@@ -14,6 +14,7 @@ const { generateInviteCode, hashToken, generateResetToken } = require('../utils/
 const { normalizeTelegram, isValidTelegram } = require('../utils/telegram');
 const ContactRequest = require('../models/ContactRequest');
 const { PASSWORD_RESET_TTL_MIN, INVITE_TTL_DAYS } = require('../config/env');
+const { parsePaging, paginationMeta } = require('../utils/paging');
 
 const asyncHandler = require('../utils/asyncHandler');
 const { NotFoundError, ForbiddenError, AppError } = require('../utils/errors');
@@ -70,14 +71,21 @@ router.post('/make', [
 // заполнен (сервер берёт его из рецензии), поэтому заголовок фильма остаётся
 // в контексте, а модератор видит, к какому слою относится комментарий.
 router.get('/pending/comments', authenticate, isAdmin, asyncHandler(async (req, res, next) => {
-  try {
-    const comments = await Comment.find({ status: 'pending' })
+  // DECISION: очередь модерации тоже листается — pending может накопиться,
+  // и отдавать всё разом дорого. Лимит 20 (максимум 100) как у остальных списков.
+  const { page, limit, skip } = parsePaging(req.query);
+
+  const [comments, total] = await Promise.all([
+    Comment.find({ status: 'pending' })
       .populate('userId', 'nickname')
-      .populate('filmId', 'title');
-    res.json(comments);
-  } catch (error) {
-    throw error;
-  }
+      .populate('filmId', 'title')
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit),
+    Comment.countDocuments({ status: 'pending' })
+  ]);
+
+  res.json({ comments, pagination: paginationMeta({ page, limit, total }) });
 }));
 
 // GET /api/admin/pending/reviews
@@ -85,14 +93,22 @@ router.get('/pending/comments', authenticate, isAdmin, asyncHandler(async (req, 
 // обязан прочитать её целиком, иначе не сможет принять решение. Скрытие спойлера —
 // только публичный фронт.
 router.get('/pending/reviews', authenticate, isAdmin, asyncHandler(async (req, res, next) => {
-  try {
-    const reviews = await Review.find({ status: 'pending' })
+  // DECISION: тот же пагинированный контракт, что и у pending/comments;
+  // сортировка createdAt:-1 — модератор видит новые заявки первыми,
+  // хвост очереди доступен через page.
+  const { page, limit, skip } = parsePaging(req.query);
+
+  const [reviews, total] = await Promise.all([
+    Review.find({ status: 'pending' })
       .populate('userId', 'nickname')
-      .populate('filmId', 'title');
-    res.json(reviews);
-  } catch (error) {
-    throw error;
-  }
+      .populate('filmId', 'title')
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit),
+    Review.countDocuments({ status: 'pending' })
+  ]);
+
+  res.json({ reviews, pagination: paginationMeta({ page, limit, total }) });
 }));
 
 // PUT /api/admin/comments/:id/approve

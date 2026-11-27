@@ -16,6 +16,7 @@ const { REVIEW_RATING_SELECT } = require('../utils/ratingView');
 const { toPublicReview } = require('../utils/reviewView');
 const { requireRatingForFilm } = require('../utils/ratingGate');
 const { findOwnWatch, setWatchLink } = require('../utils/watchLink');
+const { parsePaging, paginationMeta } = require('../utils/paging');
 
 const asyncHandler = require('../utils/asyncHandler');
 const { NotFoundError, ValidationError } = require('../utils/errors');
@@ -121,16 +122,26 @@ router.post('/', writeLimiter, [
 // GET /api/reviews/user
 router.get('/user', authenticate, asyncHandler(async (req, res, next) => {
   try {
-    const reviews = await Review.find({ userId: req.userId })
-      .populate('userId', 'nickname isAdmin')
-      .populate('filmId', 'title poster posterPath year')
-      .populate('ratingId', REVIEW_RATING_SELECT)
-      .sort({ createdAt: -1 });
+    const { page, limit, skip } = parsePaging(req.query);
 
-    res.json(reviews.map(review => ({
-      ...toPublicReview(review),
-      filmId: withPosterUrl(review.filmId, req)
-    })));
+    const [reviews, total] = await Promise.all([
+      Review.find({ userId: req.userId })
+        .populate('userId', 'nickname isAdmin')
+        .populate('filmId', 'title poster posterPath year')
+        .populate('ratingId', REVIEW_RATING_SELECT)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit),
+      Review.countDocuments({ userId: req.userId })
+    ]);
+
+    res.json({
+      reviews: reviews.map(review => ({
+        ...toPublicReview(review),
+        filmId: withPosterUrl(review.filmId, req)
+      })),
+      pagination: paginationMeta({ page, limit, total })
+    });
   } catch (error) {
     throw error;
   }
@@ -199,19 +210,31 @@ router.get('/:filmId', validateObjectId('filmId'), asyncHandler(async (req, res,
         ? { $or: [{ status: 'approved' }, { status: 'pending', userId: viewerId }] }
         : { status: 'approved' };
 
-    const reviews = await Review.find({
-      filmId: req.params.filmId,
-      ...visibility
-    })
-      .populate('userId', 'nickname isAdmin')
-      .populate('filmId', 'title poster posterPath')
-      .populate('ratingId', REVIEW_RATING_SELECT)
-      .sort({ createdAt: -1 });
+    const { page, limit, skip } = parsePaging(req.query);
 
-    res.json(reviews.map(review => ({
-      ...toPublicReview(review),
-      filmId: withPosterUrl(review.filmId, req)
-    })));
+    // DECISION: один и тот же filter идёт в find и countDocuments. Иначе
+    // count считал бы все рецензии фильма, включая чужие pending, и pages
+    // обещал бы страницы, которых зритель не увидит.
+    const filter = { filmId: req.params.filmId, ...visibility };
+
+    const [reviews, total] = await Promise.all([
+      Review.find(filter)
+        .populate('userId', 'nickname isAdmin')
+        .populate('filmId', 'title poster posterPath')
+        .populate('ratingId', REVIEW_RATING_SELECT)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit),
+      Review.countDocuments(filter)
+    ]);
+
+    res.json({
+      reviews: reviews.map(review => ({
+        ...toPublicReview(review),
+        filmId: withPosterUrl(review.filmId, req)
+      })),
+      pagination: paginationMeta({ page, limit, total })
+    });
   } catch (error) {
     throw error;
   }

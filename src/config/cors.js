@@ -14,7 +14,12 @@ console.log('✅ Разрешённые CORS-источники:', allowedOrigin
 const corsMiddleware = cors({
   origin: allowedOrigins,
   credentials: true,
-  allowedHeaders: ['Content-Type', 'Authorization']
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  // DECISION: preflight кэшируется 10 минут. На странице фильма 20 запросов,
+  // и без maxAge браузер шлёт OPTIONS на каждый — вдвое больше трафика и
+  // лишние походы в лимитер. 204 — штатный ответ на preflight без тела.
+  maxAge: 600,
+  optionsSuccessStatus: 204
 });
 
 module.exports = corsMiddleware;

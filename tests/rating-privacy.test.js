@@ -246,8 +246,8 @@ test('C-1: публичные DTO сохраняют контракт фронт
 
   const reviews = await call(`/api/reviews/${film._id}`);
   assert.equal(reviews.status, 200, reviews.text);
-  assert.equal(reviews.json.length, 1);
-  const embedded = reviews.json[0].ratingId;
+  assert.equal(reviews.json.reviews.length, 1);
+  const embedded = reviews.json.reviews[0].ratingId;
   // Баллы нужны карточке рецензии, а служебные поля — нет.
   assert.equal(String(embedded._id), String(rating._id));
   assert.equal(embedded.combinedScore, 77);

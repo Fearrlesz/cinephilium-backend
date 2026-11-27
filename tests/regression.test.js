@@ -513,14 +513,14 @@ test('автор видит свой черновик рецензии в спи
   assert.equal(created.json.status, 'pending');
 
   const anonymous = await call(`/api/reviews/${film._id}`);
-  assert.equal(anonymous.json.length, 0, 'аноним видит черновик');
+  assert.equal(anonymous.json.reviews.length, 0, 'аноним видит черновик');
 
   const other = await call(`/api/reviews/${film._id}`, { token: signAccessToken(stranger._id) });
-  assert.equal(other.json.length, 0, 'чужой видит чужой черновик');
+  assert.equal(other.json.reviews.length, 0, 'чужой видит чужой черновик');
 
   const own = await call(`/api/reviews/${film._id}`, { token });
-  assert.equal(own.json.length, 1, 'автор не видит свой черновик в карточке фильма');
-  assert.equal(own.json[0].status, 'pending');
+  assert.equal(own.json.reviews.length, 1, 'автор не видит свой черновик в карточке фильма');
+  assert.equal(own.json.reviews[0].status, 'pending');
 });
 
 test('автор видит свой черновик комментария в списке фильма, чужой — нет', async () => {
@@ -540,14 +540,14 @@ test('автор видит свой черновик комментария в 
   assert.equal(created.json.status, 'pending');
 
   const anonymous = await call(`/api/comments/${film._id}`);
-  assert.equal(anonymous.json.length, 0, 'аноним видит черновик');
+  assert.equal(anonymous.json.comments.length, 0, 'аноним видит черновик');
 
   const other = await call(`/api/comments/${film._id}`, { token: signAccessToken(stranger._id) });
-  assert.equal(other.json.length, 0, 'чужой видит чужой черновик');
+  assert.equal(other.json.comments.length, 0, 'чужой видит чужой черновик');
 
   const own = await call(`/api/comments/${film._id}`, { token });
-  assert.equal(own.json.length, 1, 'автор не видит свой черновик в карточке фильма');
-  assert.equal(own.json[0].status, 'pending');
+  assert.equal(own.json.comments.length, 1, 'автор не видит свой черновик в карточке фильма');
+  assert.equal(own.json.comments[0].status, 'pending');
 });
 
 test('оценки с нулевым весом не попадают в списки оценок фильма', async () => {
@@ -560,13 +560,13 @@ test('оценки с нулевым весом не попадают в спи�
 
   const ratings = await call(`/api/films/${film._id}/ratings`);
   assert.equal(ratings.status, 200);
-  assert.equal(ratings.json.length, 1, 'оценка с weight: 0 попала в список оценок');
-  assert.equal(String(ratings.json[0].rating._id), String(visible._id));
+  assert.equal(ratings.json.ratings.length, 1, 'оценка с weight: 0 попала в список оценок');
+  assert.equal(String(ratings.json.ratings[0].rating._id), String(visible._id));
 
   const users = await call(`/api/films/${film._id}/users`);
   assert.equal(users.status, 200);
-  assert.equal(users.json.length, 1, 'оценка с weight: 0 попала в список оценивших');
-  assert.equal(String(users.json[0].rating._id), String(visible._id));
+  assert.equal(users.json.users.length, 1, 'оценка с weight: 0 попала в список оценивших');
+  assert.equal(String(users.json.users[0].rating._id), String(visible._id));
 });
 
 // ─────────────────────────── ADMIN ───────────────────────────
@@ -714,7 +714,7 @@ test('сквозной сценарий фронтенда: регистраци
   assert.ok(detail.json.posterUrl);
 
   const filmUsers = await call(`/api/films/${film._id}/users`);
-  assert.ok(Array.isArray(filmUsers.json));
+  assert.ok(Array.isArray(filmUsers.json.users));
 
   const rated = await call('/api/ratings', {
     method: 'POST', token,
@@ -744,7 +744,7 @@ test('сквозной сценарий фронтенда: регистраци
   assert.equal(review.status, 200);
 
   const anonReviews = await call(`/api/reviews/${film._id}`);
-  assert.equal(anonReviews.json.length, 0, 'pending-рецензия попала в публичный список');
+  assert.equal(anonReviews.json.reviews.length, 0, 'pending-рецензия попала в публичный список');
 
   const comment = await call('/api/comments', {
     method: 'POST', token,
@@ -754,7 +754,7 @@ test('сквозной сценарий фронтенда: регистраци
 
   const comments = await call(`/api/comments/${film._id}`);
   assert.equal(comments.status, 200);
-  assert.ok(Array.isArray(comments.json));
+  assert.ok(Array.isArray(comments.json.comments));
 
   const myRatings = await call('/api/ratings/user', { token });
   assert.equal(myRatings.status, 200);
@@ -762,7 +762,7 @@ test('сквозной сценарий фронтенда: регистраци
 
   const myReviews = await call('/api/reviews/user', { token });
   assert.equal(myReviews.status, 200);
-  assert.equal(myReviews.json.length, 1);
+  assert.equal(myReviews.json.reviews.length, 1);
 
   const publicProfile = await call(`/api/users/${me.json._id}/reviews`);
   assert.equal(publicProfile.status, 200);
@@ -790,7 +790,7 @@ test('сквозной сценарий фронтенда: регистраци
 
   const pendingReviews = await call('/api/admin/pending/reviews', { token: adminToken });
   assert.equal(pendingReviews.status, 200);
-  assert.equal(pendingReviews.json.length, 1);
+  assert.equal(pendingReviews.json.reviews.length, 1);
 
   const approved = await call(`/api/admin/reviews/${review.json._id}/approve`, {
     method: 'PUT', token: adminToken
@@ -798,7 +798,7 @@ test('сквозной сценарий фронтенда: регистраци
   assert.equal(approved.status, 200);
 
   const afterApprove = await call(`/api/reviews/${film._id}`);
-  assert.equal(afterApprove.json.length, 1);
+  assert.equal(afterApprove.json.reviews.length, 1);
 
   const loggedOut = await call('/api/auth/logout', { method: 'POST', cookies: cookie });
   assert.equal(loggedOut.status, 200);

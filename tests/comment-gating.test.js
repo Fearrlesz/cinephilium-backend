@@ -308,9 +308,9 @@ test('legacy-комментарий без оценки остаётся вид�
   const { status, json } = await call(`/api/comments/${film._id}`);
 
   assert.equal(status, 200);
-  assert.equal(json.length, 1);
-  assert.equal(String(json[0]._id), String(legacy._id));
-  assert.equal(json[0].status, 'approved');
+  assert.equal(json.comments.length, 1);
+  assert.equal(String(json.comments[0]._id), String(legacy._id));
+  assert.equal(json.comments[0].status, 'approved');
 });
 
 // ─────────────────────────── ПОРЯДОК ПРОВЕРОК ───────────────────────────

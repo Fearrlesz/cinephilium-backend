@@ -354,13 +354,13 @@ test('isSpoiler: true сохраняется и отдаётся во всех �
   const reviewId = created.json._id;
 
   const byFilm = await call(`/api/reviews/${film._id}`, { token });
-  assert.equal(byFilm.json[0].isSpoiler, true);
+  assert.equal(byFilm.json.reviews[0].isSpoiler, true);
 
   const details = await call(`/api/reviews/details/${reviewId}`, { token });
   assert.equal(details.json.isSpoiler, true);
 
   const mine = await call('/api/reviews/user', { token });
-  assert.equal(mine.json[0].isSpoiler, true);
+  assert.equal(mine.json.reviews[0].isSpoiler, true);
 
   const profile = await call(`/api/users/${user._id}/reviews`, { token });
   assert.equal(profile.json.items[0].isSpoiler, true, 'профиль потерял флаг');
@@ -397,7 +397,7 @@ test('старая рецензия без поля читается как fals
 
   const { status, json } = await call(`/api/reviews/${film._id}`);
   assert.equal(status, 200);
-  assert.equal(json[0].isSpoiler, false);
+  assert.equal(json.reviews[0].isSpoiler, false);
 });
 
 test('в админ-очереди спойлер отдаётся полным текстом', async () => {
@@ -417,7 +417,7 @@ test('в админ-очереди спойлер отдаётся полным 
   });
 
   assert.equal(status, 200);
-  const pending = json.find(item => String(item._id) === String(review._id));
+  const pending = json.reviews.find(item => String(item._id) === String(review._id));
   assert.ok(pending, 'рецензия не попала в очередь');
   assert.equal(pending.isSpoiler, true);
   assert.equal(pending.text, text, 'модератору показали обрезанный текст');

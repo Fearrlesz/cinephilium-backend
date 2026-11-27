@@ -306,13 +306,13 @@ test('публичный контент скрытого остаётся вид
   await hide(author, { hideProfile: true });
 
   const reviews = await call(`/api/reviews/${film._id}`);
-  assert.equal(reviews.json.length, 1, 'рецензия скрытого пропала');
+  assert.equal(reviews.json.reviews.length, 1, 'рецензия скрытого пропала');
 
   const comments = await call(`/api/comments/${film._id}`);
-  assert.equal(comments.json.length, 1, 'комментарий скрытого пропал');
+  assert.equal(comments.json.comments.length, 1, 'комментарий скрытого пропал');
 
   const ratings = await call(`/api/films/${film._id}/ratings`);
-  assert.equal(ratings.json.length, 1, 'оценка скрытого пропала');
+  assert.equal(ratings.json.ratings.length, 1, 'оценка скрытого пропала');
 });
 
 test('оценки скрытого участвуют в агрегатах фильма', async () => {

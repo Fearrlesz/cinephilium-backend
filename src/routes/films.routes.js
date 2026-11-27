@@ -25,6 +25,7 @@ const { fetchFilm, buildCreateFields, buildEnrichment } = require('../services/t
 const { withPosterUrl } = require('../utils/poster');
 const { toPublicFilm } = require('../utils/filmView');
 const { toPublicRating } = require('../utils/ratingView');
+const { listFilmRatings } = require('../utils/filmRatings');
 
 const asyncHandler = require('../utils/asyncHandler');
 const { NotFoundError, ValidationError } = require('../utils/errors');
@@ -284,10 +285,13 @@ router.get('/:id/ratings', validateObjectId('id'), asyncHandler(async (req, res,
   if (checkValidation(req, next)) return;
 
   try {
-    const ratings = await Rating.find({ filmId: req.params.id, weight: { $ne: 0 } })
-      .populate('userId', 'nickname avatar isAdmin')
-      .select('technicalScore combinedScore vibe textReview likes createdAt genrePreset blockWeights scores completeness')
-      .sort({ createdAt: -1 });
+    // DECISION: пагинация через общий parsePaging (limit 20, максимум 100).
+    // Раньше роут отдавал все оценки фильма разом — на популярном фильме это
+    // тяжёлый ответ и лишняя нагрузка; страница фильма грузит первую страницу.
+    const { ratings, pagination } = await listFilmRatings(req.params.id, req, {
+      populate: { path: 'userId', select: 'nickname avatar isAdmin' },
+      select: 'technicalScore combinedScore vibe textReview likes createdAt genrePreset blockWeights scores completeness'
+    });
 
     const formattedRatings = ratings.map(r => ({
       rating: {
@@ -312,7 +316,7 @@ router.get('/:id/ratings', validateObjectId('id'), asyncHandler(async (req, res,
       }
     }));
 
-    res.json(formattedRatings);
+    res.json({ ratings: formattedRatings, pagination });
   } catch (err) {
     throw err;
   }
@@ -324,10 +328,11 @@ router.get('/:id/users', validateObjectId('id'), asyncHandler(async (req, res, n
   if (checkValidation(req, next)) return;
 
   try {
-    const ratings = await Rating.find({ filmId: req.params.id, weight: { $ne: 0 } })
-      .populate('userId', 'nickname isAdmin')
-      .select('combinedScore technicalScore completeness')
-      .lean();
+    // Те же оценки, что и /ratings, но лёгкая проекция для модалки «Все оценки».
+    const { ratings, pagination } = await listFilmRatings(req.params.id, req, {
+      populate: { path: 'userId', select: 'nickname isAdmin' },
+      select: 'combinedScore technicalScore completeness'
+    });
 
     const result = ratings.map(r => ({
       user: {
@@ -344,7 +349,7 @@ router.get('/:id/users', validateObjectId('id'), asyncHandler(async (req, res, n
       }
     }));
 
-    res.json(result);
+    res.json({ users: result, pagination });
   } catch (err) {
     throw err;
   }

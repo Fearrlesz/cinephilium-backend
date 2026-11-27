@@ -450,9 +450,9 @@ test('старый GET /api/comments/:filmId не отдаёт коммента�
   const { status, json } = await call(`/api/comments/${film._id}`);
 
   assert.equal(status, 200);
-  assert.ok(Array.isArray(json), 'формат старого роута изменился');
-  assert.equal(json.length, 1);
-  assert.equal(json[0].text, 'К фильму');
+  assert.ok(Array.isArray(json.comments), 'формат старого роута изменился');
+  assert.equal(json.comments.length, 1);
+  assert.equal(json.comments[0].text, 'К фильму');
 });
 
 test('немигрированный комментарий (без targetType) виден в film-выборке', async () => {
@@ -465,7 +465,7 @@ test('немигрированный комментарий (без targetType) 
   await Comment.collection.updateOne({ _id: legacy._id }, { $unset: { targetType: '', targetId: '' } });
 
   const oldRoute = await call(`/api/comments/${film._id}`);
-  assert.equal(oldRoute.json.length, 1);
+  assert.equal(oldRoute.json.comments.length, 1);
 
   const newRoute = await call(`/api/comments?targetType=film&targetId=${film._id}`);
   assert.equal(newRoute.json.items.length, 1);
@@ -545,7 +545,7 @@ test('админ-очередь отдаёт targetType', async () => {
   });
 
   assert.equal(status, 200);
-  assert.equal(json[0].targetType, 'review');
+  assert.equal(json.comments[0].targetType, 'review');
 });
 
 test('ник автора комментария к рецензии виден (публичный контент)', async () => {
