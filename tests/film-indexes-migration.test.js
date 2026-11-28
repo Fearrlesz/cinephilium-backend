@@ -36,7 +36,11 @@ const EXPECTED_INDEXES = [
   { genres: 1 },
   { createdAt: -1 },
   { createdBy: 1 },
-  { 'studios.studioId': 1 }
+  { 'studios.studioId': 1 },
+  // C1: индексы под top и каталог по денормализованной статистике.
+  { 'stats.averageTechnical': -1, 'stats.votesCount': -1 },
+  { 'stats.averageCombined': -1, 'stats.votesCount': -1 },
+  { 'stats.averageVibe': -1, 'stats.votesCount': -1 }
 ];
 
 function keyOf(index) {
@@ -85,9 +89,10 @@ after(async () => {
 
 test('миграция дважды подряд не падает и пишет манифест один раз', async () => {
   const first = await runMigrations({ logger: silent });
-  assert.equal(first.length, 1);
-  assert.equal(first[0].name, '001-film-indexes');
+  assert.equal(first.length, 2);
+  assert.deepEqual(first.map(item => item.name), ['001-film-indexes', '002-film-stats']);
   assert.equal(first[0].status, 'applied');
+  assert.equal(first[1].status, 'applied');
 
   const second = await runMigrations({ logger: silent });
   assert.equal(second[0].status, 'skipped', 'второй запуск должен пропустить применённую миграцию');
@@ -132,8 +137,9 @@ test('старый unique-индекс tmdbId без sparse заменяется
 });
 
 test('dry-run не создаёт индексы и не пишет манифест', async () => {
-  const [result] = await runMigrations({ dryRun: true, logger: silent });
-  assert.equal(result.status, 'dry-run');
+  const results = await runMigrations({ dryRun: true, logger: silent });
+  assert.equal(results.length, 2);
+  assert.ok(results.every(item => item.status === 'dry-run'));
 
   assert.deepEqual(await listIndexes(), []);
   assert.equal(
