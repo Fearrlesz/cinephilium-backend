@@ -7,9 +7,14 @@
  * страховка на случай, если запись оценки прошла в обход хуков Rating или
  * пересчёт упал.
  *
+ * Миграция 002 материализацию не делает: на большом каталоге это десятки
+ * минут внутри деплоя. Скрипт запускают после миграции и по cron.
+ *
  * Запуск:
- *   node scripts/reconcile-film-stats.js --dry-run
- *   node scripts/reconcile-film-stats.js
+ *   npm run reconcile:film-stats -- --dry-run
+ *   npm run reconcile:film-stats
+ *
+ * Прогресс печатается каждые 1000 фильмов (films/расхождений/исправлено).
  */
 require('dotenv').config();
 

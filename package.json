@@ -21,6 +21,7 @@
     "test:concurrency": "node --test tests/concurrency.test.js",
     "test:bootstrap": "node --test tests/auth-bootstrap.test.js",
     "migrate": "node scripts/migrate.js",
+    "reconcile:film-stats": "node scripts/reconcile-film-stats.js",
     "hooks:install": "git config core.hooksPath .githooks",
     "invite:new": "node scripts/new-invite.js",
     "create-admin": "node scripts/create-admin.js"

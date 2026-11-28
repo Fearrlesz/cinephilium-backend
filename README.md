@@ -977,6 +977,26 @@ node scripts/add-pinned-achievement.js --dry-run
 прогон безопасен и даёт нули. Миграция нужна до деплоя B9: Mongoose прочитает
 отсутствующее поле как `null` и без неё, но миграция выравнивает документы.
 
+### C1/B4 — статистика фильма (`Film.stats`)
+
+```bash
+# 1. Индексы stats.* (миграция 002). Stats она больше не материализует.
+npm run migrate -- --dry-run
+npm run migrate
+
+# 2. Материализация и сверка stats — отдельной командой, после миграции.
+npm run reconcile:film-stats -- --dry-run
+# ожидаемо: [reconcile-film-stats] dry-run: films=N, расхождений=0
+npm run reconcile:film-stats
+# ожидаемо: [reconcile-film-stats] apply: films=N, расхождений=0, исправлено=0
+```
+
+`reconcile:film-stats` идемпотентен: пишет только при фактическом расхождении и
+под revision-CAS, поэтому не затирает stats, которые в этот момент пересчитывает
+живой трафик. Прогресс печатается каждые 1000 фильмов. После миграции 002 команда
+обязательна: без неё у старых фильмов останутся `null`-средние и они не попадут
+в `rated`-фильтр каталога. На большой базе её можно повесить на cron.
+
 ---
 
 ## 12. Деплой
@@ -1037,6 +1057,8 @@ node scripts/add-event-userid.js          # B-PRIVACY: Event.userId по ник�
 node scripts/add-watchlist-counters.js    # B6: counters.watchlist по факту
 node scripts/add-film-likes-fields.js     # B7: Film.likesCount + counters.filmLikes
 node scripts/reconcile-film-likes.js      # B7: сверка публичного счётчика лайков
+npm run reconcile:film-stats -- --dry-run # C1/B4: сверка статистики фильмов
+npm run reconcile:film-stats             # C1/B4: материализация/исправление stats
 node scripts/migrate-comment-target.js    # B8: targetType/targetId у комментариев
 node scripts/add-pinned-achievement.js    # B9: pinnedAchievement=null у всех
 node scripts/backfill-anti-farm.js        # поля анти-накрутки + индексы

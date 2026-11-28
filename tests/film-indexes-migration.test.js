@@ -147,3 +147,56 @@ test('dry-run не создаёт индексы и не пишет манифе
     0
   );
 });
+
+// B4: полная материализация stats вынесена из миграции в отдельную команду.
+// apply не должен трогать документы даже там, где stats заведомо разошёлся.
+test('apply 002 синхронизирует индексы, но не пересчитывает stats', async () => {
+  const film = await Film.create({
+    tmdbId: 3_000_001,
+    title: 'Не пересчитывать',
+    stats: {
+      averageTechnical: 99,
+      averageCombined: 98,
+      averageVibe: 97,
+      votesCount: 42,
+      vibesCount: 0,
+      fullCount: 0,
+      updatedAt: null
+    }
+  });
+
+  const results = await runMigrations({ logger: silent });
+  const m002 = results.find(item => item.name === '002-film-stats');
+  assert.equal(m002.status, 'applied');
+  assert.ok(Array.isArray(m002.result.toDrop));
+
+  const stored = await Film.findById(film._id).lean();
+  assert.equal(stored.stats.averageTechnical, 99);
+  assert.equal(stored.stats.votesCount, 42);
+});
+
+test('dry-run 002 показывает отчёт reconcile, но не пишет stats', async () => {
+  const film = await Film.create({
+    tmdbId: 3_000_002,
+    title: 'Только отчёт',
+    stats: {
+      averageTechnical: 99,
+      averageCombined: 98,
+      averageVibe: 97,
+      votesCount: 42,
+      vibesCount: 0,
+      fullCount: 0,
+      updatedAt: null
+    }
+  });
+
+  const results = await runMigrations({ dryRun: true, logger: silent });
+  const m002 = results.find(item => item.name === '002-film-stats');
+  assert.equal(m002.status, 'dry-run');
+  assert.equal(m002.result.stats.mismatched, 1);
+  assert.equal(m002.result.stats.fixed, 0);
+
+  const stored = await Film.findById(film._id).lean();
+  assert.equal(stored.stats.averageTechnical, 99);
+  assert.equal(stored.stats.votesCount, 42);
+});

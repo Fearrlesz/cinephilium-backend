@@ -356,12 +356,32 @@ function sameStats(stored, want) {
 /**
  * Сверка stats всех (или указанных) фильмов с фактическими ratings.
  * По образцу reconcile-film-likes: dry-run только считает расхождения.
+ *
+ * DECISION: C1/reconcile-cas — запись идёт под тем же revision-CAS, что и у
+ * recomputeFilmStats. Пока идёт агрегация по фильму, живой пользователь может
+ * поставить оценку и запустить свой пересчёт; без CAS reconcile записал бы
+ * снимок, посчитанный до этой оценки, и затёр свежий stats. Проигранный CAS —
+ * не ошибка: конкурентный пересчёт уже записал более новый результат, поэтому
+ * такой фильм не считается «исправленным» этим прогоном.
+ *
+ * progressEvery — частота строк прогресса (по умолчанию каждые 1000 фильмов):
+ * полная сверка каталога идёт минутами, и без прогресса не видно, зависла ли
+ * она.
  */
-async function reconcileFilmStats({ dryRun = false, logger = console, filmIds = null } = {}) {
+async function reconcileFilmStats({
+  dryRun = false,
+  logger = console,
+  filmIds = null,
+  progressEvery = 1000
+} = {}) {
   const Film = require('../models/Film');
 
   const filter = filmIds ? { _id: { $in: filmIds.map(objectIdOf) } } : {};
-  const cursor = Film.find(filter).select('_id stats').lean().cursor();
+  // Сырая коллекция, а не Film.find(): stats.revision — select:false, а для
+  // CAS нужна ревизия, прочитанная вместе со stats в том же документе.
+  // FindCursor сам итерируемый: каталог бывает большим, в память не тянем.
+  const cursor = Film.collection.find(filter, { projection: { stats: 1 } });
+  const width = Math.max(1, Math.floor(Number(progressEvery)) || 1000);
 
   let films = 0;
   let mismatched = 0;
@@ -369,13 +389,32 @@ async function reconcileFilmStats({ dryRun = false, logger = console, filmIds = 
 
   for await (const film of cursor) {
     films += 1;
+    const revision = film.stats?.revision ?? 0;
     const want = await computeFilmStats(film._id);
-    if (sameStats(film.stats, want)) continue;
 
-    mismatched += 1;
-    if (!dryRun) {
-      await Film.updateOne({ _id: film._id }, { $set: statsSet(want, new Date()) });
-      fixed += 1;
+    // Расхождение — фактическое несовпадение посчитанного и сохранённого, а
+    // не сам факт прохода по фильму.
+    if (!sameStats(film.stats, want)) {
+      mismatched += 1;
+      if (!dryRun) {
+        const result = await Film.updateOne(
+          { _id: film._id, ...revisionCasFilter(revision) },
+          {
+            // $inc в одном update с $set: CAS проверяет ревизию, $inc двигает
+            // её для следующего пересчёта, $set пишет stats.*.
+            $inc: { 'stats.revision': 1 },
+            $set: statsSet(want, new Date())
+          }
+        );
+        if ((result.modifiedCount ?? result.nModified ?? 0) > 0) fixed += 1;
+      }
+    }
+
+    if (logger && films % width === 0) {
+      logger.log(
+        `[reconcile-film-stats] проверено ${films} фильмов, ` +
+        `расхождений ${mismatched}, исправлено ${fixed}`
+      );
     }
   }
 

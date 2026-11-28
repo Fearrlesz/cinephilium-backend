@@ -23,6 +23,7 @@ const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
 const {
   CONCURRENCY,
+  recomputeFilmStats,
   recomputeFilmStatsFor,
   recomputeFilmStatsBulk,
   SKIP_FILM_STATS_HOOKS,
@@ -194,28 +195,50 @@ test('updateMany/deleteOne обновляют stats через хуки моде
   assert.equal(stored.stats.fullCount, 0);
 });
 
-test('reconcileFilmStats находит и исправляет дрейф', async () => {
+test('reconcileFilmStats находит и исправляет дрейф на 3 фильмах', async () => {
   const user = await User.create({ nickname: 'stats-user-3', password: 'hash' });
-  const film = await createFilm();
-  await createFullRating({ userId: user._id, filmId: film._id });
+  const expected = [60, 70, 80];
+  const films = [];
 
-  await Film.updateOne(
-    { _id: film._id },
+  for (let index = 0; index < expected.length; index += 1) {
+    const film = await createFilm({ title: `Дрейф ${index}` });
+    await createFullRating({
+      userId: user._id,
+      filmId: film._id,
+      technicalScore: expected[index],
+      combinedScore: expected[index] - 5
+    });
+    films.push(film);
+  }
+
+  await Film.updateMany(
+    { _id: { $in: films.map(film => film._id) } },
     { $set: { 'stats.averageTechnical': 99, 'stats.votesCount': 42 } }
   );
 
   const dry = await reconcileFilmStats({ dryRun: true, logger: { log: silent } });
-  assert.equal(dry.mismatched, 1);
+  assert.equal(dry.films, 3);
+  assert.equal(dry.mismatched, 3);
   assert.equal(dry.fixed, 0);
-  assert.equal((await Film.findById(film._id).lean()).stats.averageTechnical, 99);
+
+  const untouched = await Film.find({ _id: { $in: films.map(film => film._id) } }).lean();
+  for (const film of untouched) {
+    assert.equal(film.stats.averageTechnical, 99);
+    assert.equal(film.stats.votesCount, 42);
+  }
 
   const applied = await reconcileFilmStats({ dryRun: false, logger: { log: silent } });
-  assert.equal(applied.mismatched, 1);
-  assert.equal(applied.fixed, 1);
+  assert.equal(applied.films, 3);
+  assert.equal(applied.mismatched, 3);
+  assert.equal(applied.fixed, 3);
 
-  const stored = await Film.findById(film._id).lean();
-  assert.equal(stored.stats.averageTechnical, 70);
-  assert.equal(stored.stats.votesCount, 1);
+  const stored = await Film.find({ _id: { $in: films.map(film => film._id) } }).lean();
+  for (const film of stored) {
+    const index = films.findIndex(item => String(item._id) === String(film._id));
+    assert.equal(film.stats.averageTechnical, expected[index]);
+    assert.equal(film.stats.votesCount, 1);
+    assert.equal(film.stats.fullCount, 1);
+  }
 });
 
 test('detail, каталог и топ читают stats без $lookup', async () => {
@@ -437,4 +460,96 @@ test('recomputeFilmStatsFor не бросает ошибки и логирует
   assert.equal(result.ids.length, 2);
   assert.equal(logs.length, 1);
   assert.equal(logs[0], '[rating-stats] не удалось пересчитать 1 фильмов');
+});
+
+// C1/reconcile-cas: reconcile не должен записывать снимок, посчитанный до
+// конкурентного пересчёта. Сценарий: reconcile прочитал испорченный stats и
+// старые оценки, во время его агрегации оценка меняется, recompute пишет
+// свежий stats и двигает revision — запись reconcile обязана проиграть CAS.
+test('reconcile не затирает stats, записанный параллельным recompute', async () => {
+  const user = await User.create({ nickname: 'stats-race', password: 'hash' });
+  const film = await createFilm({ title: 'Гонка' });
+  const rating = await createFullRating({
+    userId: user._id,
+    filmId: film._id,
+    technicalScore: 70,
+    combinedScore: 60
+  });
+
+  await Film.updateOne(
+    { _id: film._id },
+    { $set: { 'stats.averageTechnical': 99, 'stats.votesCount': 42 } }
+  );
+
+  const originalAggregate = Rating.aggregate;
+  let capturedResolve;
+  const captured = new Promise(resolve => { capturedResolve = resolve; });
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  let first = true;
+
+  Rating.aggregate = function patchedAggregate(...args) {
+    if (!first) return originalAggregate.apply(this, args);
+    first = false;
+    // Агрегация выполняется на старом снимке, но результат держим, пока
+    // конкурентный recompute не запишет новый stats.
+    return Promise.resolve(originalAggregate.apply(this, args)).then(rows => {
+      capturedResolve(rows);
+      return released.then(() => rows);
+    });
+  };
+
+  let reconcile;
+  try {
+    reconcile = reconcileFilmStats({ dryRun: false, logger: { log: silent } });
+    await Promise.race([
+      captured,
+      new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('reconcile не дошёл до агрегации')), 5000);
+      })
+    ]);
+
+    // Оценка меняется в обход хуков: stats сам не пересчитается.
+    await Rating.collection.updateOne(
+      { _id: rating._id },
+      { $set: { technicalScore: 80, combinedScore: 70 } }
+    );
+    await recomputeFilmStats(film._id);
+
+    release();
+    const result = await reconcile;
+    assert.equal(result.mismatched, 1);
+    assert.equal(result.fixed, 0, 'CAS должен проиграть конкурентному пересчёту');
+  } finally {
+    release();
+    Rating.aggregate = originalAggregate;
+    if (reconcile) await reconcile.catch(() => {});
+  }
+
+  const stored = await Film.findById(film._id).lean();
+  assert.equal(stored.stats.averageTechnical, 80);
+  assert.equal(stored.stats.averageCombined, 70);
+  assert.equal(stored.stats.votesCount, 1);
+});
+
+test('reconcileFilmStats печатает прогресс каждые progressEvery фильмов', async () => {
+  const user = await User.create({ nickname: 'stats-progress', password: 'hash' });
+  for (let index = 0; index < 3; index += 1) {
+    const film = await createFilm({ title: `Прогресс ${index}` });
+    await createFullRating({ userId: user._id, filmId: film._id });
+  }
+
+  const logs = [];
+  const result = await reconcileFilmStats({
+    dryRun: true,
+    logger: { log: message => logs.push(message) },
+    progressEvery: 2
+  });
+
+  assert.equal(result.films, 3);
+  assert.ok(
+    logs.some(line => line.includes('проверено 2 фильмов')),
+    `нет строки прогресса, лог: ${logs.join(' | ')}`
+  );
+  assert.ok(logs.some(line => line.includes('dry-run:')));
 });

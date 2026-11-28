@@ -232,7 +232,8 @@
     - `src/utils/filmStats.js`: `computeFilmStats` (агрегация `Rating` с
       `weight > 0`; техническое/комбинированное — только по `full`),
       `recomputeFilmStats` (revision-CAS), `recomputeFilmStatsFor` (батч),
-      `reconcileFilmStats` (dry-run/apply, счётчики films/mismatched/fixed).
+      `reconcileFilmStats` (dry-run/apply, revision-CAS, прогресс каждые 1000
+      фильмов, счётчики films/mismatched/fixed).
     - Хуки `Rating`: post `save`/`findOneAndUpdate`/`findOneAndDelete`/`insertMany`;
       pre/post query-middleware для `updateOne`/`updateMany`/`deleteOne`/
       `deleteMany` — filmId собирается `distinct('filmId', filter)`, ошибки
@@ -244,13 +245,16 @@
     - `films.routes.js`: `/top`, `/:id` и каталог читают `stats.*`; `rated`
       фильтруется по `stats.votesCount`, сортировка — по `stats.*` до `$facet`;
       `total`/`vibeTotal` — `countDocuments`, без `$lookup`.
-    - Миграция `002-film-stats` (dry-run: `diffIndexes` + reconcile dry-run;
-      apply: `syncIndexes()` + `reconcileFilmStats`); CLI
-      `scripts/reconcile-film-stats.js` (`--dry-run`).
-    - Тесты: `tests/film-stats.test.js` — 8/8 (create/update/delete/reconcile,
+    - Миграция `002-film-stats` — **только индексы** (dry-run: `diffIndexes` +
+      reconcile в режиме отчёта; apply: `diffIndexes()` в лог + `syncIndexes()`,
+      без материализации stats). Материализация — отдельная команда
+      `npm run reconcile:film-stats` (`--dry-run`), после миграции и по cron.
+    - Тесты: `tests/film-stats.test.js` — 10/10 (create/update/delete/reconcile,
+      дрейф на 3 фильмах, прогресс, гонка с параллельным recompute,
       detail/каталог/топ/unrated, bulk + skip-хук), `tests/film-aggregates.test.js` — 14/14,
-      `tests/film-indexes-migration.test.js` — 4/4 (ожидает
-      `['001-film-indexes','002-film-stats']`).
+      `tests/film-indexes-migration.test.js` — 6/6 (ожидает
+      `['001-film-indexes','002-film-stats']`; apply не трогает stats, dry-run
+      показывает отчёт reconcile).
  19. **B3/sybil-batching — явный батч-пересчёт stats в анти-накрутке — эта ветка.**
     - `flagSybilAccounts`: `Rating.distinct('filmId', filter)` **до** апдейта,
       затем `Rating.updateMany(..., { [SKIP_FILM_STATS_HOOKS]: true })`, затем
@@ -263,6 +267,23 @@
       и частота прогресса. `reconcile-film-likes.js` читает `Film` курсором.
     - `Rating` pre/post хуки понимают `SKIP_FILM_STATS_HOOKS`; по умолчанию
       поведение прежнее (тест «300 фильмов — одна агрегация» остаётся зелёным).
+ 20. **B4/reconcile-cas — сверка stats вне миграции — эта ветка.**
+    - `reconcileFilmStats` читает `stats.revision` вместе с документом (сырая
+      коллекция: `revision` — `select: false`), пересчитывает и пишет под
+      `{ _id, ...revisionCasFilter(revision) }` с `$inc: { 'stats.revision': 1 }`.
+      Проигранный CAS не ошибка: конкурентный `recomputeFilmStats` уже записал
+      более новый снимок, поэтому `fixed` не растёт.
+    - Расхождение — только фактическое несовпадение `sameStats`; `fixed` — только
+      при `modifiedCount > 0`. Прогресс (`progressEvery`, по умолчанию 1000)
+      печатает films / расхождений / исправлено.
+    - Миграция `002-film-stats` больше не материализует stats: на 50k фильмов это
+      десятки минут в деплое. Её dry-run оставляет отчёт reconcile (ничего не
+      пишет), apply — только индексы. Материализация:
+      `npm run reconcile:film-stats -- --dry-run` → `npm run reconcile:film-stats`.
+    - Тесты: `tests/film-stats.test.js` — 10/10 (включая гонку: параллельный
+      recompute во время reconcile не затирается), `tests/film-indexes-migration.test.js`
+      — 6/6 (apply 002 не трогает испорченный stats; dry-run показывает
+      `mismatched=1`, `fixed=0`).
 
 > Важно: миграция уже прошла. Не запускай её на проде «на всякий случай». Для проверки
 > достаточно `countDocuments` из §7.
