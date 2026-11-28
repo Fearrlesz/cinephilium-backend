@@ -15,6 +15,7 @@ const {
   sortFieldFor,
   FILM_CARD_PROJECTION,
   FILM_DETAIL_PROJECTION,
+  thinSortProjection,
   participantFilter,
   shapeFilmAggregates,
   shapeFilmDetail
@@ -61,12 +62,23 @@ router.get('/top', asyncHandler(async (req, res, next) => {
   // лимит на уровне коллекции, чтобы Mongo могла воспользоваться индексом
   // stats.*. total и vibeTotal — отдельные countDocuments: они не тянут
   // документы и дают те же числа участников.
+  // DECISION: C1/thin-sort — $project стоит ПОСЛЕ $limit, а не перед $sort.
+  // $project между $match и $sort снимает с $sort покрытие индексом stats.*:
+  // план распадается на $cursor и отдельную $sort-стадию по всем участникам
+  // оси. После перестановки $sort и $limit схлопываются в top-k (сортировка
+  // держит только limit документов), а проекция срезает тяжёлые поля у уже
+  // отобранных. Тонкость: _id в ключе сортировки — tie-breaker, поэтому
+  // индекс покрывает порядок не полностью: в explain остаётся SORT и
+  // читаются все участники. Без _id план стал бы
+  // LIMIT > PROJECTION > FETCH > IXSCAN и читал бы ровно limit документов;
+  // _id оставлен ради детерминированного порядка при равных stats.
   const match = participantFilter(sortField);
   const [films, total, vibeTotal] = await Promise.all([
     Film.aggregate([
       { $match: match },
       { $sort: { [`stats.${sortField}`]: -1, 'stats.votesCount': -1, _id: 1 } },
       { $limit: limit },
+      { $project: thinSortProjection(sortField, 'top') },
       { $project: FILM_CARD_PROJECTION }
     ]),
     Film.countDocuments(match),
@@ -387,16 +399,24 @@ router.get('/', asyncHandler(async (req, res, next) => {
   const isTitle = sort === 'title';
   const sortField = sortFieldFor(sort);
 
-  // DECISION: C1/read — сортировка стоит ДО $facet, чтобы индекс stats.* мог
-  // отдать уже упорядоченный поток: $sort внутри $facet планировщик не покрывает
-  // индексом. Неоценённые (нет stats или votesCount = 0) остаются в конце/null —
-  // это контракт B2/6A, денормализация его не меняет.
+  // DECISION: C1/read — сортировка стоит ДО $facet: $sort внутри $facet
+  // планировщик не покрывает индексом.
+  // DECISION: C1/thin-sort — $project стоит перед $sort: в blocking sort
+  // приходят только поля карточки и статистика, без description/actors и
+  // будущих credits/media. Плата за это — индексная сортировка больше не
+  // используется ни для stats.*, ни для {createdAt:-1} (sort=new): $project
+  // между $match и $sort снимает покрытие индекса. Размен осознанный — на
+  // объёме важнее не держать полные документы в лимите 100 МБ. Чтобы
+  // превышение лимита сбрасывалось на диск, а не отдавало 500, aggregate
+  // выполняется с allowDiskUse. Неоценённые (нет stats или votesCount = 0)
+  // остаются в конце/null — это контракт B2/6A, денормализация его не меняет.
   const pipeline = [{ $match: match }];
   if (rated === 'rated') pipeline.push({ $match: { 'stats.votesCount': { $gt: 0 } } });
   // $in [0, null] — фильмы, созданные до появления stats, тоже «без оценок».
   if (rated === 'unrated') pipeline.push({ $match: { 'stats.votesCount': { $in: [0, null] } } });
 
   pipeline.push(
+    { $project: thinSortProjection(sortField, 'catalog') },
     isNew
       ? { $sort: { createdAt: -1, _id: -1 } }
       : isTitle
@@ -414,7 +434,7 @@ router.get('/', asyncHandler(async (req, res, next) => {
     }
   );
 
-  const [result = {}] = await Film.aggregate(pipeline);
+  const [result = {}] = await Film.aggregate(pipeline).option({ allowDiskUse: true });
   const films = result.films || [];
   const total = result.total?.[0]?.total || 0;
 

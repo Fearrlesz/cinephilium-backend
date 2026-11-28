@@ -218,3 +218,201 @@ test('detail, каталог и топ читают stats без $lookup', async
   assert.equal(detailUnrated.data.averageTechnical, 0);
   assert.equal(detailUnrated.data.votesCount, 0);
 });
+
+// Порядок ключей карточки фиксирован слоями ответа: FILM_CARD_FIELDS →
+// shapeFilmAggregates → withPosterUrl (posterUrl и poster добавляются в конце).
+// Object.keys проверяет и состав, и порядок, поэтому список задан явно.
+const CARD_KEYS = [
+  '_id', 'tmdbId', 'title', 'year', 'posterPath', 'genres', 'likesCount',
+  'averageTechnical', 'averageRating', 'averageVibe', 'averageCombined',
+  'votesCount', 'vibesCount', 'fullCount', 'posterUrl', 'poster'
+];
+
+test('каталог с genre/q + sort=technical: те же поля и порядок, что до thin-sort', async () => {
+  const user = await User.create({ nickname: 'thin-sort-user', password: 'hash' });
+  const alphaDrama = await createFilm({
+    title: 'Alpha Drama', year: 2001, genres: ['Drama'], posterPath: '/alpha.jpg'
+  });
+  const alphaComedy = await createFilm({
+    title: 'Alpha Beta', year: 2005, genres: ['Comedy'], posterPath: '/beta.jpg'
+  });
+  const gammaDrama = await createFilm({
+    title: 'Gamma Drama', year: 2010, genres: ['Drama'], posterPath: '/gamma.jpg'
+  });
+
+  await createFullRating({ userId: user._id, filmId: alphaDrama._id, technicalScore: 80, combinedScore: 70 });
+  await createFullRating({ userId: user._id, filmId: alphaComedy._id, technicalScore: 70, combinedScore: 60 });
+  await createFullRating({ userId: user._id, filmId: gammaDrama._id, technicalScore: 90, combinedScore: 80 });
+
+  // genre и q применяются вместе; порядок — по техническому среднему.
+  const { status, data } = await get('/api/films?genre=Drama&q=drama&sort=technical&limit=10');
+  assert.equal(status, 200);
+  assert.deepEqual(data.films.map(film => film.title), ['Gamma Drama', 'Alpha Drama']);
+  assert.deepEqual(data.pagination, { page: 1, limit: 10, total: 2, pages: 1 });
+  assert.equal(data.sort, 'averageTechnical');
+
+  const [first] = data.films;
+  assert.deepEqual(Object.keys(first), CARD_KEYS);
+  assert.equal(first.title, 'Gamma Drama');
+  assert.equal(first.year, 2010);
+  assert.deepEqual(first.genres, ['Drama']);
+  assert.equal(first.averageTechnical, 90);
+  assert.equal(first.averageRating, 90);
+  assert.equal(first.averageCombined, 80);
+  assert.equal(first.averageVibe, 7);
+  assert.equal(first.votesCount, 1);
+  assert.equal(first.vibesCount, 0);
+  assert.equal(first.fullCount, 1);
+  assert.equal(first.likesCount, 0);
+});
+
+test('sort=title и sort=new работают при отсутствии stats', async () => {
+  // Легаси-документы до миграции 002: поля stats нет вообще. Сортировка не
+  // должна зависеть от него ни в thin-проекции, ни в ответе.
+  await Film.collection.insertMany([
+    {
+      tmdbId: 880001, title: 'Alpha Legacy', year: 1990, genres: ['Drama'],
+      createdAt: new Date('2020-01-01T00:00:00.000Z')
+    },
+    {
+      tmdbId: 880002, title: 'Zeta Legacy', year: 1991, genres: ['Drama'],
+      createdAt: new Date('2022-01-01T00:00:00.000Z')
+    }
+  ]);
+
+  const byTitle = await get('/api/films?sort=title&limit=10');
+  assert.equal(byTitle.status, 200);
+  assert.deepEqual(byTitle.data.films.map(film => film.title), ['Alpha Legacy', 'Zeta Legacy']);
+  assert.equal(byTitle.data.sort, 'title');
+
+  const byNew = await get('/api/films?sort=new&limit=10');
+  assert.equal(byNew.status, 200);
+  assert.deepEqual(byNew.data.films.map(film => film.title), ['Zeta Legacy', 'Alpha Legacy']);
+  assert.equal(byNew.data.sort, 'createdAt');
+
+  // Каталог по умолчанию не падает на документах без stats: отсутствие
+  // среднего — это null и votesCount 0, а не ошибка сортировки.
+  const byTechnical = await get('/api/films?sort=technical&limit=10');
+  assert.equal(byTechnical.status, 200);
+  assert.equal(byTechnical.data.pagination.total, 2);
+  assert.equal(byTechnical.data.films[0].averageTechnical, null);
+  assert.equal(byTechnical.data.films[0].votesCount, 0);
+});
+
+test('ответ каталога и топа не содержит полей вне карточки', async () => {
+  const user = await User.create({ nickname: 'card-keys-user', password: 'hash' });
+  const heavy = 'x'.repeat(900);
+  const film = await createFilm({
+    title: 'Только карточка',
+    posterPath: '/card.jpg',
+    description: heavy,
+    director: 'Режиссёр',
+    actors: ['Актёр 1', 'Актёр 2'],
+    trailer: 'https://example.com/trailer'
+  });
+  await createFullRating({ userId: user._id, filmId: film._id, technicalScore: 66 });
+
+  // B-FILM: тяжёлых полей в схеме ещё нет, но Mongo их уже хранит. В ответ
+  // они попадать не должны ни из каталога, ни из топа.
+  await Film.collection.updateOne(
+    { _id: film._id },
+    { $set: { credits: [{ name: heavy }], media: [{ url: heavy }] } }
+  );
+
+  const forbidden = [
+    'description', 'director', 'actors', 'trailer',
+    'createdAt', 'stats', 'credits', 'media'
+  ];
+
+  const catalog = await get('/api/films?limit=10');
+  assert.equal(catalog.status, 200);
+  assert.equal(catalog.data.films.length, 1);
+  assert.deepEqual(Object.keys(catalog.data.films[0]), CARD_KEYS);
+  for (const field of forbidden) {
+    assert.equal(Object.prototype.hasOwnProperty.call(catalog.data.films[0], field), false, field);
+  }
+
+  const top = await get('/api/films/top?sort=technical&limit=5');
+  assert.equal(top.status, 200);
+  assert.equal(top.data.films.length, 1);
+  assert.deepEqual(Object.keys(top.data.films[0]), CARD_KEYS);
+  for (const field of forbidden) {
+    assert.equal(Object.prototype.hasOwnProperty.call(top.data.films[0], field), false, field);
+  }
+});
+
+test('thinSortProjection: карточка и статистика, без тяжёлых полей', () => {
+  const { thinSortProjection } = require('../src/utils/filmAggregates');
+
+  const catalog = thinSortProjection('averageTechnical', 'catalog');
+  assert.equal(catalog._id, 1);
+  assert.equal(catalog.title, 1);
+  assert.equal(catalog.createdAt, 1);
+  assert.equal(catalog['stats.averageTechnical'], 1);
+  assert.equal(catalog['stats.votesCount'], 1);
+  // В $sort должны попадать все поля статистики, иначе после $facet карточка
+  // потеряет averageVibe/averageCombined/vibesCount/fullCount.
+  for (const field of ['averageVibe', 'averageCombined', 'votesCount', 'vibesCount', 'fullCount']) {
+    assert.equal(catalog[`stats.${field}`], 1, field);
+  }
+  for (const heavy of ['description', 'actors', 'trailer', 'credits', 'media']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(catalog, heavy), false, heavy);
+  }
+
+  // Топу createdAt не нужен: он сортирует только по stats.*.
+  const top = thinSortProjection('averageVibe', 'top');
+  assert.equal(Object.prototype.hasOwnProperty.call(top, 'createdAt'), false);
+  assert.equal(top['stats.averageVibe'], 1);
+});
+
+// Регрессия из ревью: $project между $match и $sort снимает с $sort покрытие
+// индексом stats.* — топ превращается в отдельную блокирующую стадию по всем
+// участникам оси. Поэтому $sort обязан идти сразу после $match, а проекции —
+// после $limit. Патчим Film.aggregate, чтобы поймать сам пайплайн маршрута.
+test('топ: $sort идёт сразу после $match, проекция — после $limit', async () => {
+  const original = Film.aggregate;
+  let pipeline;
+  Film.aggregate = function patched(stages, ...rest) {
+    pipeline = stages;
+    return original.call(this, stages, ...rest);
+  };
+  try {
+    const { status } = await get('/api/films/top?sort=technical&limit=5');
+    assert.equal(status, 200);
+  } finally {
+    Film.aggregate = original;
+  }
+
+  assert.deepEqual(
+    pipeline.map(stage => Object.keys(stage)[0]),
+    ['$match', '$sort', '$limit', '$project', '$project']
+  );
+  assert.deepEqual(pipeline[1].$sort, {
+    'stats.averageTechnical': -1,
+    'stats.votesCount': -1,
+    _id: 1
+  });
+  // В тонкой проекции — карточка и статистика, без тяжёлых полей.
+  assert.equal(pipeline[3].$project['stats.averageTechnical'], 1);
+  assert.equal(Object.prototype.hasOwnProperty.call(pipeline[3].$project, 'description'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(pipeline[3].$project, 'credits'), false);
+});
+
+// В каталоге тонкая проекция встаёт перед $sort, поэтому индексная сортировка
+// недоступна и на объёме $sort может упереться в лимит 100 МБ. Страховка —
+// allowDiskUse: превышение сбрасывается на диск, а не отдаёт 500.
+test('каталог выполняет aggregate с allowDiskUse', async () => {
+  let aggregate;
+  const original = Film.aggregate;
+  Film.aggregate = function patched(stages, ...rest) {
+    aggregate = original.call(this, stages, ...rest);
+    return aggregate;
+  };
+  try {
+    const { status } = await get('/api/films?limit=1');
+    assert.equal(status, 200);
+  } finally {
+    Film.aggregate = original;
+  }
+  assert.equal(aggregate.options.allowDiskUse, true);
+});
