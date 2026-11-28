@@ -1,6 +1,6 @@
 // Сборка данных фильма из TMDB для POST /api/films/import.
 //
-// Роут не должен знать ни адреса TMDB, ни форму ответа: здесь фильм
+// Роут не должен знать ни адреса TMDB, ни формы ответа: здесь фильм
 // запрашивается двумя языками и превращается в поля модели Film. Наружу
 // уходят только те значения, которые TMDB реально отдал. Пустой overview,
 // отсутствующий release_date или пустой список видео не должны затирать
@@ -10,6 +10,7 @@ const { AppError, NotFoundError } = require('../../utils/errors');
 
 const TMDB_API_BASE = 'https://api.themoviedb.org/3';
 const DESCRIPTION_MAX = 1000;
+const TMDB_TIMEOUT_MS = 5000;
 
 // DECISION: ключ передаётся только заголовком Authorization: Bearer, без
 // api_key в query string. Ключ в URL оседает в access-логах nginx и в тексте
@@ -20,27 +21,22 @@ function accessToken() {
   return process.env.TMDB_READ_TOKEN || process.env.TMDB_API_KEY || '';
 }
 
+/**
+ * Общий запрос к TMDB.
+ *
+ * optional=true означает «не роняй импорт»: сетевые ошибки, не-2xx ответы
+ * и невалидный JSON превращаются в пустой объект. Это нужно для английской
+ * версии в fetchFilm — её 404/429 не должны ломать импорт, если русская
+ * версия уже получена.
+ */
 async function tmdbGet(path, { language, appendToResponse, optional = false } = {}) {
   const url = new URL(`${TMDB_API_BASE}${path}`);
   url.searchParams.set('language', language);
   if (appendToResponse) url.searchParams.set('append_to_response', appendToResponse);
 
-  let response;
-  try {
-    response = await fetch(url, {
-      headers: {
-        Authorization: `Bearer ${accessToken()}`,
-        accept: 'application/json'
-      }
-    });
-async function tmdbGet(path, { language, appendToResponse, optional = false } = {}) {
-  const url = new URL(`${TMDB_API_BASE}${path}`);
-  url.searchParams.set('language', language);
-  if (appendToResponse) url.searchParams.set('append_to_response', appendToResponse);
-
-  // 1. ДОБАВЛЯЕМ ТАЙМАУТ (5 секунд), чтобы запросы не зависали на Render
+  // Таймаут, чтобы запросы не зависали на Render.
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const timeoutId = setTimeout(() => controller.abort(), TMDB_TIMEOUT_MS);
 
   let response;
   try {
@@ -49,70 +45,65 @@ async function tmdbGet(path, { language, appendToResponse, optional = false } = 
         Authorization: `Bearer ${accessToken()}`,
         accept: 'application/json'
       },
-      signal: controller.signal // Применяем сигнал для отмены по таймауту
+      signal: controller.signal
     });
-    clearTimeout(timeoutId); // Очищаем таймер при успешном ответе
+    clearTimeout(timeoutId);
   } catch (error) {
     clearTimeout(timeoutId);
-    // 2. ЛОГИРУЕМ НАСТОЯЩУЮ ОШИБКУ СЕТИ (таймаут, DNS, отказ соединения)
+    // Настоящая ошибка сети: таймаут, DNS, отказ соединения.
     console.error(`❌ TMDB NETWORK ERROR: ${error.message} | Path: ${path}`);
     if (optional) return {};
-    throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен (сетевая ошибка)', 502);
+    throw new AppError(
+      'TMDB_UNAVAILABLE',
+      'Сервис TMDB временно недоступен (сетевая ошибка)',
+      502
+    );
   }
 
   if (!response.ok) {
     if (optional) return {};
     if (response.status === 404) throw new NotFoundError('Фильм не найден в TMDB');
-    
-    // 3. ПЫТАЕМСЯ ПРОЧИТАТЬ ТЕЛО ОШИБКИ ОТ TMDB 
-    // (там часто написана точная причина, например, "Invalid API key" или "Rate limit exceeded")
+
+    // Пытаемся прочитать тело ошибки: TMDB часто пишет там точную причину
+    // ("Invalid API key", "Rate limit exceeded" и т.п.).
     let errorBody = 'Не удалось прочитать тело ответа';
     try {
       const errorData = await response.json();
       errorBody = JSON.stringify(errorData);
-    } catch (e) {
+    } catch {
       errorBody = response.statusText;
     }
 
-    console.error(`❌ TMDB HTTP ERROR: Status ${response.status} | Path: ${path} | Body: ${errorBody}`);
+    console.error(
+      `❌ TMDB HTTP ERROR: Status ${response.status} | Path: ${path} | Body: ${errorBody}`
+    );
 
-    // Подсказки для самых частых проблем
+    // Подсказки для самых частых проблем.
     if (response.status === 401) {
-      console.error('⚠️ ПРОВЕРЬ ПЕРЕМЕННУЮ ОКРУЖЕНИЯ: Неверный или пустой TMDB_READ_TOKEN / TMDB_API_KEY');
+      console.error(
+        '⚠️ ПРОВЕРЬ ПЕРЕМЕННУЮ ОКРУЖЕНИЯ: Неверный или пустой TMDB_READ_TOKEN / TMDB_API_KEY'
+      );
     } else if (response.status === 429) {
       console.error('⚠️ ПРЕВЫШЕН ЛИМИТ ЗАПРОСОВ (Rate Limit). Проверь настройки tmdbLimiter.');
     }
-    
-    throw new AppError('TMDB_UNAVAILABLE', `Сервис TMDB вернул ошибку ${response.status}`, 502);
+
+    throw new AppError(
+      'TMDB_UNAVAILABLE',
+      `Сервис TMDB вернул ошибку ${response.status}`,
+      502
+    );
   }
-  
+
   try {
     return await response.json();
   } catch (error) {
     console.error(`❌ TMDB JSON PARSE ERROR: ${error.message} | Path: ${path}`);
     if (optional) return {};
-    throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен (ошибка парсинга)', 502);
-  }
-}
-
-  // DECISION: английская версия — только источник запасных значений. Её 404
-  // или 429 не должны ронять импорт, если русская версия уже получена.
-   if (!response.ok) {
-    if (optional) return {};
-    if (response.status === 404) throw new NotFoundError('Фильм не найден в TMDB');
-    
-    // ДОБАВЬ ЭТУ СТРОКУ ДЛЯ ОТЛАДКИ:
-    console.error(`❌ TMDB ERROR: Status ${response.status} ${response.statusText} for path: ${path}`);
-    
-    // А пока можешь оставить старую ошибку, но теперь ты увидишь правду в консоли Node.js
-    throw new AppError('TMDB_UNAVAILABLE', `Сервис TMDB вернул ошибку ${response.status}`, 502);
-  }
-  
-  try {
-    return await response.json();
-  } catch {
-    if (optional) return {};
-    throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен', 502);
+    throw new AppError(
+      'TMDB_UNAVAILABLE',
+      'Сервис TMDB временно недоступен (ошибка парсинга)',
+      502
+    );
   }
 }
 
@@ -174,6 +165,9 @@ async function fetchFilm(tmdbId) {
   const id = Number(tmdbId);
   const path = `/movie/${encodeURIComponent(id)}`;
 
+  // DECISION: английская версия — только источник запасных значений. Её 404
+  // или 429 не должны ронять импорт, если русская версия уже получена,
+  // поэтому для неё optional=true.
   const [ru, en] = await Promise.all([
     tmdbGet(path, { language: 'ru-RU', appendToResponse: 'credits,videos' }),
     tmdbGet(path, { language: 'en-US', optional: true })
