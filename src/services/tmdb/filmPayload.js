@@ -40,12 +40,17 @@ async function tmdbGet(path, { language, appendToResponse, optional = false } = 
 
   // DECISION: английская версия — только источник запасных значений. Её 404
   // или 429 не должны ронять импорт, если русская версия уже получена.
-  if (!response.ok) {
+   if (!response.ok) {
     if (optional) return {};
     if (response.status === 404) throw new NotFoundError('Фильм не найден в TMDB');
-    throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен', 502);
+    
+    // ДОБАВЬ ЭТУ СТРОКУ ДЛЯ ОТЛАДКИ:
+    console.error(`❌ TMDB ERROR: Status ${response.status} ${response.statusText} for path: ${path}`);
+    
+    // А пока можешь оставить старую ошибку, но теперь ты увидишь правду в консоли Node.js
+    throw new AppError('TMDB_UNAVAILABLE', `Сервис TMDB вернул ошибку ${response.status}`, 502);
   }
-
+  
   try {
     return await response.json();
   } catch {
