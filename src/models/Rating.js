@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const { BLOCK_CRITERIA } = require('../config/scoring');
+const { recomputeFilmStatsFor } = require('../utils/filmStats');
 
 const ratingSchema = new mongoose.Schema({
   userId:       { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
@@ -73,6 +74,60 @@ ratingSchema.pre('validate', function ensureFullScores() {
       }
     }
   }
+});
+
+// DECISION: C1/hooks — любая запись оценки обновляет денормализованную
+// статистику фильма. Хуки висят на модели, а не на роуте: оценку пишут ещё
+// апгрейд vibe→full, админские/анти-накрутка-скрипты и тесты, и каждый такой
+// путь иначе оставлял бы stats устаревшими.
+//
+// Ошибки пересчёта не валят запись оценки: stats чинится reconcile-скриптом,
+// а потеря сохранённой оценки — нет.
+ratingSchema.post('save', function refreshFilmStats(doc) {
+  return recomputeFilmStatsFor([doc.filmId]);
+});
+
+// findOneAndUpdate с includeResultMetadata в Mongoose 9 отдаёт в post-хук
+// обёртку { value, lastErrorObject, ok }, без него — сам документ.
+ratingSchema.post('findOneAndUpdate', function refreshFilmStats(result) {
+  const doc = result?.value ?? result;
+  return recomputeFilmStatsFor([doc?.filmId]);
+});
+
+ratingSchema.post('findOneAndDelete', function refreshFilmStats(result) {
+  const doc = result?.value ?? result;
+  return recomputeFilmStatsFor([doc?.filmId]);
+});
+
+// Query-middleware для массовых операций: до записи запоминаем затронутые
+// filmId (distinct по тому же фильтру), после — пересчитываем их. Так
+// Rating.updateMany/deleteMany (анти-накрутка, чистка) не оставляют stats
+// устаревшими.
+async function rememberFilmIds(query) {
+  try {
+    const filter = typeof query.getFilter === 'function' ? query.getFilter() : {};
+    query._statsFilmIds = await query.model.distinct('filmId', filter);
+  } catch (error) {
+    console.error('[rating-stats] не удалось определить фильмы для пересчёта:', error.message);
+    query._statsFilmIds = [];
+  }
+}
+
+function refreshRememberedFilms(query) {
+  return recomputeFilmStatsFor(query._statsFilmIds || []);
+}
+
+for (const op of ['updateOne', 'updateMany', 'deleteOne', 'deleteMany']) {
+  ratingSchema.pre(op, { document: false, query: true }, function remember() {
+    return rememberFilmIds(this);
+  });
+  ratingSchema.post(op, { document: false, query: true }, function refresh() {
+    return refreshRememberedFilms(this);
+  });
+}
+
+ratingSchema.post('insertMany', function refreshFilmStats(docs) {
+  return recomputeFilmStatsFor((docs || []).map(doc => doc.filmId));
 });
 
 ratingSchema.index({ userId: 1, filmId: 1 }, { unique: true });
