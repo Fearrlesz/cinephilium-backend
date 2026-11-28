@@ -27,6 +27,7 @@ let dbPath;
 let User;
 let Film;
 let FilmLike;
+let Rating;
 let Event;
 let flagSybilAccounts;
 let unflagAll;
@@ -56,6 +57,34 @@ let filmSeq = 0;
 async function createFilm(title = 'Фильм') {
   filmSeq += 1;
   return Film.create({ tmdbId: 200000 + filmSeq, title });
+}
+
+// B3/sybil-batching: ферма с оценками — 5 аккаунтов с одного IP, у каждого
+// оценка на каждый фильм. Rating.create сам пересчитывает stats, поэтому до
+// пометки у каждого фильма votesCount = 5.
+let farmSeq = 0;
+async function seedFarmRatings({ ip, accounts = 5, filmCount = 2 }) {
+  farmSeq += 1;
+  const films = [];
+  for (let i = 0; i < filmCount; i += 1) {
+    films.push(await createFilm(`Ферма ${farmSeq}-${i}`));
+  }
+
+  const users = [];
+  for (let i = 0; i < accounts; i += 1) {
+    const user = await createUser({ registeredIp: ip, nickname: `farm${farmSeq}_${i}` });
+    users.push(user);
+    for (const film of films) {
+      await Rating.create({
+        userId: user._id,
+        filmId: film._id,
+        completeness: 'vibe',
+        vibe: 9
+      });
+    }
+  }
+
+  return { users, films };
 }
 
 async function hide(user, fields = {}) {
@@ -99,6 +128,7 @@ before(async () => {
   User = require('../src/models/User');
   Film = require('../src/models/Film');
   FilmLike = require('../src/models/FilmLike');
+  Rating = require('../src/models/Rating');
   Event = require('../src/models/Event');
 
   ({ flagSybilAccounts, unflagAll } = require('../scripts/flag-sybil-accounts'));
@@ -113,7 +143,7 @@ before(async () => {
 });
 
 beforeEach(async () => {
-  await Promise.all([User, Film, FilmLike, Event].map(Model => Model.deleteMany({})));
+  await Promise.all([User, Film, FilmLike, Rating, Event].map(Model => Model.deleteMany({})));
 });
 
 after(async () => {
@@ -354,6 +384,92 @@ test('снятие пометки возвращает лайки в счётч�
   const restored = await Film.findById(film._id).select('likesCount');
   assert.equal(restored.likesCount, 5, 'счётчик не восстановился симметрично');
 });
+
+// ─────────────────────────── B3: БАТЧ-ПУТЬ СТАТИСТИКИ ───────────────────────────
+
+test('flagSybilAccounts: dry-run показывает план, apply возвращает counts и обнуляет stats', async () => {
+  const { films } = await seedFarmRatings({ ip: '203.0.113.90' });
+  const filmIds = films.map(film => film._id);
+
+  const before = await Film.find({ _id: { $in: filmIds } }).lean();
+  for (const film of before) {
+    assert.equal(film.stats.votesCount, 5, 'исходные stats не пересчитаны хуком Rating.create');
+  }
+
+  const dry = await flagSybilAccounts({
+    minAccounts: 5,
+    windowHours: 24,
+    dryRun: true,
+    batchSize: 1
+  });
+
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.planned.filmsToRecompute, 2);
+  assert.equal(dry.planned.ratingsToUpdate, 10);
+  assert.deepEqual(dry.counts, { ratingsUpdated: 0, filmsRecomputed: 0, failed: 0 });
+  assert.equal(await User.countDocuments({ flagged: true }), 0, 'dry-run пометил пользователей');
+  assert.equal(await Rating.countDocuments({ weight: 1 }), 10, 'dry-run изменил оценки');
+
+  const result = await flagSybilAccounts({
+    minAccounts: 5,
+    windowHours: 24,
+    batchSize: 1,
+    logger: { log() {} }
+  });
+
+  assert.deepEqual(result.counts, { ratingsUpdated: 10, filmsRecomputed: 2, failed: 0 });
+  assert.equal(result.filmsRecomputed, 2);
+  assert.equal(result.likesFilmsRecomputed, 0);
+  assert.equal(await Rating.countDocuments({ weight: 0 }), 10);
+
+  const after = await Film.find({ _id: { $in: filmIds } }).lean();
+  for (const film of after) {
+    assert.equal(film.stats.votesCount, 0, `stats не обнулён для ${film._id}`);
+    assert.equal(film.stats.vibesCount, 0);
+    assert.equal(film.stats.averageVibe, null);
+  }
+});
+
+test('unflagAll: страницы по filmId, явный stats-батч и прогресс в логе', async () => {
+  const { films } = await seedFarmRatings({ ip: '203.0.113.91' });
+  const filmIds = films.map(film => film._id);
+
+  await flagSybilAccounts({ minAccounts: 5, windowHours: 24, logger: { log() {} } });
+
+  const logs = [];
+  const logger = { log: (...args) => logs.push(args.join(' ')) };
+
+  // B3: каталог не собирается через distinct — только страницы агрегации.
+  const originalDistinct = Rating.distinct;
+  Rating.distinct = function patchedDistinct() {
+    throw new Error('unflagAll не должен собирать filmIds через distinct');
+  };
+
+  let result;
+  try {
+    result = await unflagAll({ batchSize: 1, logger });
+  } finally {
+    Rating.distinct = originalDistinct;
+  }
+
+  assert.deepEqual(result.counts, { ratingsUpdated: 10, filmsRecomputed: 2, failed: 0 });
+  assert.equal(result.ratingsRestored, 10);
+  assert.equal(result.likesRestored, 0);
+  assert.equal(result.dryRun, false);
+  assert.ok(
+    logs.some(line => line.includes('unflag: ratings=')),
+    'прогресс пересчёта не логировался'
+  );
+
+  const restored = await Film.find({ _id: { $in: filmIds } }).lean();
+  for (const film of restored) {
+    assert.equal(film.stats.votesCount, 5, `stats не восстановлен для ${film._id}`);
+    assert.equal(film.stats.averageVibe, 9);
+  }
+  assert.equal(await Rating.countDocuments({ weight: 1 }), 10);
+  assert.equal(await User.countDocuments({ flagged: true }), 0);
+});
+
 
 // ─────────────────────────── ГОНКА, СОБЫТИЯ, ДОСТИЖЕНИЯ ───────────────────────────
 

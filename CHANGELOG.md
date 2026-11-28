@@ -2,6 +2,35 @@
 
 **Дата и время среза: 03.11.2026 (Europe/Moscow, UTC+03:00)**
 
+## B3/sybil-batching — анти-накрутка пересчитывает stats явным батчем
+
+**Дата: 28.11.2026.**
+
+### Смысл
+
+После C1/stats `Rating.updateMany` внутри `flagSybilAccounts` и `unflagAll` сам
+пересчитывал stats через хуки модели. На большом каталоге это тысячи
+параллельных агрегаций, а `unflagAll` ещё и собирал все filmId в память. Обрыв
+в середине оставлял дрейф: в `Rating.weight` уже `1`, в `Film.stats` ещё `0`,
+и заметить его можно было только ручным reconcile.
+
+Теперь скрипт собирает filmId **до** апдейта (`Rating.distinct` в пометке,
+страницы агрегации по возрастанию filmId в `unflagAll`), отключает неявный
+хук опцией `{ skipFilmStatsHooks: true }` (константа `SKIP_FILM_STATS_HOOKS`)
+и после апдейта вызывает `recomputeFilmStatsBulk` пачками по 500. Отчёт
+содержит `counts: { ratingsUpdated, filmsRecomputed, failed }`; `--dry-run`
+печатает `planned` (сколько фильмов, оценок и лайков будет затронуто) **до**
+изменений; `--progress-every=N` задаёт размер страницы и частоту строк
+прогресса. `reconcile-film-likes.js` тоже читает фильмы курсором, без
+`find().lean()` на весь каталог.
+
+### Проверка
+
+`tests/film-stats.test.js` (8): добавлен тест на `skipFilmStatsHooks` — хук не
+вызывается, stats обновляет только явный bulk. `tests/film-likes.test.js` (21):
+dry-run-план, `counts` после пометки, пагинация `unflagAll` с `batchSize: 1` и
+прогресс в логе. `tests/regression.test.js` требует внешнюю MongoDB.
+
 ## C1/stats — денормализация статистики фильма
 
 **Дата: 28.11.2026.**

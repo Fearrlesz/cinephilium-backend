@@ -277,7 +277,10 @@ cookie с vercel.app на onrender.com), `path: '/api/auth'`.
 | Рейтинг | `/api/top/users` исключает `flagged: true` |
 | Детектор | `scripts/flag-sybil-accounts.js`: кластеры `>= 5` аккаунтов за час с одного IP → `trustWeight = 0`, `weight = 0` |
 
-Детектор запускается вручную (cron/руками), есть `--dry-run` и `--unflag`.
+Детектор запускается вручную (cron/руками), есть `--dry-run` (в том числе для
+`--unflag`, с планом `planned` до изменений) и `--progress-every=N` для прогресса.
+Stats после пометки пересчитывается явным bulk-проходом, без неявных хуков
+`Rating.updateMany`.
 Порог консервативный, чтобы не задеть семью или офис с общим IP.
 
 Списки `/api/films/:id/ratings` и `/api/films/:id/users` тоже фильтруют `weight: 0`,
@@ -1036,7 +1039,9 @@ node scripts/add-pinned-achievement.js    # B9: pinnedAchievement=null у все
 node scripts/backfill-anti-farm.js        # поля анти-накрутки + индексы
 node scripts/flag-sybil-accounts.js --dry-run   # найти фермы
 node scripts/flag-sybil-accounts.js             # пометить (weight=0)
+node scripts/flag-sybil-accounts.js --unflag --dry-run  # план снятия пометок
 node scripts/flag-sybil-accounts.js --unflag    # снять пометки
+node scripts/flag-sybil-accounts.js --unflag --progress-every=200  # прогресс
 node scripts/check-secrets.js                   # проверка индекса git на секреты
 node scripts/demo-registration.js               # демо-прогон регистрации (локальная база)
 ```

@@ -1,6 +1,10 @@
 const mongoose = require('mongoose');
 const { BLOCK_CRITERIA } = require('../config/scoring');
-const { recomputeFilmStatsFor, recomputeFilmStatsBulk } = require('../utils/filmStats');
+const {
+  recomputeFilmStatsFor,
+  recomputeFilmStatsBulk,
+  SKIP_FILM_STATS_HOOKS
+} = require('../utils/filmStats');
 
 const ratingSchema = new mongoose.Schema({
   userId:       { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
@@ -103,6 +107,16 @@ ratingSchema.post('findOneAndDelete', function refreshFilmStats(result) {
 // filmId (distinct по тому же фильтру), после — пересчитываем их. Так
 // Rating.updateMany/deleteMany (анти-накрутка, чистка) не оставляют stats
 // устаревшими.
+//
+// DECISION: B3/sybil-batching — скрипт анти-накрутки сам собирает filmIds и
+// пересчитывает их одним bulk-проходом, поэтому ему неявный пересчёт не нужен.
+// Опция SKIP_FILM_STATS_HOOKS отключает оба хука, чтобы одна и та же работа не
+// делалась дважды; остальные пути записи продолжают пересчитывать stats.
+function skipsStatsHooks(query) {
+  if (typeof query.getOptions !== 'function') return false;
+  return Boolean(query.getOptions()?.[SKIP_FILM_STATS_HOOKS]);
+}
+
 async function rememberFilmIds(query) {
   try {
     const filter = typeof query.getFilter === 'function' ? query.getFilter() : {};
@@ -123,9 +137,11 @@ function refreshRememberedFilms(query, bulk) {
 for (const op of ['updateOne', 'updateMany', 'deleteOne', 'deleteMany']) {
   const bulk = op === 'updateMany' || op === 'deleteMany';
   ratingSchema.pre(op, { document: false, query: true }, function remember() {
+    if (skipsStatsHooks(this)) return;
     return rememberFilmIds(this);
   });
   ratingSchema.post(op, { document: false, query: true }, function refresh() {
+    if (skipsStatsHooks(this)) return;
     return refreshRememberedFilms(this, bulk);
   });
 }

@@ -40,6 +40,11 @@ const EMPTY_STATS = Object.freeze({
 // Батчи ограничивают число одновременных агрегаций, не меняя результат.
 const CONCURRENCY = 20;
 
+// Опция query-middleware Rating: вызывающий сам пересчитывает stats батчем
+// (анти-накрутка). Без неё Rating.updateMany сделает неявный пересчёт через
+// хуки, и работа будет продублирована.
+const SKIP_FILM_STATS_HOOKS = 'skipFilmStatsHooks';
+
 /**
  * Прогоняет items через worker не более concurrency одновременно.
  * Без внешних зависимостей: несколько «дорожек» делят общий курсор.
@@ -385,6 +390,7 @@ async function reconcileFilmStats({ dryRun = false, logger = console, filmIds = 
 
 module.exports = {
   CONCURRENCY,
+  SKIP_FILM_STATS_HOOKS,
   STAT_FIELDS,
   computeFilmStats,
   recomputeFilmStats,

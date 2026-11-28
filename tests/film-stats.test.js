@@ -21,7 +21,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
-const { CONCURRENCY, recomputeFilmStatsFor, reconcileFilmStats } = require('../src/utils/filmStats');
+const {
+  CONCURRENCY,
+  recomputeFilmStatsFor,
+  recomputeFilmStatsBulk,
+  SKIP_FILM_STATS_HOOKS,
+  reconcileFilmStats
+} = require('../src/utils/filmStats');
 
 let mongod;
 let server;
@@ -352,6 +358,51 @@ test('Rating.updateMany на 300 фильмах делает одну агрег
     assert.equal(film.stats.averageVibe, null);
     assert.equal(film.stats.averageTechnical, null);
     assert.equal(film.stats.averageCombined, null);
+  }
+});
+
+test('Rating.updateMany с SKIP_FILM_STATS_HOOKS не пересчитывает stats сам', async () => {
+  // B3/sybil-batching: анти-накрутка собирает filmIds и пересчитывает stats
+  // явно. Если бы хук сработал ещё и здесь, работа делалась бы дважды, а отчёт
+  // не мог бы отличить успешный пересчёт от упавшего.
+  const films = await seedRatedFilms(5, { weight: 0 });
+  const ids = films.map(film => film._id);
+
+  const original = Rating.aggregate;
+  let calls = 0;
+  Rating.aggregate = function patchedAggregate(...args) {
+    calls += 1;
+    return original.apply(this, args);
+  };
+
+  try {
+    await Rating.updateMany(
+      { filmId: { $in: ids } },
+      { $set: { weight: 1 } },
+      { [SKIP_FILM_STATS_HOOKS]: true }
+    );
+  } finally {
+    Rating.aggregate = original;
+  }
+
+  assert.equal(calls, 0, 'хук stats не должен вызываться при skip');
+
+  const untouched = await Film.find({ _id: { $in: ids } }).lean();
+  for (const film of untouched) {
+    assert.equal(film.stats.votesCount, 0, `stats пересчитан хуком для ${film._id}`);
+  }
+
+  const bulk = await recomputeFilmStatsBulk(ids);
+  assert.equal(bulk.ok, 5);
+  assert.equal(bulk.failed, 0);
+
+  const stored = await Film.find({ _id: { $in: ids } }).lean();
+  for (const film of stored) {
+    assert.equal(film.stats.votesCount, 1);
+    assert.equal(film.stats.fullCount, 1);
+    assert.equal(film.stats.averageVibe, 7);
+    assert.equal(film.stats.averageTechnical, 80);
+    assert.equal(film.stats.averageCombined, 70);
   }
 });
 
