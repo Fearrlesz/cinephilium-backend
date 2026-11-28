@@ -2,6 +2,32 @@
 
 **Дата и время среза: 03.11.2026 (Europe/Moscow, UTC+03:00)**
 
+## C1/stats — денормализация статистики фильма
+
+**Дата: 28.11.2026.**
+
+### Смысл
+
+`GET /api/films`, `/api/films/top` и `/api/films/:id` считали средние и счётчики
+из всех `Rating` через `$lookup`/`$facet` на каждый запрос: `FILM_STATS_STAGES`,
+`RATINGS_LOOKUP`, `FULL_RATINGS`, `VIBE_RATINGS`. На больших фильмах это дорого
+и растёт вместе с числом оценок.
+
+Теперь у `Film` есть денормализованный `stats`: средние (technical/combined/vibe),
+счётчики (votes/vibes/full) и `revision`. Хуки `Rating` пересчитывают его после
+save/update/delete (включая `updateMany`/`deleteMany` через `distinct`), а
+`recomputeFilmStats` делает revision-CAS, чтобы параллельные пересчёты не
+затирали друг друга. Списки и страница читают `stats.*` через проекции
+`FILM_CARD_PROJECTION`/`FILM_DETAIL_PROJECTION`, топ фильтрует
+`participantFilter` — без `$lookup`.
+
+### Проверка
+
+`tests/film-stats.test.js` (4), `tests/film-aggregates.test.js` (14),
+`tests/film-indexes-migration.test.js` (4) — все зелёные; миграция
+`002-film-stats` и `scripts/reconcile-film-stats.js` (dry-run) добавляют индексы
+`stats.*` и пересчитывают существующие фильмы.
+
 ## B-FILM/2 — страница фильма отдаёт белый список
 
 **Дата: 28.11.2026.**
@@ -15,8 +41,8 @@
 Теперь у страницы свой белый список `FILM_DETAIL_FIELDS`: `_id`, `tmdbId`,
 `title`, `year`, `posterPath`, `poster`, `description`, `genres`, `director`,
 `actors`, `trailer`, `likesCount`, `createdAt` плюс средние и счётчики.
-`createdBy` в него не входит. `shapeFilmAggregates` и `FILM_CARD_STAGES` не
-менялись.
+`createdBy` в него не входит. `shapeFilmAggregates` не менялся; `FILM_CARD_STAGES`
+в C1/stats заменён на `FILM_CARD_PROJECTION` (см. выше).
 
 ### Проверка
 
@@ -40,7 +66,8 @@ credits/медиа, которые нужны только странице фи
 Теперь у карточки есть явный белый список `FILM_CARD_FIELDS`: `_id`, `tmdbId`,
 `title`, `year`, `posterPath`, `poster`, `genres`, `likesCount` плюс средние и
 счётчики. Белый список стоит в двух местах: `$project` в пайплайне
-(`FILM_CARD_STAGES`) не даёт тяжёлым полям приехать из Mongo, а
+(`FILM_CARD_STAGES`, в C1/stats — `FILM_CARD_PROJECTION`) не даёт тяжёлым полям
+приехать из Mongo, а
 `shapeFilmAggregates` собирает ответ только из разрешённых полей. `createdAt`
 остаётся внутри пайплайна для `sort=new`, но наружу не выходит.
 

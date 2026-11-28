@@ -161,7 +161,7 @@
     - `GET /api/films/facets` → `{ genres: [{value,count}], years: {min,max} }`;
       объявлен **до** `/:id`, иначе `facets` перехватывается как id.
     - Регулярка экранируется через `escapeRegex`; фильтр по рейтингу —
-      `votesCount > 0` / `= 0` после `FILM_STATS_STAGES`.
+      `stats.votesCount > 0` / `= 0` (C1/stats, п. 18).
     - Тесты: `tests/catalog-filters.test.js` — 6/6.
 
 14. **6.0.2 — отмена вайба — реализована в этой ветке.**
@@ -219,6 +219,37 @@
       (dry-run; `--apply` чистит дубли и вычитает лишние баллы).
     - Тесты: `tests/concurrency.test.js` — 14/14 на `mongodb-memory-server`,
       `Promise.all` по 5 параллельных запросов на каждый сценарий.
+
+18. **C1/stats — денормализация статистики фильма — реализована в этой ветке.**
+    - `Film.stats` (`filmStatsSchema`, `defaultStats()`): средние
+      `averageTechnical`/`averageCombined`/`averageVibe`, счётчики
+      `votesCount`/`vibesCount`/`fullCount`, `updatedAt` и `revision`;
+      индексы `stats.averageTechnical`+`stats.votesCount`,
+      `stats.averageCombined`+`stats.votesCount` и
+      `stats.averageVibe`+`stats.votesCount` (по убыванию). `revision` —
+      `select: false`, для CAS.
+    - `src/utils/filmStats.js`: `computeFilmStats` (агрегация `Rating` с
+      `weight > 0`; техническое/комбинированное — только по `full`),
+      `recomputeFilmStats` (revision-CAS), `recomputeFilmStatsFor` (батч),
+      `reconcileFilmStats` (dry-run/apply, счётчики films/mismatched/fixed).
+    - Хуки `Rating`: post `save`/`findOneAndUpdate`/`findOneAndDelete`/`insertMany`;
+      pre/post query-middleware для `updateOne`/`updateMany`/`deleteOne`/
+      `deleteMany` — filmId собирается `distinct('filmId', filter)`, ошибки
+      пересчёта только логируются и не валят запись.
+    - `src/utils/filmAggregates.js`: вместо `RATINGS_LOOKUP`, `FULL_RATINGS`,
+      `VIBE_RATINGS`, `FILM_STATS_STAGES` — `FILM_CARD_PROJECTION`,
+      `FILM_DETAIL_PROJECTION`, `FILM_CARD_STAGES` и `participantFilter(sortField)`
+      (`{ 'stats.<field>': { $gt: 0 } }`).
+    - `films.routes.js`: `/top`, `/:id` и каталог читают `stats.*`; `rated`
+      фильтруется по `stats.votesCount`, сортировка — по `stats.*` до `$facet`;
+      `total`/`vibeTotal` — `countDocuments`, без `$lookup`.
+    - Миграция `002-film-stats` (dry-run: `diffIndexes` + reconcile dry-run;
+      apply: `syncIndexes()` + `reconcileFilmStats`); CLI
+      `scripts/reconcile-film-stats.js` (`--dry-run`).
+    - Тесты: `tests/film-stats.test.js` — 4/4 (create/update/delete/reconcile,
+      detail/каталог/топ/unrated), `tests/film-aggregates.test.js` — 14/14,
+      `tests/film-indexes-migration.test.js` — 4/4 (ожидает
+      `['001-film-indexes','002-film-stats']`).
 
 > Важно: миграция уже прошла. Не запускай её на проде «на всякий случай». Для проверки
 > достаточно `countDocuments` из §7.
