@@ -6,8 +6,9 @@
 // (DECISION 2A), а не результат. Поэтому эти два средних считаются только по
 // completeness: 'full'. Иначе vibe-нули тянут их вниз — баг, который чинит B2.
 //
-// Одна и та же цепочка стадий используется страницей фильма, каталогом и топом,
-// чтобы средние не разъезжались между эндпоинтами.
+// Средние и счётчики хранятся на Film.stats (C1) и пересчитываются при записи
+// оценки. Каталог, топ и страница фильма читают одни и те же поля — поэтому
+// числа не разъезжаются между эндпоинтами.
 
 const { roundTenth } = require('../config/scoring');
 
@@ -22,45 +23,12 @@ function sortFieldFor(sort) {
   return SORT_AXES[sort] || SORT_AXES.technical;
 }
 
-// Оценки фильма, участвующие в агрегатах.
-// weight: { $ne: 0 } — анти-накрутка: помеченные оценки не входят ни в одно
-// среднее и ни в один счётчик. Фильтр не убирать.
-// completeness нормализуется через $ifNull: миграция P1 проставила поле, но
-// восстановление из старого бэкапа не должно превращать полные оценки в vibe.
-const RATINGS_LOOKUP = {
-  $lookup: {
-    from: 'ratings',
-    let: { filmId: '$_id' },
-    pipeline: [
-      { $match: { $expr: { $eq: ['$filmId', '$$filmId'] }, weight: { $ne: 0 } } },
-      {
-        $project: {
-          technicalScore: 1,
-          combinedScore: 1,
-          vibe: 1,
-          completeness: { $ifNull: ['$completeness', 'full'] }
-        }
-      }
-    ],
-    as: 'ratings'
-  }
-};
-
-const FULL_RATINGS = {
-  $filter: {
-    input: '$ratings',
-    as: 'rating',
-    cond: { $eq: ['$$rating.completeness', 'full'] }
-  }
-};
-
-const VIBE_RATINGS = {
-  $filter: {
-    input: '$ratings',
-    as: 'rating',
-    cond: { $eq: ['$$rating.completeness', 'vibe'] }
-  }
-};
+// DECISION: C1/read — статистика больше не считается на чтении. Раньше здесь
+// был $lookup всех ratings фильма (weight != 0), и каталог/топ платили за каждую
+// оценку каждого фильма в выборке. Теперь Film.stats пересчитывается при записи
+// оценки (src/utils/filmStats.js), а чтение только проецирует готовые поля.
+// Фильтр weight != 0 живёт в пересчёте: дублировать его здесь нельзя — иначе
+// легко получить расхождение между stats и ответом.
 
 // Белый список полей карточки фильма. Списки и топы не отдают документ
 // целиком: `createdBy` — служебная ссылка, а у B-FILM появятся credits/медиа,
@@ -108,55 +76,48 @@ const FILM_STAT_FIELDS = Object.freeze([
   'fullCount'
 ]);
 
+// Поля статистики проецируются из stats под теми же именами, которые уже
+// читают shape-функции: контракт ответа не меняется, меняется источник.
+// DECISION: B2/4A — votesCount означает «сколько людей оценили фильм», то есть
+// vibe + full; разделение живёт в vibesCount и fullCount. Это считается в
+// filmStats.computeFilmStats, здесь только проекция.
+const FILM_STAT_PROJECTION = Object.fromEntries(
+  FILM_STAT_FIELDS.map(field => [field, `$stats.${field}`])
+);
+
 // createdAt нужен только сортировке sort=new и наружу не выходит:
 // shapeFilmAggregates собирает ответ по FILM_CARD_FIELDS.
 const FILM_CARD_PROJECTION = Object.fromEntries([
   ...FILM_CARD_FIELDS.map(field => [field, 1]),
-  ...FILM_STAT_FIELDS.map(field => [field, 1]),
+  ...Object.entries(FILM_STAT_PROJECTION),
   ['createdAt', 1]
 ]);
 
-const FILM_STATS_STAGES = [
-  RATINGS_LOOKUP,
-  {
-    $addFields: {
-      // Вайб — по всем оценкам: его ставят и те, кто прошёл 15 критериев.
-      averageVibe: { $avg: '$ratings.vibe' },
-      // Технический и комбинированный — только по полным. $avg по пустому
-      // массиву даёт null, а не ноль: это «числа нет», а не «ноль баллов».
-      averageTechnical: {
-        $avg: { $map: { input: FULL_RATINGS, as: 'rating', in: '$$rating.technicalScore' } }
-      },
-      averageCombined: {
-        $avg: { $map: { input: FULL_RATINGS, as: 'rating', in: '$$rating.combinedScore' } }
-      },
-      // DECISION: B2/4A — votesCount означает «сколько людей оценили фильм»,
-      // то есть vibe + full. Разделение живёт в vibesCount и fullCount, иначе
-      // подпись «N оценок» врала бы про фильм, у которого есть только вайб.
-      votesCount: { $size: '$ratings' },
-      vibesCount: { $size: VIBE_RATINGS },
-      fullCount: { $size: FULL_RATINGS }
-    }
-  },
-  { $project: { ratings: 0 } }
-];
+// Страница фильма: её белый список + та же статистика. Отдельная проекция,
+// потому что detail отдаёт description/actors/trailer, а списку они не нужны.
+// B-FILM: новые поля страницы добавлять в FILM_DETAIL_FIELDS, а не сюда.
+const FILM_DETAIL_PROJECTION = Object.fromEntries([
+  ...FILM_DETAIL_FIELDS.map(field => [field, 1]),
+  ...Object.entries(FILM_STAT_PROJECTION)
+]);
 
-// Версия стадий для списков: после агрегатов оставляем только карточку.
-// Так из Mongo не приезжают description/actors/trailer/createdBy и будущие
-// credits/медиа B-FILM. Страница фильма использует FILM_STATS_STAGES и
-// получает документ целиком.
+// Стадии карточки: из сырого документа фильма получить ровно поля карточки.
+// Раньше здесь были $lookup + $addFields; теперь достаточно проекции.
 const FILM_CARD_STAGES = [
-  ...FILM_STATS_STAGES,
   { $project: FILM_CARD_PROJECTION }
 ];
 
 /**
  * Фильтр участника оси: в топ попадает только тот, у кого есть число по ней.
- * null > 0 в агрегации не проходит, поэтому одна проверка закрывает и «нет
- * оценок вообще», и «нет полных оценок» (DECISION B2/6A).
+ * В stats отсутствие числа — null, поэтому $gt: 0 закрывает и «нет оценок
+ * вообще», и «нет полных оценок» (DECISION B2/6A).
  */
+function participantFilter(sortField) {
+  return { [`stats.${sortField}`]: { $gt: 0 } };
+}
+
 function participantMatch(sortField) {
-  return { $match: { $expr: { $gt: [`$${sortField}`, 0] } } };
+  return { $match: participantFilter(sortField) };
 }
 
 function roundNullable(value) {
@@ -254,8 +215,10 @@ module.exports = {
   sortFieldFor,
   FILM_CARD_FIELDS,
   FILM_DETAIL_FIELDS,
-  FILM_STATS_STAGES,
+  FILM_CARD_PROJECTION,
+  FILM_DETAIL_PROJECTION,
   FILM_CARD_STAGES,
+  participantFilter,
   participantMatch,
   shapeFilmAggregates,
   shapeFilmDetail
