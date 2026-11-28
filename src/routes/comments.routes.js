@@ -255,43 +255,16 @@ router.get('/', asyncHandler(async (req, res, next) => {
 // DECISION: B8/3A — отдаёт ТОЛЬКО комментарии к фильму. Иначе комментарии
 // к рецензиям (у них filmId берётся из рецензии) протекали бы в список фильма
 // и дублировались: они и так видны под рецензией.
-// DECISION (deprecated, удалить после шага 4): новый контракт — тот же
-// пагинированный { comments, pagination }, что у GET /api/comments. Флаг
-// ?legacy=array временно возвращает старый массив целиком, чтобы уже
-// задеплоенный фронт не сломался до переключения на новый роут.
+// Контракт — { comments, pagination }, как у GET /api/comments. Флаг
+// ?legacy=array и заголовки Deprecation/Link удалены после переключения фронта.
 router.get('/:filmId', validateObjectId('filmId'), asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
-
-  res.setHeader('Deprecation', 'true');
-  res.setHeader(
-    'Link',
-    `</api/comments?targetType=film&targetId=${req.params.filmId}>; rel="successor-version"`
-  );
 
   const visibility = visibilityFor(await resolveViewer(req));
   const baseFilter = {
     filmId: req.params.filmId,
     ...FILM_TARGET_FILTER
   };
-
-  if (req.query.legacy === 'array') {
-    const filter = withVisibility({ ...baseFilter, parentId: null }, visibility);
-    const comments = await Comment.find(filter)
-      .populate('userId', 'nickname isAdmin')
-      .sort({ createdAt: -1 });
-
-    const commentIds = comments.map(comment => comment._id);
-    const replies = commentIds.length > 0
-      ? await Comment.find({ parentId: { $in: commentIds }, ...visibility })
-        .populate('userId', 'nickname isAdmin')
-        .sort({ createdAt: 1 })
-      : [];
-
-    return res.json(comments.map(comment => ({
-      ...comment.toObject(),
-      replies: replies.filter(reply => String(reply.parentId) === String(comment._id))
-    })));
-  }
 
   const { page, limit, skip } = parsePaging({
     ...req.query,
