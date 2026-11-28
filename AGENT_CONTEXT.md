@@ -251,7 +251,8 @@ npm run test:vibe         # только B1, поднимает in-memory MongoD
 ```
 
 Обязательные env: `MONGODB_URI`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`,
-`TMDB_API_KEY`, `ADMIN_SECRET_KEY`. Полный список — `.env.example`.
+`ADMIN_SECRET_KEY` и хотя бы один из `TMDB_API_KEY` / `TMDB_READ_TOKEN`.
+Полный список — `.env.example`.
 
 Деплой: Render, Build `npm ci --omit=dev` (иначе поставится dev-зависимость
 `mongodb-memory-server`), Start `npm start`. Env для прода: `NODE_ENV=production`,

@@ -12,14 +12,23 @@ const TMDB_API_BASE = 'https://api.themoviedb.org/3';
 const DESCRIPTION_MAX = 1000;
 const TMDB_TIMEOUT_MS = 5000;
 
-// DECISION: ключ передаётся только заголовком Authorization: Bearer, без
-// api_key в query string. Ключ в URL оседает в access-логах nginx и в тексте
-// ошибок, то есть утекает вместе с адресом. TMDB принимает таким заголовком
-// v4 Read Access Token; TMDB_API_KEY оставлен фолбэком, чтобы существующие
-// окружения не сломались, но для v4-токена предусмотрена отдельная переменная.
-function accessToken() {
-  // .trim() удалит все случайные пробелы и переносы строк в начале и конце
-  return (process.env.TMDB_READ_TOKEN || process.env.TMDB_API_KEY || '').trim();
+// TMDB принимает два несовместимых способа аутентификации:
+//   • v4 Read Access Token (JWT, начинается с "eyJ") — только заголовок
+//     Authorization: Bearer;
+//   • v3 API key (32 символа) — только query-параметр api_key.
+//
+// DECISION: способ выбираем по тому, какая переменная задана, а не по форме
+// значения: TMDB_READ_TOKEN по контракту всегда v4, TMDB_API_KEY — v3. Если
+// задан только TMDB_API_KEY (типичный Render), поиск и импорт работают через
+// api_key; если есть v4-токен, ключ не попадает в URL.
+function tmdbAuth() {
+  const readToken = text(process.env.TMDB_READ_TOKEN);
+  if (readToken) return { mode: 'bearer', value: readToken };
+
+  const apiKey = text(process.env.TMDB_API_KEY);
+  if (apiKey) return { mode: 'api_key', value: apiKey };
+
+  return { mode: 'none', value: '' };
 }
 
 /**
@@ -31,26 +40,39 @@ function accessToken() {
  * версия уже получена.
  */
 async function tmdbGet(path, { language, appendToResponse, optional = false } = {}) {
+  const auth = tmdbAuth();
+  if (auth.mode === 'none') {
+    console.error('❌ TMDB: не задан ни TMDB_READ_TOKEN (v4), ни TMDB_API_KEY (v3)');
+    throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB не настроен', 503);
+  }
+
   const url = new URL(`${TMDB_API_BASE}${path}`);
-  url.searchParams.set('language', language);
+  if (language) url.searchParams.set('language', language);
   if (appendToResponse) url.searchParams.set('append_to_response', appendToResponse);
 
+  const headers = { accept: 'application/json' };
+  let mode = auth.mode;
+  if (mode === 'bearer') {
+    headers.Authorization = `Bearer ${auth.value}`;
+  } else {
+    url.searchParams.set('api_key', auth.value);
+  }
+
   // Таймаут, чтобы запросы не зависали на Render.
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), TMDB_TIMEOUT_MS);
+  const fetchTmdb = async (targetUrl, requestHeaders) => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), TMDB_TIMEOUT_MS);
+    try {
+      return await fetch(targetUrl, { headers: requestHeaders, signal: controller.signal });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  };
 
   let response;
   try {
-    response = await fetch(url, {
-      headers: {
-        Authorization: `Bearer ${accessToken()}`,
-        accept: 'application/json'
-      },
-      signal: controller.signal
-    });
-    clearTimeout(timeoutId);
+    response = await fetchTmdb(url, headers);
   } catch (error) {
-    clearTimeout(timeoutId);
     // Настоящая ошибка сети: таймаут, DNS, отказ соединения.
     console.error(`❌ TMDB NETWORK ERROR: ${error.message} | Path: ${path}`);
     if (optional) return {};
@@ -59,6 +81,31 @@ async function tmdbGet(path, { language, appendToResponse, optional = false } = 
       'Сервис TMDB временно недоступен (сетевая ошибка)',
       502
     );
+  }
+
+  // DECISION: v4-токен могли отозвать или положить в переменную v3-ключ.
+  // Один раз пробуем TMDB_API_KEY, чтобы поиск не падал из-за одной устаревшей
+  // переменной. Это аварийный путь: ключ попадает в URL, поэтому в лог пишем
+  // предупреждение без самого ключа.
+  if (response.status === 401 && mode === 'bearer') {
+    const fallbackKey = text(process.env.TMDB_API_KEY);
+    if (fallbackKey && fallbackKey !== auth.value) {
+      console.warn('⚠️ TMDB отклонил TMDB_READ_TOKEN (401), повторяю с TMDB_API_KEY');
+      mode = 'api_key';
+      url.searchParams.set('api_key', fallbackKey);
+      try {
+        // Новый объект заголовков: не мутируем тот, что уже ушёл в первый fetch.
+        response = await fetchTmdb(url, { accept: 'application/json' });
+      } catch (error) {
+        console.error(`❌ TMDB NETWORK ERROR: ${error.message} | Path: ${path}`);
+        if (optional) return {};
+        throw new AppError(
+          'TMDB_UNAVAILABLE',
+          'Сервис TMDB временно недоступен (сетевая ошибка)',
+          502
+        );
+      }
+    }
   }
 
   if (!response.ok) {
@@ -80,9 +127,10 @@ async function tmdbGet(path, { language, appendToResponse, optional = false } = 
     );
 
     // Подсказки для самых частых проблем.
-    if (response.status === 401) {
+    if (response.status === 401 || response.status === 403) {
       console.error(
-        '⚠️ ПРОВЕРЬ ПЕРЕМЕННУЮ ОКРУЖЕНИЯ: Неверный или пустой TMDB_READ_TOKEN / TMDB_API_KEY'
+        `❌ TMDB ${response.status}: ключ отклонён (режим ${mode}). ` +
+        'Проверьте TMDB_READ_TOKEN (v4) или TMDB_API_KEY (v3).'
       );
     } else if (response.status === 429) {
       console.error('⚠️ ПРЕВЫШЕН ЛИМИТ ЗАПРОСОВ (Rate Limit). Проверь настройки tmdbLimiter.');

@@ -205,3 +205,73 @@ test('GET /api/tmdb/search с токеном отдаёт только прое�
   assert.equal(href.includes(process.env.TMDB_READ_TOKEN), false);
   assert.equal(options.headers.Authorization, `Bearer ${process.env.TMDB_READ_TOKEN}`);
 });
+
+test('GET /api/tmdb/search работает с одним v3-ключом (без TMDB_READ_TOKEN)', async () => {
+  const user = await createUser();
+  const token = signAccessToken(user._id);
+  const savedReadToken = process.env.TMDB_READ_TOKEN;
+  delete process.env.TMDB_READ_TOKEN;
+
+  installTmdbMock({
+    results: [{
+      id: 603,
+      title: 'Матрица',
+      release_date: '1999-03-31',
+      poster_path: '/matrix.jpg',
+      overview: 'Хакер узнаёт правду о мире.'
+    }]
+  });
+
+  try {
+    const { status, json, text } = await call('/api/tmdb/search?query=matrix', { token });
+
+    assert.equal(status, 200);
+    assert.equal(json.results.length, 1);
+    assert.equal(json.results[0].tmdbId, 603);
+
+    const [{ href, options }] = tmdbCalls;
+    assert.equal(new URL(href).searchParams.get('api_key'), process.env.TMDB_API_KEY);
+    assert.equal(options.headers.Authorization, undefined);
+    assert.equal(text.includes(process.env.TMDB_API_KEY), false, 'ключ не должен попадать в тело ответа');
+  } finally {
+    if (savedReadToken === undefined) delete process.env.TMDB_READ_TOKEN;
+    else process.env.TMDB_READ_TOKEN = savedReadToken;
+  }
+});
+
+test('GET /api/tmdb/search повторяет запрос с v3-ключом, если v4-токен отклонён', async () => {
+  const user = await createUser();
+  const token = signAccessToken(user._id);
+  const payload = {
+    results: [{
+      id: 603,
+      title: 'Матрица',
+      release_date: '1999-03-31',
+      poster_path: '/matrix.jpg',
+      overview: ''
+    }]
+  };
+
+  tmdbCalls = [];
+  global.fetch = async (url, options = {}) => {
+    const href = String(url);
+    if (!href.startsWith('https://api.themoviedb.org/')) {
+      return originalFetch(url, options);
+    }
+    tmdbCalls.push({ href, options });
+    if (tmdbCalls.length === 1) {
+      return { ok: false, status: 401, json: async () => ({ status_message: 'Invalid API key' }) };
+    }
+    return { ok: true, status: 200, json: async () => payload };
+  };
+
+  const { status, json } = await call('/api/tmdb/search?query=matrix', { token });
+
+  assert.equal(status, 200);
+  assert.equal(json.results[0].tmdbId, 603);
+  assert.equal(tmdbCalls.length, 2);
+  assert.equal(new URL(tmdbCalls[0].href).searchParams.has('api_key'), false);
+  assert.equal(tmdbCalls[0].options.headers.Authorization, `Bearer ${process.env.TMDB_READ_TOKEN}`);
+  assert.equal(new URL(tmdbCalls[1].href).searchParams.get('api_key'), process.env.TMDB_API_KEY);
+  assert.equal(tmdbCalls[1].options.headers.Authorization, undefined);
+});
