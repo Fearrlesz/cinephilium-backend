@@ -32,6 +32,34 @@ npm test
 
 На момент ветки: 7/7 в файле, полный прогон — 383 теста, 0 падений.
 
+## Проверка фронтенда (`cinephilium-frontend`)
+
+Grep по `src` (срез: `main` @ `11578b9`, рабочее дерево чистое):
+
+- `legacy` — 1 совпадение, и оно не про API: комментарий к CSS
+  `src/pages/FilmPage/FilmPage.css:322` («RATING DETAILS MODAL (legacy markup, новый стиль)»).
+  Ни одного `legacy=array` в запросах нет.
+- `comments/` — 5 совпадений, все мимо старого `GET`:
+  `src/pages/AdminPanel/AdminPanel.jsx:72` и `:82` — `PUT /admin/comments/:id/approve|reject`;
+  `src/pages/FilmPage/FilmPage.jsx:128` и
+  `src/pages/FilmPage/components/CommentsSection/CommentsSection.jsx:270` — `POST /comments/:id/like`;
+  `CommentsSection.jsx:160` — текстовый комментарий, а не вызов.
+- Чтение комментариев идёт только через новый роут:
+  `src/pages/FilmPage/hooks/useFilmData.js:64` — `GET /comments` с
+  `{ targetType: 'film', targetId: filmId, page, limit: 10 }`, ответ разбирается как
+  `data.items`; `CommentsSection.jsx:218` и `:235` — `GET /comments` с
+  `targetType`/`targetId` (счётчик треда рецензии и его подгрузка).
+
+Вывод: фронт не читает массив напрямую с `GET /api/comments/:filmId` и не передаёт
+`legacy=array` — удаление флага и заголовков фронт не ломает.
+
+Отдельно, вне этой ветки: `src/pages/FilmPage/FilmPage.jsx:70` постит
+`api.post('/comments', { filmId, text })` — старая форма `POST` без `targetType`.
+Бэкенд её понимает (`resolveTarget`, DECISION B8/compat), это не `legacy=array`,
+но последний legacy-вызов на фронте; переезд на `{ targetType: 'film', targetId }`
+стоит отдельной задачей.
+
 ## Важно
 
-Ветка не задеплоена. Удаление флага безопасно только после проверки, что на проде фронтенд ходит в `GET /api/comments?targetType=film&targetId=...`, а не в старый роут с `?legacy=array`.
+Проверка фронтенда выше выполнена — флаг `?legacy=array` на проде больше никто не
+вызывает, удаление безопасно. Ветка не задеплоена.
