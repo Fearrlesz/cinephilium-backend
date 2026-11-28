@@ -13,9 +13,9 @@ const { incCounter } = require('../utils/counters');
 const {
   SORT_AXES,
   sortFieldFor,
-  FILM_STATS_STAGES,
-  FILM_CARD_STAGES,
-  participantMatch,
+  FILM_CARD_PROJECTION,
+  FILM_DETAIL_PROJECTION,
+  participantFilter,
   shapeFilmAggregates,
   shapeFilmDetail
 } = require('../utils/filmAggregates');
@@ -57,26 +57,21 @@ router.get('/top', asyncHandler(async (req, res, next) => {
   const limit = Math.min(20, Math.max(1, parseInt(req.query.limit, 10) || 5));
   const sortField = sortFieldFor(sort);
 
-  const [result = {}] = await Film.aggregate([
-    ...FILM_CARD_STAGES,
-    {
-      $facet: {
-        films: [
-          participantMatch(sortField),
-          { $sort: { [sortField]: -1, votesCount: -1, _id: 1 } },
-          { $limit: limit }
-        ],
-        axisTotal: [participantMatch(sortField), { $count: 'total' }],
-        // Нужен только для подсказки fallback, но считается всегда: одна
-        // лишняя ветка дешевле второго round-trip.
-        vibeTotal: [participantMatch(SORT_AXES.vibe), { $count: 'total' }]
-      }
-    }
+  // DECISION: C1/read — вместо $facet с $lookup внутри: фильтр, сортировка и
+  // лимит на уровне коллекции, чтобы Mongo могла воспользоваться индексом
+  // stats.*. total и vibeTotal — отдельные countDocuments: они не тянут
+  // документы и дают те же числа участников.
+  const match = participantFilter(sortField);
+  const [films, total, vibeTotal] = await Promise.all([
+    Film.aggregate([
+      { $match: match },
+      { $sort: { [`stats.${sortField}`]: -1, 'stats.votesCount': -1, _id: 1 } },
+      { $limit: limit },
+      { $project: FILM_CARD_PROJECTION }
+    ]),
+    Film.countDocuments(match),
+    Film.countDocuments(participantFilter(SORT_AXES.vibe))
   ]);
-
-  const films     = result.films || [];
-  const total     = result.axisTotal?.[0]?.total || 0;
-  const vibeTotal = result.vibeTotal?.[0]?.total || 0;
 
   // DECISION: B2/3C — пустой топ отдаётся пустым. Молчаливой подмены на
   // vibe-топ нет: иначе пользователь читал бы числа вайба как топ по
@@ -157,7 +152,7 @@ router.get('/:id', validateObjectId('id'), asyncHandler(async (req, res, next) =
 
   const [film] = await Film.aggregate([
     { $match: { _id: new mongoose.Types.ObjectId(String(req.params.id)) } },
-    ...FILM_STATS_STAGES
+    { $project: FILM_DETAIL_PROJECTION }
   ]);
   if (!film) throw new NotFoundError('Фильм не найден');
 
@@ -392,24 +387,32 @@ router.get('/', asyncHandler(async (req, res, next) => {
   const isTitle = sort === 'title';
   const sortField = sortFieldFor(sort);
 
-  const pipeline = [{ $match: match }, ...FILM_CARD_STAGES];
-  if (rated === 'rated') pipeline.push({ $match: { votesCount: { $gt: 0 } } });
-  if (rated === 'unrated') pipeline.push({ $match: { votesCount: 0 } });
+  // DECISION: C1/read — сортировка стоит ДО $facet, чтобы индекс stats.* мог
+  // отдать уже упорядоченный поток: $sort внутри $facet планировщик не покрывает
+  // индексом. Неоценённые (нет stats или votesCount = 0) остаются в конце/null —
+  // это контракт B2/6A, денормализация его не меняет.
+  const pipeline = [{ $match: match }];
+  if (rated === 'rated') pipeline.push({ $match: { 'stats.votesCount': { $gt: 0 } } });
+  // $in [0, null] — фильмы, созданные до появления stats, тоже «без оценок».
+  if (rated === 'unrated') pipeline.push({ $match: { 'stats.votesCount': { $in: [0, null] } } });
 
-  pipeline.push({
-    $facet: {
-      films: [
-        isNew
-          ? { $sort: { createdAt: -1, _id: -1 } }
-          : isTitle
-            ? { $sort: { title: 1, _id: 1 } }
-            : { $sort: { [sortField]: -1, _id: 1 } },
-        { $skip: (page - 1) * limit },
-        { $limit: limit }
-      ],
-      total: [{ $count: 'total' }]
+  pipeline.push(
+    isNew
+      ? { $sort: { createdAt: -1, _id: -1 } }
+      : isTitle
+        ? { $sort: { title: 1, _id: 1 } }
+        : { $sort: { [`stats.${sortField}`]: -1, 'stats.votesCount': -1, _id: 1 } },
+    {
+      $facet: {
+        films: [
+          { $skip: (page - 1) * limit },
+          { $limit: limit },
+          { $project: FILM_CARD_PROJECTION }
+        ],
+        total: [{ $count: 'total' }]
+      }
     }
-  });
+  );
 
   const [result = {}] = await Film.aggregate(pipeline);
   const films = result.films || [];
