@@ -22,8 +22,9 @@ router.get('/search', tmdbLimiter, authenticate, asyncHandler(async (req, res) =
   }
   const query = rawQuery.trim().slice(0, 200);
 
-  // Ключ TMDB уходит только заголовком Authorization: Bearer внутри
-  // searchFilms/tmdbGet; в URL его нет. Наружу — проекция из пяти полей.
+  // Ключ TMDB подставляет tmdbGet: v4-токен — заголовком Authorization:
+  // Bearer, v3-ключ — параметром api_key (только в запросе к TMDB). Наружу —
+  // проекция из пяти полей.
   const results = await searchFilms(query);
   res.json({ results });
 }));

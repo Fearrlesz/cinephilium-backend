@@ -49,8 +49,11 @@ npm start                 # http://localhost:3000/api/health
 | `MONGODB_URI` | строка подключения |
 | `JWT_ACCESS_SECRET` | подпись access-токенов (старое имя `JWT_SECRET` тоже принимается) |
 | `JWT_REFRESH_SECRET` | подпись refresh-токенов (обязан отличаться от access) |
-| `TMDB_API_KEY` | импорт фильмов и поиск |
+| `TMDB_API_KEY` | импорт и поиск (v3-ключ; нужен, если нет `TMDB_READ_TOKEN`) |
 | `ADMIN_SECRET_KEY` | активация админа через `/api/admin/make` |
+
+Достаточно одного из `TMDB_API_KEY` / `TMDB_READ_TOKEN`: v3-ключ уходит
+параметром `api_key`, v4-токен — заголовком `Authorization: Bearer`.
 
 `src/config/env.js` падает на старте, если чего-то нет, и отдельно проверяет,
 что access- и refresh-секреты не совпадают.
@@ -634,7 +637,7 @@ user+film (уникальный индекс), в отличие от дневн
 | GET | `/api/admin/pending/comments` / `reviews` | admin |
 | PUT | `/api/admin/comments/:id/approve` / `reject` | admin |
 | PUT | `/api/admin/reviews/:id/approve` / `reject` | admin |
-| GET | `/api/tmdb/search` | — |
+| GET | `/api/tmdb/search` | access |
 | GET | `/api/tmdb-image` | — (алиас `/api/poster/:size/*`) |
 
 ---

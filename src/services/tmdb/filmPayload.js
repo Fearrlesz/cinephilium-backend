@@ -11,36 +11,81 @@ const { AppError, NotFoundError } = require('../../utils/errors');
 const TMDB_API_BASE = 'https://api.themoviedb.org/3';
 const DESCRIPTION_MAX = 1000;
 
-// DECISION: ключ передаётся только заголовком Authorization: Bearer, без
-// api_key в query string. Ключ в URL оседает в access-логах nginx и в тексте
-// ошибок, то есть утекает вместе с адресом. TMDB принимает таким заголовком
-// v4 Read Access Token; TMDB_API_KEY оставлен фолбэком, чтобы существующие
-// окружения не сломались, но для v4-токена предусмотрена отдельная переменная.
-function accessToken() {
-  return process.env.TMDB_READ_TOKEN || process.env.TMDB_API_KEY || '';
+// TMDB принимает два несовместимых способа аутентификации:
+//   • v4 Read Access Token (JWT, начинается с "eyJ") — только заголовок
+//     Authorization: Bearer;
+//   • v3 API key (32 символа) — только query-параметр api_key.
+//
+// DECISION: способ выбираем по тому, какая переменная задана, а не по форме
+// значения: TMDB_READ_TOKEN по контракту всегда v4, TMDB_API_KEY — v3. Если
+// задан только TMDB_API_KEY (типичный Render), поиск и импорт работают через
+// api_key; если есть v4-токен, ключ не попадает в URL.
+function tmdbAuth() {
+  const readToken = text(process.env.TMDB_READ_TOKEN);
+  if (readToken) return { mode: 'bearer', value: readToken };
+
+  const apiKey = text(process.env.TMDB_API_KEY);
+  if (apiKey) return { mode: 'api_key', value: apiKey };
+
+  return { mode: 'none', value: '' };
 }
 
 async function tmdbGet(path, { language, appendToResponse, optional = false } = {}) {
+  const auth = tmdbAuth();
+  if (auth.mode === 'none') {
+    console.error('❌ TMDB: не задан ни TMDB_READ_TOKEN (v4), ни TMDB_API_KEY (v3)');
+    throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB не настроен', 503);
+  }
+
   const url = new URL(`${TMDB_API_BASE}${path}`);
-  url.searchParams.set('language', language);
+  if (language) url.searchParams.set('language', language);
   if (appendToResponse) url.searchParams.set('append_to_response', appendToResponse);
+
+  const headers = { accept: 'application/json' };
+  let mode = auth.mode;
+  if (mode === 'bearer') {
+    headers.Authorization = `Bearer ${auth.value}`;
+  } else {
+    url.searchParams.set('api_key', auth.value);
+  }
 
   let response;
   try {
-    response = await fetch(url, {
-      headers: {
-        Authorization: `Bearer ${accessToken()}`,
-        accept: 'application/json'
-      }
-    });
+    response = await fetch(url, { headers });
   } catch {
     if (optional) return {};
     throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен', 502);
   }
 
+  // DECISION: v4-токен могли отозвать или положить в переменную v3-ключ.
+  // Один раз пробуем TMDB_API_KEY, чтобы поиск не падал из-за одной устаревшей
+  // переменной. Это аварийный путь: ключ попадает в URL, поэтому в лог пишем
+  // предупреждение без самого ключа.
+  if (response.status === 401 && mode === 'bearer') {
+    const fallbackKey = text(process.env.TMDB_API_KEY);
+    if (fallbackKey && fallbackKey !== auth.value) {
+      console.warn('⚠️ TMDB отклонил TMDB_READ_TOKEN (401), повторяю с TMDB_API_KEY');
+      mode = 'api_key';
+      url.searchParams.set('api_key', fallbackKey);
+      try {
+        // Новый объект заголовков: не мутируем тот, что уже ушёл в первый fetch.
+        response = await fetch(url, { headers: { accept: 'application/json' } });
+      } catch {
+        if (optional) return {};
+        throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен', 502);
+      }
+    }
+  }
+
   // DECISION: английская версия — только источник запасных значений. Её 404
   // или 429 не должны ронять импорт, если русская версия уже получена.
   if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      console.error(
+        `❌ TMDB ${response.status}: ключ отклонён (режим ${mode}). ` +
+        'Проверьте TMDB_READ_TOKEN (v4) или TMDB_API_KEY (v3).'
+      );
+    }
     if (optional) return {};
     if (response.status === 404) throw new NotFoundError('Фильм не найден в TMDB');
     throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен', 502);

@@ -2,8 +2,14 @@ require('dotenv').config();
 
 const JWT_ACCESS_SECRET = process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET;
 const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET;
-const requiredEnv = ['MONGODB_URI', 'TMDB_API_KEY', 'ADMIN_SECRET_KEY'];
+const requiredEnv = ['MONGODB_URI', 'ADMIN_SECRET_KEY'];
+const tmdbReadToken = (process.env.TMDB_READ_TOKEN || '').trim();
+const tmdbApiKey = (process.env.TMDB_API_KEY || '').trim();
 const missingEnv = requiredEnv.filter(key => !process.env[key]);
+// TMDB нужен хотя бы один ключ: v4-токен (Bearer) или v3-ключ (api_key).
+if (!tmdbReadToken && !tmdbApiKey) {
+  missingEnv.push('TMDB_READ_TOKEN или TMDB_API_KEY');
+}
 if (!JWT_ACCESS_SECRET) missingEnv.push('JWT_ACCESS_SECRET');
 if (!JWT_REFRESH_SECRET) missingEnv.push('JWT_REFRESH_SECRET');
 
@@ -20,12 +26,19 @@ if (JWT_ACCESS_SECRET === JWT_REFRESH_SECRET) {
 
 console.log('✅ Все переменные окружения заданы');
 console.log('🔍 CLIENT_URL =', process.env.CLIENT_URL || '❌ НЕ УСТАНОВЛЕНА');
+// Не печатаем даже префикс ключа: логи Render доступны команде и часто
+// попадают в скриншоты. Достаточно сказать, какой режим аутентификации выбран.
 console.log(
-  '🔍 TMDB_API_KEY =',
-  process.env.TMDB_API_KEY
-    ? `✅ Есть (первые 10 символов: ${process.env.TMDB_API_KEY.slice(0, 10)}...)`
-    : '❌ НЕТ'
+  '🔍 TMDB =',
+  tmdbReadToken
+    ? 'v4 Bearer (TMDB_READ_TOKEN)'
+    : tmdbApiKey
+      ? 'v3 api_key (TMDB_API_KEY)'
+      : '❌ НЕТ'
 );
+if (tmdbReadToken && tmdbApiKey) {
+  console.log('   TMDB_API_KEY останется фолбэком, если v4-токен отклонит запрос');
+}
 
 const EXCLUSIVE_NICKNAME = 'Дмитрий';
 const PORT = process.env.PORT || 3000;
