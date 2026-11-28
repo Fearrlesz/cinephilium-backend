@@ -34,6 +34,39 @@ const EMPTY_STATS = Object.freeze({
   fullCount: 0
 });
 
+// DECISION: C1/concurrency — массовые пересчёты (анти-накрутка, deleteMany)
+// не должны держать в полёте по агрегации на каждый фильм: пул соединений
+// (100 по умолчанию) встанет в очередь, и запросы начнут падать по таймауту.
+// Батчи ограничивают число одновременных агрегаций, не меняя результат.
+const CONCURRENCY = 20;
+
+/**
+ * Прогоняет items через worker не более concurrency одновременно.
+ * Без внешних зависимостей: несколько «дорожек» делят общий курсор.
+ * Порядок результатов повторяет порядок items; ошибка worker отклоняет весь
+ * прогон — вызывающий сам решает, как её учесть.
+ */
+async function runInBatches(items, concurrency, worker) {
+  const list = Array.from(items);
+  const limit = Math.max(1, Math.floor(Number(concurrency)) || 1);
+  const results = new Array(list.length);
+  let next = 0;
+
+  async function lane() {
+    while (next < list.length) {
+      const index = next;
+      next += 1;
+      results[index] = await worker(list[index], index);
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(limit, list.length) }, lane)
+  );
+
+  return results;
+}
+
 function objectIdOf(value) {
   if (value instanceof mongoose.Types.ObjectId) return value;
   return new mongoose.Types.ObjectId(String(value));
@@ -138,23 +171,160 @@ async function recomputeFilmStats(filmId) {
 }
 
 /**
- * Пересчёт нескольких фильмов. Ошибки не пробрасываются: статистика — не
- * критичная часть записи оценки, и падать из-за неё нельзя. Но и молчать
- * нельзя — иначе дрейф stats никто не заметит.
+ * Пересчёт нескольких фильмов с ограниченной конкурентностью.
+ *
+ * Ошибки не пробрасываются: статистика — не критичная часть записи оценки, и
+ * падать из-за неё нельзя. Но и молчать нельзя — иначе дрейф stats никто не
+ * заметит, поэтому ошибки собираются и логируются одной строкой.
+ *
+ * Возвращает { ok, failed, ids }: число успешных пересчётов, число ошибок и
+ * список уникальных filmId, которые пытались пересчитать.
  */
 async function recomputeFilmStatsFor(filmIds = []) {
   const unique = new Map();
   for (const id of filmIds) {
     if (id) unique.set(String(id), id);
   }
+  const ids = [...unique.values()];
 
-  await Promise.all([...unique.values()].map(async id => {
+  const errors = [];
+  let ok = 0;
+
+  await runInBatches(ids, CONCURRENCY, async id => {
     try {
       await recomputeFilmStats(id);
+      ok += 1;
     } catch (error) {
-      console.error('[rating-stats] не удалось пересчитать статистику фильма', String(id), error.message);
+      errors.push({ id: String(id), message: error.message });
     }
-  }));
+  });
+
+  if (errors.length) {
+    console.error(`[rating-stats] не удалось пересчитать ${errors.length} фильмов`);
+  }
+
+  return { ok, failed: errors.length, ids };
+}
+
+/**
+ * CAS-фильтр по ревизии для пакетного update. Документ мог быть создан до
+ * появления stats.revision: поля нет, но для CAS это та же нулевая ревизия.
+ */
+function revisionCasFilter(revision) {
+  if (revision !== 0) return { 'stats.revision': revision };
+  return {
+    $or: [
+      { 'stats.revision': 0 },
+      { 'stats.revision': { $exists: false } }
+    ]
+  };
+}
+
+/**
+ * Групповой пересчёт: одна агрегация на все фильмы и один bulkWrite.
+ *
+ * Нужен для Rating.updateMany/deleteMany, где затронуты сотни фильмов: N
+ * отдельных recomputeFilmStats превращаются в N агрегаций. Здесь агрегация
+ * одна, а revision-CAS остаётся пакетным: ревизии читаются до агрегации, и
+ * update выполняется только если за время расчёта их никто не сдвинул —
+ * тот же инвариант, что и у одиночного пересчёта.
+ *
+ * Ошибки, как и в recomputeFilmStatsFor, не пробрасываются наружу.
+ */
+async function recomputeFilmStatsBulk(filmIds = []) {
+  const Film = require('../models/Film');
+  const Rating = require('../models/Rating');
+
+  const unique = new Map();
+  for (const id of filmIds) {
+    if (id) unique.set(String(id), id);
+  }
+  const ids = [...unique.values()];
+  if (ids.length === 0) return { ok: 0, failed: 0, ids };
+
+  try {
+    const objectIds = ids.map(objectIdOf);
+
+    // Сырая коллекция: stats.revision — select:false.
+    const films = await Film.collection.find(
+      { _id: { $in: objectIds } },
+      { projection: { 'stats.revision': 1 } }
+    ).toArray();
+
+    const revisions = new Map();
+    for (const film of films) {
+      revisions.set(String(film._id), film.stats?.revision ?? 0);
+    }
+
+    // Одна агрегация: строки только по фильмам, у которых есть оценки с
+    // weight != 0. Остальным (в т.ч. без оценок) ниже достанутся EMPTY_STATS.
+    const grouped = await Rating.aggregate([
+      { $match: { filmId: { $in: objectIds }, weight: { $ne: 0 } } },
+      {
+        $project: {
+          filmId: 1,
+          completeness: { $ifNull: ['$completeness', 'full'] },
+          vibe: 1,
+          technicalScore: 1,
+          combinedScore: 1
+        }
+      },
+      {
+        $group: {
+          _id: '$filmId',
+          averageVibe: { $avg: '$vibe' },
+          averageTechnical: {
+            $avg: { $cond: [{ $eq: ['$completeness', 'full'] }, '$technicalScore', null] }
+          },
+          averageCombined: {
+            $avg: { $cond: [{ $eq: ['$completeness', 'full'] }, '$combinedScore', null] }
+          },
+          votesCount: { $sum: 1 },
+          vibesCount: { $sum: { $cond: [{ $eq: ['$completeness', 'vibe'] }, 1, 0] } },
+          fullCount: { $sum: { $cond: [{ $eq: ['$completeness', 'full'] }, 1, 0] } }
+        }
+      }
+    ]);
+
+    const byFilm = new Map();
+    for (const row of grouped) {
+      byFilm.set(String(row._id), {
+        averageTechnical: row.averageTechnical ?? null,
+        averageCombined: row.averageCombined ?? null,
+        averageVibe: row.averageVibe ?? null,
+        votesCount: row.votesCount || 0,
+        vibesCount: row.vibesCount || 0,
+        fullCount: row.fullCount || 0
+      });
+    }
+
+    const updatedAt = new Date();
+    const ops = [];
+    for (const id of objectIds) {
+      const key = String(id);
+      // Фильма нет — как null в одиночном пересчёте.
+      if (!revisions.has(key)) continue;
+      const stats = byFilm.get(key) ?? emptyStats();
+      ops.push({
+        updateOne: {
+          filter: { _id: id, ...revisionCasFilter(revisions.get(key)) },
+          // $inc и $set в одном update: CAS-фильтр проверяет ревизию, $inc её
+          // двигает, $set пишет stats.*. revision в statsSet не входит.
+          update: {
+            $inc: { 'stats.revision': 1 },
+            $set: statsSet(stats, updatedAt)
+          }
+        }
+      });
+    }
+
+    if (ops.length) await Film.bulkWrite(ops, { ordered: false });
+
+    return { ok: ops.length, failed: 0, ids };
+  } catch (error) {
+    console.error(`[rating-stats] не удалось пересчитать ${ids.length} фильмов`);
+    return { ok: 0, failed: ids.length, ids };
+  }
 }
 
 function sameStats(stored, want) {
@@ -214,9 +384,11 @@ async function reconcileFilmStats({ dryRun = false, logger = console, filmIds = 
 }
 
 module.exports = {
+  CONCURRENCY,
   STAT_FIELDS,
   computeFilmStats,
   recomputeFilmStats,
   recomputeFilmStatsFor,
+  recomputeFilmStatsBulk,
   reconcileFilmStats
 };

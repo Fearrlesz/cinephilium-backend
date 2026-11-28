@@ -21,7 +21,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
-const { reconcileFilmStats } = require('../src/utils/filmStats');
+const { CONCURRENCY, recomputeFilmStatsFor, reconcileFilmStats } = require('../src/utils/filmStats');
 
 let mongod;
 let server;
@@ -66,6 +66,36 @@ async function createFullRating({ userId, filmId, weight = 1, technicalScore = 7
     combinedScore,
     weight
   });
+}
+
+// Сырая вставка без хуков: нужен исходный каталог, у которого stats ещё не
+// пересчитан, чтобы проверка ниже опиралась именно на запись через bulk.
+async function seedRatedFilms(count, { weight = 1 } = {}) {
+  const films = await Film.insertMany(
+    Array.from({ length: count }, (_, index) => ({
+      tmdbId: 1_000_000 + index,
+      title: `Фильм ${index}`,
+      year: 2020,
+      genres: ['Drama']
+    }))
+  );
+
+  await Rating.collection.insertMany(
+    films.map(film => ({
+      userId: new mongoose.Types.ObjectId(),
+      filmId: film._id,
+      completeness: 'full',
+      scores: SCORES,
+      vibe: 7,
+      technicalScore: 80,
+      combinedScore: 70,
+      weight,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    }))
+  );
+
+  return films;
 }
 
 function silent() {}
@@ -217,4 +247,143 @@ test('detail, каталог и топ читают stats без $lookup', async
   const detailUnrated = await get(`/api/films/${unrated._id}`);
   assert.equal(detailUnrated.data.averageTechnical, 0);
   assert.equal(detailUnrated.data.votesCount, 0);
+});
+
+// C1/concurrency: массовый пересчёт не должен открывать по агрегации на каждый
+// фильм. Проверяем верхнюю границу одновременных Rating.aggregate и то, что
+// батчи действительно идут параллельно (иначе тест прошёл бы и на последовательном
+// цикле, который тоже не превышает лимит).
+test('recomputeFilmStatsFor держит не больше CONCURRENCY одновременных агрегаций', async () => {
+  const films = await seedRatedFilms(300);
+  const ids = films.map(film => film._id);
+
+  const original = Rating.aggregate;
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  Rating.aggregate = function patchedAggregate(...args) {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    return new Promise((resolve, reject) => {
+      setTimeout(() => {
+        Promise.resolve(original.apply(this, args)).then(resolve, reject);
+      }, 10);
+    }).finally(() => {
+      inFlight -= 1;
+    });
+  };
+
+  let result;
+  try {
+    result = await recomputeFilmStatsFor(ids);
+  } finally {
+    Rating.aggregate = original;
+  }
+
+  assert.equal(result.ok, 300);
+  assert.equal(result.failed, 0);
+  assert.equal(result.ids.length, 300);
+  assert.ok(
+    maxInFlight <= CONCURRENCY,
+    `одновременных агрегаций ${maxInFlight}, лимит ${CONCURRENCY}`
+  );
+  assert.ok(maxInFlight > 1, 'батчи должны выполнять агрегации параллельно');
+
+  const stored = await Film.find({ _id: { $in: ids } }).lean();
+  assert.equal(stored.length, 300);
+  for (const film of stored) {
+    assert.equal(film.stats.votesCount, 1, `votesCount для ${film._id}`);
+    assert.equal(film.stats.fullCount, 1, `fullCount для ${film._id}`);
+    assert.equal(film.stats.vibesCount, 0, `vibesCount для ${film._id}`);
+    assert.equal(film.stats.averageVibe, 7);
+    assert.equal(film.stats.averageTechnical, 80);
+    assert.equal(film.stats.averageCombined, 70);
+  }
+});
+
+// C1/bulk: Rating.updateMany на 300 фильмах идёт через recomputeFilmStatsBulk —
+// одна агрегация вместо 300 — и пишет корректные stats, включая обнуление,
+// когда активных оценок не осталось.
+test('Rating.updateMany на 300 фильмах делает одну агрегацию и обновляет stats', async () => {
+  const films = await seedRatedFilms(300, { weight: 0 });
+  const ids = films.map(film => film._id);
+
+  const original = Rating.aggregate;
+  let calls = 0;
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  Rating.aggregate = function patchedAggregate(...args) {
+    calls += 1;
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    return Promise.resolve(original.apply(this, args)).finally(() => {
+      inFlight -= 1;
+    });
+  };
+
+  try {
+    await Rating.updateMany({ filmId: { $in: ids } }, { $set: { weight: 1 } });
+  } finally {
+    Rating.aggregate = original;
+  }
+
+  assert.equal(calls, 1, 'bulk-пересчёт должен уложиться в одну агрегацию');
+  assert.ok(maxInFlight <= CONCURRENCY);
+
+  const stored = await Film.find({ _id: { $in: ids } }).lean();
+  assert.equal(stored.length, 300);
+  for (const film of stored) {
+    assert.equal(film.stats.votesCount, 1, `stats не пересчитан для ${film._id}`);
+    assert.equal(film.stats.fullCount, 1);
+    assert.equal(film.stats.vibesCount, 0);
+    assert.equal(film.stats.averageVibe, 7);
+    assert.equal(film.stats.averageTechnical, 80);
+    assert.equal(film.stats.averageCombined, 70);
+  }
+
+  // Нет оценок с weight != 0 → средние null, счётчики 0.
+  await Rating.updateMany({ filmId: { $in: ids } }, { $set: { weight: 0 } });
+  const emptied = await Film.find({ _id: { $in: ids } }).lean();
+  for (const film of emptied) {
+    assert.equal(film.stats.votesCount, 0);
+    assert.equal(film.stats.fullCount, 0);
+    assert.equal(film.stats.vibesCount, 0);
+    assert.equal(film.stats.averageVibe, null);
+    assert.equal(film.stats.averageTechnical, null);
+    assert.equal(film.stats.averageCombined, null);
+  }
+});
+
+test('recomputeFilmStatsFor не бросает ошибки и логирует их одной строкой', async () => {
+  const films = await Film.insertMany([
+    { tmdbId: 2_000_001, title: 'Ошибка' },
+    { tmdbId: 2_000_002, title: 'Успех' }
+  ]);
+
+  const originalFind = Film.collection.findOneAndUpdate;
+  Film.collection.findOneAndUpdate = function patchedFind(filter, ...rest) {
+    if (String(filter._id) === String(films[0]._id)) {
+      throw new Error('aggregate failed');
+    }
+    return originalFind.call(this, filter, ...rest);
+  };
+
+  const originalError = console.error;
+  const logs = [];
+  console.error = (...args) => logs.push(args.join(' '));
+
+  let result;
+  try {
+    result = await recomputeFilmStatsFor(films.map(film => film._id));
+  } finally {
+    Film.collection.findOneAndUpdate = originalFind;
+    console.error = originalError;
+  }
+
+  assert.equal(result.ok, 1);
+  assert.equal(result.failed, 1);
+  assert.equal(result.ids.length, 2);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0], '[rating-stats] не удалось пересчитать 1 фильмов');
 });

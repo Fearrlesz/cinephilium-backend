@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
 const { BLOCK_CRITERIA } = require('../config/scoring');
-const { recomputeFilmStatsFor } = require('../utils/filmStats');
+const { recomputeFilmStatsFor, recomputeFilmStatsBulk } = require('../utils/filmStats');
 
 const ratingSchema = new mongoose.Schema({
   userId:       { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
@@ -113,16 +113,20 @@ async function rememberFilmIds(query) {
   }
 }
 
-function refreshRememberedFilms(query) {
-  return recomputeFilmStatsFor(query._statsFilmIds || []);
+function refreshRememberedFilms(query, bulk) {
+  const ids = query._statsFilmIds || [];
+  // Массовые операции затрагивают сотни фильмов: одиночный пересчёт дал бы
+  // столько же одновременных агрегаций. Bulk — одна агрегация + bulkWrite.
+  return bulk ? recomputeFilmStatsBulk(ids) : recomputeFilmStatsFor(ids);
 }
 
 for (const op of ['updateOne', 'updateMany', 'deleteOne', 'deleteMany']) {
+  const bulk = op === 'updateMany' || op === 'deleteMany';
   ratingSchema.pre(op, { document: false, query: true }, function remember() {
     return rememberFilmIds(this);
   });
   ratingSchema.post(op, { document: false, query: true }, function refresh() {
-    return refreshRememberedFilms(this);
+    return refreshRememberedFilms(this, bulk);
   });
 }
 
