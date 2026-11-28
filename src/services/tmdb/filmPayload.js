@@ -18,7 +18,8 @@ const TMDB_TIMEOUT_MS = 5000;
 // v4 Read Access Token; TMDB_API_KEY оставлен фолбэком, чтобы существующие
 // окружения не сломались, но для v4-токена предусмотрена отдельная переменная.
 function accessToken() {
-  return process.env.TMDB_READ_TOKEN || process.env.TMDB_API_KEY || '';
+  // .trim() удалит все случайные пробелы и переносы строк в начале и конце
+  return (process.env.TMDB_READ_TOKEN || process.env.TMDB_API_KEY || '').trim();
 }
 
 /**
