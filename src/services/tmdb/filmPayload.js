@@ -33,10 +33,67 @@ async function tmdbGet(path, { language, appendToResponse, optional = false } = 
         accept: 'application/json'
       }
     });
-  } catch {
+async function tmdbGet(path, { language, appendToResponse, optional = false } = {}) {
+  const url = new URL(`${TMDB_API_BASE}${path}`);
+  url.searchParams.set('language', language);
+  if (appendToResponse) url.searchParams.set('append_to_response', appendToResponse);
+
+  // 1. ДОБАВЛЯЕМ ТАЙМАУТ (5 секунд), чтобы запросы не зависали на Render
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
+
+  let response;
+  try {
+    response = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${accessToken()}`,
+        accept: 'application/json'
+      },
+      signal: controller.signal // Применяем сигнал для отмены по таймауту
+    });
+    clearTimeout(timeoutId); // Очищаем таймер при успешном ответе
+  } catch (error) {
+    clearTimeout(timeoutId);
+    // 2. ЛОГИРУЕМ НАСТОЯЩУЮ ОШИБКУ СЕТИ (таймаут, DNS, отказ соединения)
+    console.error(`❌ TMDB NETWORK ERROR: ${error.message} | Path: ${path}`);
     if (optional) return {};
-    throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен', 502);
+    throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен (сетевая ошибка)', 502);
   }
+
+  if (!response.ok) {
+    if (optional) return {};
+    if (response.status === 404) throw new NotFoundError('Фильм не найден в TMDB');
+    
+    // 3. ПЫТАЕМСЯ ПРОЧИТАТЬ ТЕЛО ОШИБКИ ОТ TMDB 
+    // (там часто написана точная причина, например, "Invalid API key" или "Rate limit exceeded")
+    let errorBody = 'Не удалось прочитать тело ответа';
+    try {
+      const errorData = await response.json();
+      errorBody = JSON.stringify(errorData);
+    } catch (e) {
+      errorBody = response.statusText;
+    }
+
+    console.error(`❌ TMDB HTTP ERROR: Status ${response.status} | Path: ${path} | Body: ${errorBody}`);
+
+    // Подсказки для самых частых проблем
+    if (response.status === 401) {
+      console.error('⚠️ ПРОВЕРЬ ПЕРЕМЕННУЮ ОКРУЖЕНИЯ: Неверный или пустой TMDB_READ_TOKEN / TMDB_API_KEY');
+    } else if (response.status === 429) {
+      console.error('⚠️ ПРЕВЫШЕН ЛИМИТ ЗАПРОСОВ (Rate Limit). Проверь настройки tmdbLimiter.');
+    }
+    
+    throw new AppError('TMDB_UNAVAILABLE', `Сервис TMDB вернул ошибку ${response.status}`, 502);
+  }
+  
+  try {
+    return await response.json();
+  } catch (error) {
+    console.error(`❌ TMDB JSON PARSE ERROR: ${error.message} | Path: ${path}`);
+    if (optional) return {};
+    throw new AppError('TMDB_UNAVAILABLE', 'Сервис TMDB временно недоступен (ошибка парсинга)', 502);
+  }
+}
 
   // DECISION: английская версия — только источник запасных значений. Её 404
   // или 429 не должны ронять импорт, если русская версия уже получена.
