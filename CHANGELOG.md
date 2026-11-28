@@ -2,6 +2,35 @@
 
 **Дата и время среза: 03.11.2026 (Europe/Moscow, UTC+03:00)**
 
+## API — удалён legacy-контракт комментариев к фильму
+
+**Дата: 28.11.2026.**
+
+### Смысл
+
+Старый роут `GET /api/comments/:filmId` держал две временные совместимости:
+заголовки `Deprecation: true` и `Link ... rel="successor-version"` и флаг
+`?legacy=array`, возвращавший непагинированный массив. Фронт уже читает
+комментарии через `GET /api/comments?targetType=film&targetId=...`, поэтому обе
+ветки удалены: роут всегда отвечает `{ comments, pagination }`, default limit — 10.
+
+Это **breaking** изменение для тех, кто читал массив с этого роута, но
+внутрипроектное. По `cinephilium-frontend` (`main` @ `11578b9`) grep по `src`
+не нашёл ни `legacy=array`, ни GET на `/api/comments/:filmId`: чтение идёт только
+через `GET /api/comments` с `targetType`/`targetId`
+(`useFilmData.js:64`, `CommentsSection.jsx:218` и `:235`), а из `comments/`
+на фронте — лишь `POST /comments/:id/like` и админские
+`PUT /admin/comments/:id/{approve,reject}`.
+`?legacy=array` теперь игнорируется, а не отдаёт 400: старый клиент получит
+конверт и не упадёт на разборе JSON. Сам роут оставлен — на него ведут внешние
+ссылки, — но массив с него больше не отдаётся.
+
+### Проверка
+
+`tests/pagination.test.js` и `tests/comment-targets.test.js` — 30/30 зелёные:
+`Deprecation`/`Link` отсутствуют, `?legacy=array` → `{ comments, pagination }`
+(10 из 15), `limit=500` → 100, старый роут отдаёт только комментарии к фильму.
+
 ## B-FILM/2 — страница фильма отдаёт белый список
 
 **Дата: 28.11.2026.**
