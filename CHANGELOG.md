@@ -35,8 +35,53 @@ legacy-индексы. Два старых индекса (`filmId+createdAt`, `
 review без filmId создаётся, film без filmId падает с `ValidationError` по
 `filmId`, миграция 003 идемпотентна и в dry-run ничего не пишет.
 `tests/comment-gating.test.js` (15): гейтинг film-комментариев не изменился.
-`tests/film-indexes-migration.test.js` (6): раннер видит три миграции, dry-run
+`tests/film-indexes-migration.test.js` (8): раннер видит четыре миграции, dry-run
 не создаёт индексы и не пишет манифест.
+
+## B-FILM/4 — индексы чтения comments и reviews (миграция 004)
+
+**Дата: 29.11.2026.**
+
+### Смысл
+
+Профильные вкладки и модерация читали без индексов:
+`Comment.find({ userId }).sort({ createdAt: -1 })`,
+`Comment.find({ parentId: { $in } })`,
+`Comment.find({ status: 'pending' }).sort({ createdAt: -1 })` и
+`Review.find({ userId, status }).sort({ createdAt: -1 })`. На 50k комментариев
+это COLLSCAN плюс сортировка в памяти, а после B-FILM (страница персоны, лента
+активности) запросов по тем же коллекциям станет больше.
+
+Добавлены индексы `{ userId: 1, createdAt: -1 }`, `{ parentId: 1, createdAt: 1 }`,
+`{ status: 1, createdAt: -1 }` в `Comment` и `{ userId: 1, createdAt: -1 }` в
+`Review`. Миграция `migrations/004-comment-review-indexes.js` — новая, а не
+расширение 001: 001 уже могла быть применена в проде, и её манифест не
+перезапустится.
+
+### Решение по syncIndexes
+
+`004` не вызывает `syncIndexes`: он приводит коллекцию к схеме целиком и удаляет
+индексы, которых в схеме нет (ручные индексы под конкретный инцидент). Вместо
+этого `diffIndexes({ indexOptionsToCreate: true })` только читает и печатает
+`toDrop`/`toCreate`, а apply создаёт ровно `toCreate` через
+`createIndexes({ toCreate })` и ничего не удаляет. `toDrop` остаётся в отчёте:
+судьбу лишнего индекса решает владелец, а не миграция.
+
+### Решение по ratings
+
+`{ filmId: 1, weight: 1 }` на `ratings` не добавляется: пересчёт stats и список
+оценок фильма уже покрыты `{ filmId: 1 }`, оценок на фильм десятки/сотни, а
+`weight: { $ne: 0 }` — фильтр документа, а не сужение индексного диапазона.
+Пятый индекс на самой горячей по записи коллекции не окупается (подробно — в
+шапке миграции).
+
+### Проверка
+
+`tests/film-indexes-migration.test.js` (8): набор имён миграций
+(`001`, `002`, `003`, `004`), наличие всех новых индексов после прогона, dry-run
+показывает `toCreate`, но не создаёт индексы и не пишет манифест, а ручной
+`manual_comment_text` переживает apply. Все зелёные на
+`mongodb-memory-server`.
 
 ## B4/review-like-gating — лайк только одобренной рецензии
 
