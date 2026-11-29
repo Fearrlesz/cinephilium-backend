@@ -2,6 +2,30 @@
 
 **Дата и время среза: 03.11.2026 (Europe/Moscow, UTC+03:00)**
 
+## B4/review-like-gating — лайк только одобренной рецензии
+
+**Дата: 29.11.2026.**
+
+### Смысл
+
+`POST /api/reviews/:id/like` делал `Review.findById(...).select('userId likes')`
+без проверки `status`: лайк на pending/rejected проходил, начислял автору баллы
+и самим ответом подтверждал существование черновика. Теперь
+`status: 'approved'` входит в тот же атомарный `findOneAndUpdate`, что и
+`$addToSet`: pending/rejected неотличимы от несуществующей рецензии
+(404 `NOT_FOUND`), а `addPoints`, `likesReceived` и `updateAchievements`
+вызываются только после успешного обновления документа. Повторный лайк
+approved идемпотентен: `200 {liked:true, likes:N}` без повторного начисления
+(прежний контракт `400` отменён в пользу поведения `POST /api/films/:id/like`).
+
+### Проверка
+
+`tests/review-gating.test.js`: лайк pending и rejected → 404, `likes` пуст,
+`totalPoints`/`likesReceived` не изменились, Action не создан; approved → 200,
++5 баллов и `likesReceived = 1`; повторный → 200 без второго начисления.
+`tests/concurrency.test.js`: пять параллельных лайков рецензии — все 200, но
+`likes.length === 1`, `totalPoints === 5`, `likesReceived === 1`.
+
 ## B4/reconcile-cas — сверка stats вне миграции, с CAS и прогрессом
 
 **Дата: 29.11.2026.**

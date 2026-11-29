@@ -274,12 +274,11 @@ async function testCommentModeration(action, status, expectedDelta) {
 
 test('9. a review like increments likesReceived for its author', async () => {
   const calls = [];
-  const review = { _id: contentId, userId: authorId, likes: [] };
   await withOverrides([
     ...counterUpdateOverrides(calls),
-    [Review, 'findById', () => query(review)],
     // C-3: лайк ставится атомарным $addToSet через findOneAndUpdate.
-    [Review, 'findOneAndUpdate', async () => ({ likes: [new mongoose.Types.ObjectId()] })]
+    // Роут берёт автора из результата, поэтому userId обязателен в моке.
+    [Review, 'findOneAndUpdate', async () => ({ userId: authorId, likes: [new mongoose.Types.ObjectId()] })]
   ], async () => {
     const response = await request(`reviews/${contentId}/like`);
     assert.equal(response.status, 200);

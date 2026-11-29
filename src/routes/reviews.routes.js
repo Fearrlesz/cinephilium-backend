@@ -241,43 +241,60 @@ router.get('/:filmId', validateObjectId('filmId'), asyncHandler(async (req, res,
 }));
 
 // POST /api/reviews/:id/like
+// DECISION: статус проверяется в том же атомарном запросе, что и добавление в
+// likes. Раньше findById отдавал черновик, и лайк на pending/rejected проходил:
+// это и накручивало баллы, и работало оракулом существования рецензии по ObjectId.
 router.post('/:id/like', writeLimiter, validateObjectId('id'), authenticate, asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
 
-  try {
-    const liker = new mongoose.Types.ObjectId(String(req.userId));
+  const liker = new mongoose.Types.ObjectId(String(req.userId));
 
-    const review = await Review.findById(req.params.id).select('userId likes');
-    if (!review) throw new NotFoundError('Рецензия не найдена');
+  // DECISION: C-3/like — условие `status: 'approved'` и атомарный $addToSet в
+  // одном findOneAndUpdate: два параллельных лайка не задвоят автора в массиве,
+  // а лайк на неопубликованную рецензию не пройдёт. Очки и счётчики двигаются
+  // только после успешного обновления документа.
+  const updated = await Review.findOneAndUpdate(
+    {
+      _id: req.params.id,
+      status: 'approved',
+      userId: { $ne: liker },
+      likes: { $ne: liker }
+    },
+    { $addToSet: { likes: liker } },
+    // Mongoose 9: `new: true` устарел, но смысл тот же — вернуть документ после $addToSet.
+    { returnDocument: 'after' }
+  );
 
-    if (review.userId.equals(liker)) {
+  if (!updated) {
+    // Запрос ниже читает только approved, поэтому pending/rejected неотличимы
+    // от несуществующей рецензии (404) — статус наружу не утекает.
+    const approved = await Review.findOne({
+      _id: req.params.id,
+      status: 'approved'
+    }).select('userId likes');
+
+    if (!approved) throw new NotFoundError('Рецензия не найдена');
+    if (approved.userId.equals(liker)) {
       throw new ValidationError('Нельзя лайкать себя');
     }
-
-    // DECISION: C-3/like — атомарный $addToSet вместо includes → push → save:
-    // два параллельных лайка не задвоят автора в массиве.
-    const updated = await Review.findOneAndUpdate(
-      { _id: review._id, userId: { $ne: liker }, likes: { $ne: liker } },
-      { $addToSet: { likes: liker } },
-      { new: true }
-    );
-
-    if (!updated) {
-      throw new ValidationError('Вы уже лайкнули эту рецензию');
+    if (approved.likes.some(id => id.equals(liker))) {
+      // Повторный лайк идемпотентен, как POST /api/films/:id/like: баллы
+      // повторно не начисляются, потому что addPoints здесь не вызывается.
+      return res.json({ liked: true, likes: approved.likes.length });
     }
-
-    const points = req.isAdmin ? 20 : 5;
-    const awarded = await addPoints(review.userId, liker, 'like', points, review._id);
-
-    if (awarded) {
-      await incCounter(review.userId, 'likesReceived', 1);
-      await updateAchievements(review.userId);
-    }
-
-    res.json({ liked: true, likes: updated.likes.length });
-  } catch (error) {
-    throw error;
+    // Недостижимо: все причины неуспеха выше разобраны явно.
+    throw new NotFoundError('Рецензия не найдена');
   }
+
+  const points = req.isAdmin ? 20 : 5;
+  const awarded = await addPoints(updated.userId, liker, 'like', points, updated._id);
+
+  if (awarded) {
+    await incCounter(updated.userId, 'likesReceived', 1);
+    await updateAchievements(updated.userId);
+  }
+
+  res.json({ liked: true, likes: updated.likes.length });
 }));
 
 module.exports = router;

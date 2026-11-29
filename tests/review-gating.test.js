@@ -28,6 +28,7 @@ let User;
 let Film;
 let Rating;
 let Review;
+let Action;
 
 function signAccessToken(userId) {
   return jwt.sign(
@@ -95,6 +96,21 @@ function reviewBody(filmId, overrides = {}) {
   };
 }
 
+// Рецензия со своим ratingId: для лайков нужен готовый документ заданного статуса.
+let reviewSeq = 0;
+async function createReview(author, film, status = 'pending') {
+  reviewSeq += 1;
+  const rating = await createRating({ userId: author._id, filmId: film._id });
+  return Review.create({
+    userId: author._id,
+    filmId: film._id,
+    ratingId: rating._id,
+    title: `Рецензия ${reviewSeq}`,
+    text: 'x'.repeat(350),
+    status
+  });
+}
+
 let ipSeq = 1;
 async function call(endpoint, { method = 'GET', body, token, headers = {} } = {}) {
   const requestHeaders = {
@@ -131,8 +147,9 @@ before(async () => {
   Film = require('../src/models/Film');
   Rating = require('../src/models/Rating');
   Review = require('../src/models/Review');
+  Action = require('../src/models/Action');
 
-  await Promise.all([User.init(), Film.init(), Rating.init(), Review.init()]);
+  await Promise.all([User.init(), Film.init(), Rating.init(), Review.init(), Action.init()]);
 
   server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
@@ -140,7 +157,7 @@ before(async () => {
 });
 
 beforeEach(async () => {
-  await Promise.all([User, Film, Rating, Review].map(Model => Model.deleteMany({})));
+  await Promise.all([User, Film, Rating, Review, Action].map(Model => Model.deleteMany({})));
 });
 
 after(async () => {
@@ -421,4 +438,102 @@ test('в админ-очереди спойлер отдаётся полным 
   assert.ok(pending, 'рецензия не попала в очередь');
   assert.equal(pending.isSpoiler, true);
   assert.equal(pending.text, text, 'модератору показали обрезанный текст');
+});
+
+// ─────────────────────────── ЛАЙКИ ───────────────────────────
+
+test('лайк pending-рецензии не проходит и не начисляет баллы', async () => {
+  // Статус проверяется в том же атомарном findOneAndUpdate, что и $addToSet:
+  // черновик неотличим от несуществующей рецензии и не работает оракулом.
+  const author = await createUser();
+  const liker = await createUser();
+  const film = await createFilm('Лайк черновика');
+  const review = await createReview(author, film, 'pending');
+
+  const { status, json } = await call(`/api/reviews/${review._id}/like`, {
+    method: 'POST', token: signAccessToken(liker._id)
+  });
+
+  assert.equal(status, 404);
+  assert.equal(json.error.code, 'NOT_FOUND');
+
+  const fresh = await User.findById(author._id).select('totalPoints counters.likesReceived');
+  assert.equal(fresh.totalPoints, 0, 'лайк черновика не должен давать баллы');
+  assert.equal(fresh.counters.likesReceived, 0);
+
+  const stored = await Review.findById(review._id);
+  assert.equal(stored.likes.length, 0, 'лайкающий не попал в likes');
+  assert.equal(await Action.countDocuments({ userId: author._id, type: 'like' }), 0);
+});
+
+test('лайк rejected-рецензии не проходит и не начисляет баллы', async () => {
+  const author = await createUser();
+  const liker = await createUser();
+  const film = await createFilm('Лайк отклонённой');
+  const review = await createReview(author, film, 'rejected');
+
+  const { status, json } = await call(`/api/reviews/${review._id}/like`, {
+    method: 'POST', token: signAccessToken(liker._id)
+  });
+
+  assert.equal(status, 404);
+  assert.equal(json.error.code, 'NOT_FOUND');
+
+  const fresh = await User.findById(author._id).select('totalPoints counters.likesReceived');
+  assert.equal(fresh.totalPoints, 0, 'лайк отклонённой рецензии не должен давать баллы');
+  assert.equal(fresh.counters.likesReceived, 0);
+
+  const stored = await Review.findById(review._id);
+  assert.equal(stored.likes.length, 0);
+  assert.equal(await Action.countDocuments({ userId: author._id, type: 'like' }), 0);
+});
+
+test('лайк approved-рецензии начисляет автору 5 баллов и likesReceived', async () => {
+  const author = await createUser();
+  const liker = await createUser();
+  const film = await createFilm('Лайк одобренной');
+  const review = await createReview(author, film, 'approved');
+
+  const { status, json } = await call(`/api/reviews/${review._id}/like`, {
+    method: 'POST', token: signAccessToken(liker._id)
+  });
+
+  assert.equal(status, 200);
+  assert.equal(json.liked, true);
+  assert.equal(json.likes, 1);
+
+  const stored = await Review.findById(review._id);
+  assert.equal(stored.likes.length, 1);
+  assert.equal(String(stored.likes[0]), String(liker._id));
+
+  const fresh = await User.findById(author._id).select('totalPoints counters.likesReceived');
+  assert.equal(fresh.totalPoints, 5);
+  assert.equal(fresh.counters.likesReceived, 1);
+  assert.equal(await Action.countDocuments({ userId: author._id, type: 'like' }), 1);
+});
+
+test('повторный лайк approved-рецензии идемпотентен', async () => {
+  // Второй лайк проигрывает фильтру likes: { $ne: liker }, но отвечает 200,
+  // не начисляя баллы повторно.
+  const author = await createUser();
+  const liker = await createUser();
+  const film = await createFilm('Повторный лайк');
+  const review = await createReview(author, film, 'approved');
+  const token = signAccessToken(liker._id);
+
+  const first = await call(`/api/reviews/${review._id}/like`, { method: 'POST', token });
+  assert.equal(first.status, 200);
+
+  const second = await call(`/api/reviews/${review._id}/like`, { method: 'POST', token });
+  assert.equal(second.status, 200, 'повторный лайк идемпотентен');
+  assert.equal(second.json.liked, true);
+  assert.equal(second.json.likes, 1);
+
+  const stored = await Review.findById(review._id);
+  assert.equal(stored.likes.length, 1);
+
+  const fresh = await User.findById(author._id).select('totalPoints counters.likesReceived');
+  assert.equal(fresh.totalPoints, 5, 'баллы начисляются один раз');
+  assert.equal(fresh.counters.likesReceived, 1);
+  assert.equal(await Action.countDocuments({ userId: author._id, type: 'like' }), 1);
 });
