@@ -11,6 +11,7 @@
 // числа не разъезжаются между эндпоинтами.
 
 const { roundTenth } = require('../config/scoring');
+const { buildProjection, pickFields } = require('./filmFields');
 
 // Оси сортировки: параметр запроса → поле ответа.
 const SORT_AXES = {
@@ -30,76 +31,17 @@ function sortFieldFor(sort) {
 // Фильтр weight != 0 живёт в пересчёте: дублировать его здесь нельзя — иначе
 // легко получить расхождение между stats и ответом.
 
-// Белый список полей карточки фильма. Списки и топы не отдают документ
-// целиком: `createdBy` — служебная ссылка, а у B-FILM появятся credits/медиа,
-// которые нужны только странице фильма. Всё, чего нет в этом списке, в списки
-// не попадает — ни из Mongo, ни из shapeFilmAggregates.
-const FILM_CARD_FIELDS = Object.freeze([
-  '_id',
-  'tmdbId',
-  'title',
-  'year',
-  'posterPath',
-  'poster',      // legacy-поле, его читает старый фронтенд
-  'genres',
-  'likesCount'
-]);
-
-// Белый список страницы фильма. Отличие от карточки — текстовые и справочные
-// поля, которые нужны только ей. createdBy сюда сознательно не входит: это
-// служебная ссылка на автора импорта, фронтенд её не читает (ему нужен только
-// _id). B-FILM: enrichment/media/studios появятся позже — добавлять их сюда
-// осознанно, иначе они снова начнут утекать из документа целиком.
-const FILM_DETAIL_FIELDS = Object.freeze([
-  '_id',
-  'tmdbId',
-  'title',
-  'year',
-  'posterPath',
-  'poster',      // legacy-поле, его читает старый фронтенд
-  'description',
-  'genres',
-  'director',
-  'actors',
-  'trailer',
-  'likesCount',
-  'createdAt'
-  // B-FILM: enrichment, media, studios — зарезервировано, в схеме пока нет.
-]);
-
-const FILM_STAT_FIELDS = Object.freeze([
-  'averageTechnical',
-  'averageVibe',
-  'averageCombined',
-  'votesCount',
-  'vibesCount',
-  'fullCount'
-]);
-
-// Поля статистики проецируются из stats под теми же именами, которые уже
-// читают shape-функции: контракт ответа не меняется, меняется источник.
+// Белые списки полей живут в src/utils/filmFields.js — единственном месте, куда
+// добавляется новое поле фильма. Здесь только готовые Mongo-проекции.
+//
 // DECISION: B2/4A — votesCount означает «сколько людей оценили фильм», то есть
 // vibe + full; разделение живёт в vibesCount и fullCount. Это считается в
-// filmStats.computeFilmStats, здесь только проекция.
-const FILM_STAT_PROJECTION = Object.fromEntries(
-  FILM_STAT_FIELDS.map(field => [field, `$stats.${field}`])
-);
-
-// createdAt нужен только сортировке sort=new и наружу не выходит:
-// shapeFilmAggregates собирает ответ по FILM_CARD_FIELDS.
-const FILM_CARD_PROJECTION = Object.fromEntries([
-  ...FILM_CARD_FIELDS.map(field => [field, 1]),
-  ...Object.entries(FILM_STAT_PROJECTION),
-  ['createdAt', 1]
-]);
-
-// Страница фильма: её белый список + та же статистика. Отдельная проекция,
-// потому что detail отдаёт description/actors/trailer, а списку они не нужны.
-// B-FILM: новые поля страницы добавлять в FILM_DETAIL_FIELDS, а не сюда.
-const FILM_DETAIL_PROJECTION = Object.fromEntries([
-  ...FILM_DETAIL_FIELDS.map(field => [field, 1]),
-  ...Object.entries(FILM_STAT_PROJECTION)
-]);
+// filmStats.computeFilmStats, buildProjection только проецирует stats.*.
+//
+// createdAt в card-проекции нужен исключительно сортировке sort=new: наружу он
+// не выходит, потому что shapeFilmAggregates собирает ответ через pickFields.
+const FILM_CARD_PROJECTION = buildProjection('card');
+const FILM_DETAIL_PROJECTION = buildProjection('detail');
 
 // Стадии карточки: из сырого документа фильма получить ровно поля карточки.
 // Раньше здесь были $lookup + $addFields; теперь достаточно проекции.
@@ -124,22 +66,6 @@ function roundNullable(value) {
   return value === null || value === undefined ? null : roundTenth(value);
 }
 
-// Собирает только поля карточки. own-property проверка важна для mongoose-
-// документов: отсутствующее поле не должно появиться в ответе со значением
-// undefined (JSON его всё равно выбросит, но ключ успеет попасть в Object.keys).
-function pickCardFields(film) {
-  const source = typeof film?.toObject === 'function' ? film.toObject() : film;
-  if (!source) return {};
-
-  const card = {};
-  for (const field of FILM_CARD_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(source, field)) {
-      card[field] = source[field];
-    }
-  }
-  return card;
-}
-
 /**
  * Форма фильма для списков и топов.
  * DECISION: B2/6.1 — в списках отсутствующее среднее отдаётся null, а не нулём:
@@ -152,7 +78,7 @@ function shapeFilmAggregates(film) {
   // Никакого ...film: документ может содержать служебные и тяжёлые поля,
   // которые списку не нужны. Белый список — единственный источник полей.
   return {
-    ...pickCardFields(film),
+    ...pickFields(film, 'card'),
     averageTechnical,
     // DECISION: B2/1A — легаси-поле averageRating остаётся алиасом среднего
     // технического, которым оно и было. Удаление — вместе с F1, когда новый
@@ -167,22 +93,6 @@ function shapeFilmAggregates(film) {
   };
 }
 
-// Собирает только поля страницы. Та же own-property проверка, что в
-// pickCardFields: отсутствующее в документе поле не должно появляться ключом
-// со значением undefined.
-function pickDetailFields(film) {
-  const source = typeof film?.toObject === 'function' ? film.toObject() : film;
-  if (!source) return {};
-
-  const detail = {};
-  for (const field of FILM_DETAIL_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(source, field)) {
-      detail[field] = source[field];
-    }
-  }
-  return detail;
-}
-
 /**
  * Форма страницы фильма. Отличие от списков ровно одно: отсутствующее среднее
  * здесь 0, а не null — «ноль как маркер» это уже язык B1 (DECISION 2A), и фронт
@@ -190,8 +100,8 @@ function pickDetailFields(film) {
  *
  * DECISION: страница больше не спредит документ целиком. Раньше ...film отдавал
  * createdBy и всё, что появится в схеме; теперь ответ собирается по
- * FILM_DETAIL_FIELDS, как карточка. Новое поле не утечёт само — его нужно
- * добавить в список.
+ * FILM_FIELDS.detail (src/utils/filmFields.js), как карточка. Новое поле не
+ * утечёт само — его нужно добавить в декларацию.
  */
 function shapeFilmDetail(film) {
   const averageTechnical = roundNullable(film.averageTechnical) ?? 0;
@@ -199,7 +109,7 @@ function shapeFilmDetail(film) {
   const averageCombined = roundNullable(film.averageCombined) ?? 0;
 
   return {
-    ...pickDetailFields(film),
+    ...pickFields(film, 'detail'),
     averageTechnical,
     averageRating: averageTechnical,
     averageVibe,
@@ -213,8 +123,6 @@ function shapeFilmDetail(film) {
 module.exports = {
   SORT_AXES,
   sortFieldFor,
-  FILM_CARD_FIELDS,
-  FILM_DETAIL_FIELDS,
   FILM_CARD_PROJECTION,
   FILM_DETAIL_PROJECTION,
   FILM_CARD_STAGES,

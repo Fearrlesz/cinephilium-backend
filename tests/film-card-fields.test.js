@@ -1,4 +1,4 @@
-// Списки и топы отдают только карточку фильма (FILM_CARD_FIELDS).
+// Списки и топы отдают только карточку фильма (FILM_FIELDS.card).
 //
 // Это не косметика: старый shapeFilmAggregates делал ...film, поэтому в каталог
 // и топ попадали createdBy, description, actors, trailer, а с B-FILM попали бы
@@ -20,7 +20,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const mongoose = require('mongoose');
 const { MongoMemoryServer } = require('mongodb-memory-server');
-const { FILM_DETAIL_FIELDS } = require('../src/utils/filmAggregates');
+const { FILM_FIELDS } = require('../src/utils/filmFields');
 
 let mongod;
 let server;
@@ -28,7 +28,14 @@ let baseUrl;
 let dbPath;
 let filmId;
 
-const FORBIDDEN_IN_LIST = ['createdBy', 'description', 'director', 'actors', 'trailer'];
+// Запрещённое в списке выводим из декларации, а не хардкодим: добавили в detail
+// новое тяжёлое поле (credits/медиа) — оно автоматически попадает под запрет в
+// каталоге, и тест не нужно править вручную. createdBy в detail не входит вовсе,
+// поэтому перечислен отдельно.
+const FORBIDDEN_IN_LIST = [
+  'createdBy',
+  ...FILM_FIELDS.detail.filter(field => !FILM_FIELDS.card.includes(field))
+];
 
 async function get(endpoint) {
   const response = await fetch(baseUrl + endpoint);
@@ -44,7 +51,9 @@ function assertCardOnly(film) {
       `список не должен отдавать ${field}`
     );
   }
-  for (const field of ['_id', 'title', 'year', 'posterPath', 'poster', 'genres', 'likesCount']) {
+  // Позитивный список — тоже из декларации: если поле объявят в card и забудут
+  // в shape-функции, тест упадёт здесь, а не после жалобы фронтенда.
+  for (const field of FILM_FIELDS.card) {
     assert.equal(
       Object.prototype.hasOwnProperty.call(film, field),
       true,
@@ -141,7 +150,7 @@ test('GET /api/films/:id отдаёт белый список страницы, 
   // __v и прочие поля документа тоже не должны просочиться через ...film.
   assert.equal(Object.prototype.hasOwnProperty.call(data, '__v'), false);
 
-  for (const field of FILM_DETAIL_FIELDS) {
+  for (const field of FILM_FIELDS.detail) {
     assert.equal(
       Object.prototype.hasOwnProperty.call(data, field),
       true,
