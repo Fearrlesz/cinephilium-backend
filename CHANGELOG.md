@@ -2,6 +2,46 @@
 
 **Дата и время среза: 03.11.2026 (Europe/Moscow, UTC+03:00)**
 
+## P4 — чтение персон и студий без отдельных коллекций
+
+**Дата: 29.11.2026.**
+
+### Смысл
+
+Фронтенду B-FILM нужны страницы `/person/:id` и `/studio/:id`, но `Person` и
+`Studio` пока не заполняются импортом (`personId`/`studioId` в титрах — `null`
+до P8). Заводить `$lookup` и ждать P8 нельзя: это заблокировало бы весь UI.
+Поэтому чтение идёт из уже денормализованных `Film.credits` и `Film.studios` —
+тех же массивов, которые отдаёт страница фильма. Справочники подключатся позже
+без смены контракта: `// DECISION` в `creditDirectory.js` фиксирует, что имя и
+фото берутся из `Person`, если документ есть, и из титров, если его ещё нет.
+
+### Что изменено
+
+- `src/utils/creditDirectory.js` — общий слой для персон и студий: разбор
+  `:id` (24-hex ObjectId или числовой `tmdbId`), `$match` по титрам,
+  фильмография через `FILM_CARD_PROJECTION`, поиск персон по имени.
+- `src/routes/persons.routes.js` — `GET /api/persons/:id`,
+  `/api/persons/:id/films`, `GET /api/persons?q=&limit=`.
+- `src/routes/studios.routes.js` — `GET /api/studios/:id`,
+  `/api/studios/:id/films`.
+- `src/app.js` — монтирование `/api/persons` и `/api/studios` после
+  `/api/contact`; новых лимитеров нет, работает общий `globalLimiter`.
+- Ошибки — `AppError` с кодами `PERSON_NOT_FOUND` / `STUDIO_NOT_FOUND`;
+  пагинация — только `parsePaging`/`paginationMeta`; `allowDiskUse: true`,
+  `$lookup` не добавлен.
+
+Вне скоупа намеренно остались фильтры каталога `?person=`/`?studio=` (P5,
+нужен индекс `credits.personId`), заполнение `personId`/`studioId` (P8) и
+изменения `filmPayload.js`.
+
+### Проверка
+
+`tests/persons-studios.test.js` (16): 404 на неизвестный `tmdbId`; фильмография
+отдаёт карточки и честную пагинацию; `limit > 100` зажимается; ObjectId и
+числовой `tmdbId` дают один результат; поиск персоны, пустой `q`, массив в
+`q`, экранирование regex. Полный прогон: 482 теста, 0 падений.
+
 ## B-FILM/comment-target-types — filmId только для комментариев к фильму
 
 **Дата: 29.11.2026.**

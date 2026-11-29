@@ -348,6 +348,21 @@ Stats после пометки пересчитывается явным bulk-�
 Заявка не отправляет писем: она попадает в очередь админки. Скрытое поле `website` —
 ловушка для ботов: если заполнено, сервер отвечает «успехом», но ничего не сохраняет.
 
+### Персоны и студии
+
+| Метод | Путь | Доступ | Описание |
+|---|---|---|---|
+| GET | `/api/persons/:id` | — | персона: `id`, `tmdbId`, `name`, `originalName`, `profilePath`, `department`, `filmographyCount` |
+| GET | `/api/persons/:id/films` | — | фильмография карточками (`page`, `limit` <= 100) + `pagination` |
+| GET | `/api/persons` | — | поиск по имени: `q` (<=100 символов), `limit` (1..20) → `{ items }` |
+| GET | `/api/studios/:id` | — | студия: `id`, `tmdbId`, `name`, `logoPath`, `country`, `filmsCount` |
+| GET | `/api/studios/:id/films` | — | фильмы студии карточками + `pagination` |
+
+`:id` принимает числовой `tmdbId` или 24-hex ObjectId. Данные читаются из
+денормализованных `Film.credits` / `Film.studios`, пока `Person`/`Studio` не
+заполнены (P8); `$lookup` для этого не нужен. Неизвестный id — 404 с кодом
+`PERSON_NOT_FOUND` / `STUDIO_NOT_FOUND`.
+
 ### Фильмы
 
 | Метод | Путь | Доступ | Описание |

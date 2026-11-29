@@ -29,6 +29,8 @@ const tmdbRoutes     = require('./routes/tmdb.routes');
 const eventsRoutes   = require('./routes/events.routes');
 const topRoutes      = require('./routes/top.routes');
 const contactRoutes  = require('./routes/contact.routes');
+const personsRoutes  = require('./routes/persons.routes');
+const studiosRoutes  = require('./routes/studios.routes');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 const asyncHandler = require('./utils/asyncHandler');
 
@@ -96,6 +98,10 @@ app.use('/api/tmdb',     tmdbRoutes);
 app.use('/api/events',   eventsRoutes);
 app.use('/api/top',      topRoutes);
 app.use('/api/contact',  contactRoutes);
+// B-FILM/P4: справочные страницы персоны/студии. READ-ONLY, данные — из
+// денормализованных Film.credits / Film.studios, справочники заполнит P8.
+app.use('/api/persons',  personsRoutes);
+app.use('/api/studios',  studiosRoutes);
 
 // ===== HEALTHCHECK =====
 app.get('/api/health', (req, res) => {
