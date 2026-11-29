@@ -482,8 +482,27 @@ router.post('/import', writeLimiter, authenticate, [
   // существующего фильма не перезаписываются никогда. В $set попадают только
   // непустые значения: пустой overview/release_date/trailer не затирает то,
   // что уже сохранено.
+  //
+  // DECISION: B-FILM/3 — до upsert читаем только manualFields: поля, которые
+  // правили вручную, переимпорт не трогает. Это не возврат к findOne +
+  // findOneAndUpdate: решение «создан или обогащён» по-прежнему принимает сам
+  // upsert по метаданным (C-3), а гонка двух импортов не открывается — оба
+  // увидят один и тот же список.
+  //
+  // DECISION: read-then-write, а не update-pipeline с $cond. Окно гонки — один
+  // запрос: если админ выставит manualFields между findOne и upsert, ручная
+  // правка всё же затрётся. Для админских правок это приемлемо; пайплайн
+  // потребовал бы отказаться от $setOnInsert и schema-defaults. Атомарный
+  // вариант для сравнения — consumeVibeSlot (User.collection.findOneAndUpdate
+  // с pipeline). Не «оптимизировать» это молча в обратную сторону.
+  //
+  // Цена: импорт делает два обращения к Mongo вместо одного — для P7 (backfill
+  // 200+ фильмов) это удвоение запросов, учесть в оценке времени.
+  const existing = await Film.findOne({ tmdbId: filmData.tmdbId })
+    .select('manualFields')
+    .lean();
   const createFields = buildCreateFields(filmData, req.userId);
-  const enrichment = buildEnrichment(filmData);
+  const enrichment = buildEnrichment(filmData, existing?.manualFields);
 
   let write;
   try {

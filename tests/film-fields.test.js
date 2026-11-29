@@ -25,7 +25,9 @@ const filmView = require('../src/utils/filmView');
 
 // Служебные поля верхнего уровня, которые сознательно не отдаются наружу.
 // _id сюда не входит: он объявлен в FILM_FIELDS и должен там оставаться.
-const SERVICE_SCHEMA_FIELDS = new Set(['createdBy', 'stats', '__v']);
+// manualFields (B-FILM/3) — внутренняя метка ручных правок: импорт читает её
+// отдельным запросом, а в публичный detail она не входит.
+const SERVICE_SCHEMA_FIELDS = new Set(['createdBy', 'stats', '__v', 'manualFields']);
 
 // Служебные поля stats: revision нужен CAS при пересчёте, updatedAt — метка
 // времени. Оба внутренние и в ответ не проецируются.
@@ -254,7 +256,11 @@ test('pickFields отдаёт только поля набора и не спр�
     media: {
       backdrops: [{ filePath: '/b.jpg', width: 1920, height: 1080, lang: 'ru' }],
       videos: []
-    }
+    },
+    // B-FILM/3: служебная метка ручных правок (в SERVICE_SCHEMA_FIELDS).
+    // Намеренно лежит в документе: pickFields обязан её вырезать, а не
+    // пропустить наружу.
+    manualFields: ['title']
   };
 
   // --- card-проекция: НЕ должен содержать тяжелых/страничных полей ---
@@ -266,7 +272,7 @@ test('pickFields отдаёт только поля набора и не спр�
   for (const forbidden of [
     'createdBy', 'stats', '__v', 'description', 'createdAt',
     'credits', 'studios', 'media', 'runtime', 'tagline',
-    'releaseDate', 'originalTitle', 'originalLanguage'
+    'releaseDate', 'originalTitle', 'originalLanguage', 'manualFields'
   ]) {
     assert.equal(hasOwn(card, forbidden), false,
       `карточка не должна отдавать ${forbidden}`);
@@ -279,7 +285,8 @@ test('pickFields отдаёт только поля набора и не спр�
   assert.deepEqual(Object.keys(detail).sort(), [...FILM_FIELDS.detail].sort(),
     'detail должен содержать ровно поля FILM_FIELDS.detail');
   // В detail forbidden только служебные поля, credits/media теперь объявлены и проходят.
-  for (const forbidden of ['createdBy', 'stats', '__v']) {
+  // manualFields — тоже служебное: импорт читает его отдельным запросом.
+  for (const forbidden of ['createdBy', 'stats', '__v', 'manualFields']) {
     assert.equal(hasOwn(detail, forbidden), false,
       `страница не должна отдавать ${forbidden}`);
   }

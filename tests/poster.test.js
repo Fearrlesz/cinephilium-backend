@@ -98,6 +98,7 @@ test('GET /api/films/:id includes a posterUrl based on posterPath', async () => 
 
 test('POST /api/films/import persists posterPath and leaves poster empty', async () => {
   const originalFindOneAndUpdate = Film.findOneAndUpdate;
+  const originalFilmFindOne = Film.findOne;
   const originalUserFindById = User.findById;
   const originalUserFindByIdAndUpdate = User.findByIdAndUpdate;
   const originalUserUpdateOne = User.updateOne;
@@ -111,6 +112,10 @@ test('POST /api/films/import persists posterPath and leaves poster empty', async
   const userId = '507f1f77bcf86cd799439012';
   const user = { _id: userId, nickname: 'Tester', isAdmin: false, achievements: [] };
 
+  // B-FILM/3: до upsert роут читает Film.manualFields, чтобы переимпорт не
+  // затирал поля, исправленные вручную. Mongo в этом тесте не подключена,
+  // поэтому чтение заглушено: фильма ещё нет — значит, и ручных правок нет.
+  Film.findOne = () => ({ select: () => ({ lean: async () => null }) });
   // Роут делает один upsert и читает результат из lastErrorObject (C-3):
   // updatedExisting === false — это вставка, поэтому ответ 201.
   Film.findOneAndUpdate = async () => ({
@@ -177,6 +182,7 @@ test('POST /api/films/import persists posterPath and leaves poster empty', async
     assert.equal(body.film.poster, 'https://api.film.ru/api/tmdb-image?size=w500&path=%2Fabc.jpg');
   } finally {
     Film.findOneAndUpdate = originalFindOneAndUpdate;
+    Film.findOne = originalFilmFindOne;
     User.findById = originalUserFindById;
     User.findByIdAndUpdate = originalUserFindByIdAndUpdate;
     User.updateOne = originalUserUpdateOne;

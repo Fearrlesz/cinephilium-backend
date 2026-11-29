@@ -264,6 +264,50 @@ test('повторный импорт не меняет createdBy, poster, likes
   assert.equal(await Event.countDocuments({ type: 'film_add' }), 1);
 });
 
+test('переимпорт не меняет поля из manualFields, но обновляет остальные', async () => {
+  const user = await createUser();
+  const token = signAccessToken(user._id);
+
+  const first = await call('/api/films/import', {
+    method: 'POST', token, body: { tmdbId: 550 }
+  });
+  assert.equal(first.status, 201);
+
+  // Пользователь исправил название и жанры вручную. Метка manualFields
+  // должна пережить переимпорт и защитить именно эти два поля; description
+  // намеренно не помечен, поэтому свежий overview из TMDB обязан записаться.
+  await Film.updateOne(
+    { tmdbId: 550 },
+    {
+      $set: {
+        title: 'Ручное название',
+        genres: ['Ручной жанр'],
+        description: 'Ручное описание',
+        manualFields: ['title', 'genres']
+      }
+    }
+  );
+
+  ruPayload = tmdbFilm({
+    title: 'Новое из TMDB',
+    overview: 'Новое описание из TMDB',
+    genres: [{ name: 'Новый жанр' }]
+  });
+
+  const second = await call('/api/films/import', {
+    method: 'POST', token, body: { tmdbId: 550 }
+  });
+
+  assert.equal(second.status, 200);
+  assert.equal(second.json.alreadyExists, true);
+
+  const film = await Film.findOne({ tmdbId: 550 }).lean();
+  assert.equal(film.title, 'Ручное название', 'ручное название не откатывается TMDB');
+  assert.deepEqual(film.genres, ['Ручной жанр'], 'ручной жанр не откатывается TMDB');
+  assert.equal(film.description, 'Новое описание из TMDB', 'неотмеченное поле обновляется');
+  assert.deepEqual(film.manualFields, ['title', 'genres'], 'метка сохраняется для следующих импортов');
+});
+
 test('пустые release_date, overview и trailer не затирают сохранённые значения', async () => {
   const user = await createUser();
   const token = signAccessToken(user._id);

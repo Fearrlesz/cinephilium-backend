@@ -378,3 +378,61 @@ test('buildEnrichment: непустой media с одним кадром про�
   assert.equal(withMedia.media.backdrops.length, 1);
   assert.equal('year' in withMedia, false, 'год 0 не является данными');
 });
+
+// === manualFields: ручная правка не откатывается переимпортом ===
+
+test('buildEnrichment пропускает поле из manualFields, но обновляет остальные', () => {
+  const payload = { title: 'T', description: 'D', genres: ['A'] };
+
+  // Защищённого ключа нет вообще: даже непустой title из TMDB не должен
+  // попасть в $set, иначе затрётся вручную исправленное название. Метка
+  // действует точечно — description и genres обязаны обновляться.
+  const enrichment = buildEnrichment(payload, ['title']);
+
+  assert.equal('title' in enrichment, false);
+  assert.equal(enrichment.description, 'D', 'неотмеченное поле обновляется');
+  assert.deepEqual(enrichment.genres, ['A'], 'неотмеченный массив обновляется');
+});
+
+test('buildEnrichment без manualFields и с пустым списком ведёт себя как раньше', () => {
+  const payload = { title: 'T', description: 'D', genres: ['A'] };
+
+  // Старые вызовы передают только payload. Отсутствие второго аргумента и []
+  // значат «ручных правок нет»: title обязан попасть в $set, иначе самый
+  // первый импорт потеряет название фильма.
+  for (const enrichment of [buildEnrichment(payload), buildEnrichment(payload, [])]) {
+    assert.equal(enrichment.title, 'T');
+    assert.equal(enrichment.description, 'D');
+    assert.deepEqual(enrichment.genres, ['A']);
+  }
+});
+
+test('buildEnrichment не падает на нестроковых элементах manualFields', () => {
+  const payload = { title: 'T', description: 'D', genres: ['A'] };
+
+  // Список приходит из БД, где рядом с меткой могут оказаться число или null.
+  // Такой мусор игнорируется, но строковая метка 'title' продолжает защищать
+  // поле: импорт не должен ни упасть, ни незаметно откатить ручную правку.
+  let enrichment;
+  assert.doesNotThrow(() => {
+    enrichment = buildEnrichment(payload, ['title', 42, null]);
+  });
+
+  assert.equal('title' in enrichment, false, 'мусор не снимает защиту с title');
+  assert.equal(enrichment.description, 'D');
+  assert.deepEqual(enrichment.genres, ['A']);
+});
+
+test('buildEnrichment: метка поля, которого нет в payload, ничего не ломает', () => {
+  const payload = { title: 'T', description: 'D', genres: ['A'] };
+
+  // Метка может быть устаревшей (поле убрали из ENRICHABLE_FIELDS) или
+  // относиться к полю, которое TMDB не вернул. Такую метку просто игнорируем,
+  // остальные поля по-прежнему уходят в $set.
+  const enrichment = buildEnrichment(payload, ['tagline', 'deletedField']);
+
+  assert.equal(enrichment.title, 'T');
+  assert.equal(enrichment.description, 'D');
+  assert.deepEqual(enrichment.genres, ['A']);
+  assert.equal('tagline' in enrichment, false, 'отсутствующее поле не появляется в $set');
+});

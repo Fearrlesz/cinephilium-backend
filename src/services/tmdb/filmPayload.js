@@ -493,10 +493,24 @@ function buildCreateFields(payload, userId) {
   };
 }
 
-/** Только непустые значения: пустой overview/год/трейлер не затирает данные. */
-function buildEnrichment(payload) {
+/**
+ * Только непустые значения: пустой overview/год/трейлер не затирает данные.
+ *
+ * manualFields — Film.manualFields: поля, исправленные вручную. Их переимпорт
+ * не трогает вообще, даже если TMDB вернул непустое значение. hasValue()
+ * закрывает только случай «TMDB не отдал данных», а не «человек поправил
+ * название/жанры/описание и не хочет, чтобы следующий импорт это откатил».
+ * Неизвестные и нестроковые элементы игнорируются: список приходит из БД и не
+ * должен ронять импорт из-за мусора.
+ */
+function buildEnrichment(payload, manualFields = []) {
+  const manual = new Set(
+    Array.isArray(manualFields) ? manualFields.filter(field => typeof field === 'string') : []
+  );
+
   const fields = {};
   for (const field of ENRICHABLE_FIELDS) {
+    if (manual.has(field)) continue;
     if (hasValue(payload[field])) fields[field] = payload[field];
   }
   return fields;

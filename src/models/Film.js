@@ -126,6 +126,14 @@ const filmSchema = new mongoose.Schema({
   // Пустой media — валидное состояние, но ключ media обязан существовать:
   // иначе $project страницы и pickFields молча выкинут его из ответа.
   media:            { type: mediaSchema, default: () => ({}) },
+  // DECISION: B-FILM/3-manualFields — список полей, которые правились вручную.
+  // Переимпорт TMDB пропускает перечисленные здесь поля (buildEnrichment):
+  // hasValue() отсекает только пустые значения, поэтому без этой метки ручная
+  // правка title/genres/description откатывалась бы ответом TMDB при каждом
+  // повторном импорте. Хранится массивом в самом Film, а не отдельной
+  // коллекцией: это метка на документе, и читается она тем же запросом.
+  // Пустой массив — валидное состояние: фильм не правили руками.
+  manualFields:     { type: [String], default: [] },
   createdAt:   { type: Date, default: Date.now },
   createdBy:   { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   // DECISION: B7/5C — денормализованный публичный счётчик сердечек.
