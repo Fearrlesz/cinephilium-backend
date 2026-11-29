@@ -193,17 +193,156 @@ function names(list) {
   return list.map(item => text(item?.name)).filter(Boolean);
 }
 
+// ───────────────────────── B-FILM/2: credits / studios / media ─────────────
+//
+// Форма ответа TMDB известна только здесь, поэтому и маппинг живёт здесь.
+// credits/studios/media в Film — денормализованный снимок на момент импорта
+// (DECISION B-FILM/1-no-lookup в Film.js): имя и profilePath кладём рядом, а
+// personId/studioId не заполняем — резолв ссылок на справочник Person/Studio
+// это P8, сервис не ходит в базу и не должен.
+// DECISION: release_dates запрашиваем заранее, хотя пока не маппим — поля
+// сертификата в схеме Film нет (B-FILM/сертификаты). Это осознанная плата:
+// вложением он добавляет к ответу единицы килобайт, но второй раунд правок
+// «добавить в append_to_response» стоил бы холодного прогона всех импортов.
+// Не удалять как «неиспользуемый параметр»: без него не станет дешевле, зато
+// появится лишняя правка в самом дорогом запросе проекта.
+const APPEND_TO_RESPONSE = 'credits,videos,images,release_dates';
+// DECISION: 30 актёров — предел карточки актёров. TMDB отдаёт 50-150 человек,
+// остальные не помещаются в UI и зря весят в каждом документе.
+const CAST_LIMIT = 30;
+// Совпадает со setter'ом media.backdrops в Film.js (MEDIA_BACKDROPS_LIMIT):
+// режем на записи, а не на чтении, чтобы лишние кадры не занимали место.
+const BACKDROPS_LIMIT = 10;
+// DECISION: только ключевые роли. TMDB отдаёт весь съёмочный состав
+// (осветители, ассистенты, водители), а странице фильма нужны режиссёр,
+// сценарист, продюсер и композитор — остальное шум в документе и в ответе.
+const CREW_JOBS = new Set(['Director', 'Writer', 'Producer', 'Original Music Composer']);
+
+function tmdbIdOf(value) {
+  const id = Number(value);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+function positiveIntOrNull(value) {
+  const number = Number(value);
+  return Number.isInteger(number) && number > 0 ? number : null;
+}
+
+// DECISION: release_date проверяем по форме, а не через new Date() вслепую:
+// «1999» или мусор не должны превращаться в 1 января и затирать дату релиза.
+function releaseDateFrom(value) {
+  const raw = text(value);
+  if (!/^\d{4}-\d{2}-\d{2}/.test(raw)) return null;
+  const date = new Date(raw);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+// id персоны — единственное, что связывает credit со справочником Person, но
+// в частичных ответах его может не быть. Имя без id всё ещё показывается на
+// странице, поэтому обязательным остаётся только оно.
+function castFrom(credits) {
+  if (!Array.isArray(credits?.cast)) return [];
+
+  return credits.cast
+    .map((person, index) => {
+      const name = text(person?.name);
+      if (!name) return null;
+
+      const credit = {
+        name,
+        originalName: text(person?.original_name),
+        character: text(person?.character),
+        order: Number.isInteger(person?.order) ? person.order : index,
+        profilePath: text(person?.profile_path),
+        creditType: 'cast'
+      };
+      const tmdbPersonId = tmdbIdOf(person?.id);
+      if (tmdbPersonId) credit.tmdbPersonId = tmdbPersonId;
+      return credit;
+    })
+    .filter(Boolean)
+    .sort((left, right) => left.order - right.order)
+    .slice(0, CAST_LIMIT);
+}
+
+function crewFrom(credits) {
+  if (!Array.isArray(credits?.crew)) return [];
+
+  return credits.crew
+    .map(person => {
+      const name = text(person?.name);
+      const job = text(person?.job);
+      if (!name || !CREW_JOBS.has(job)) return null;
+
+      const credit = {
+        name,
+        originalName: text(person?.original_name),
+        job,
+        department: text(person?.department),
+        profilePath: text(person?.profile_path),
+        creditType: 'crew'
+      };
+      const tmdbPersonId = tmdbIdOf(person?.id);
+      if (tmdbPersonId) credit.tmdbPersonId = tmdbPersonId;
+      return credit;
+    })
+    .filter(Boolean);
+}
+
+function studiosFrom(productionCompanies) {
+  if (!Array.isArray(productionCompanies)) return [];
+
+  return productionCompanies
+    .map(company => {
+      const name = text(company?.name);
+      if (!name) return null;
+
+      const studio = {
+        name,
+        logoPath: text(company?.logo_path),
+        country: text(company?.origin_country)
+      };
+      const tmdbId = tmdbIdOf(company?.id);
+      if (tmdbId) studio.tmdbId = tmdbId;
+      return studio;
+    })
+    .filter(Boolean);
+}
+
+function backdropsFrom(images) {
+  if (!Array.isArray(images?.backdrops)) return [];
+
+  return images.backdrops
+    .map(image => {
+      const filePath = text(image?.file_path);
+      if (!filePath) return null;
+      return {
+        filePath,
+        width: positiveIntOrNull(image?.width),
+        height: positiveIntOrNull(image?.height),
+        lang: text(image?.iso_639_1)
+      };
+    })
+    .filter(Boolean)
+    .slice(0, BACKDROPS_LIMIT);
+}
+
 // DECISION: плейсхолдера «Неизвестен» больше нет. Он не является данными и
 // при повторном импорте затирал бы настоящего режиссёра, если TMDB временно
 // не отдал credits. Нет значения — поле не попадает в $set.
-function directorFrom(credits) {
-  const director = credits?.crew?.find(person => person?.job === 'Director');
-  return text(director?.name);
+//
+// director — легаси-строка для старого фронта, но берём её из того же
+// crew-массива, что уходит в credits: иначе строка и массив разъедутся,
+// как только поменяется фильтр ролей.
+function directorFrom(crew) {
+  const director = crew.find(person => person.job === 'Director');
+  return director ? director.name : '';
 }
 
-function actorsFrom(credits) {
-  if (!Array.isArray(credits?.cast)) return [];
-  return credits.cast.slice(0, 5).map(person => text(person?.name)).filter(Boolean);
+// actors — легаси-поле фронта: пять имён для карточки. Источник тот же cast,
+// что и credits, поэтому оба представления всегда согласованы.
+function actorsFrom(cast) {
+  return cast.slice(0, 5).map(person => person.name).filter(Boolean);
 }
 
 function trailerFrom(videos) {
@@ -228,7 +367,7 @@ async function fetchFilm(tmdbId) {
   // или 429 не должны ронять импорт, если русская версия уже получена,
   // поэтому для неё optional=true.
   const [ru, en] = await Promise.all([
-    tmdbGet(path, { language: 'ru-RU', appendToResponse: 'credits,videos' }),
+    tmdbGet(path, { language: 'ru-RU', appendToResponse: APPEND_TO_RESPONSE }),
     tmdbGet(path, { language: 'en-US', optional: true })
   ]);
 
@@ -241,6 +380,9 @@ async function fetchFilm(tmdbId) {
   const posterPath = firstText(ru.poster_path, en.poster_path);
   const description = firstText(ru.overview, en.overview);
 
+  const cast = castFrom(ru.credits);
+  const crew = crewFrom(ru.credits);
+
   return {
     tmdbId: Number(ru.id) || id,
     title,
@@ -248,9 +390,21 @@ async function fetchFilm(tmdbId) {
     posterPath,
     description: description.slice(0, DESCRIPTION_MAX),
     genres: genres.length > 0 ? genres : names(en.genres),
-    director: directorFrom(ru.credits),
-    actors: actorsFrom(ru.credits),
-    trailer: trailerFrom(ru.videos)
+    director: directorFrom(crew),
+    actors: actorsFrom(cast),
+    trailer: trailerFrom(ru.videos),
+    // B-FILM/2: страница фильма. Пустые значения остаются null/'' — решение,
+    // что из этого писать в $set, принимает buildEnrichment().
+    runtime: positiveIntOrNull(ru.runtime) ?? positiveIntOrNull(en.runtime),
+    originalTitle: firstText(ru.original_title, en.original_title),
+    originalLanguage: firstText(ru.original_language, en.original_language),
+    tagline: firstText(ru.tagline, en.tagline),
+    releaseDate: releaseDateFrom(ru.release_date) ?? releaseDateFrom(en.release_date),
+    credits: [...cast, ...crew],
+    studios: studiosFrom(ru.production_companies),
+    // release_dates в ответе не используется: поля сертификата в Film ещё нет,
+    // поэтому запрос идёт «про запас», вторым раундом его добавлять не придётся.
+    media: { backdrops: backdropsFrom(ru.images) }
   };
 }
 
@@ -296,13 +450,31 @@ const ENRICHABLE_FIELDS = [
   'director',
   'actors',
   'trailer',
-  'description'
+  'description',
+  // B-FILM/2: страница фильма обогащается тем же $set, что и легаси-поля.
+  // Пустой ответ TMDB не должен затирать уже сохранённые credits/studios/media —
+  // это отсекает hasValue() ниже.
+  'runtime',
+  'originalTitle',
+  'originalLanguage',
+  'tagline',
+  'releaseDate',
+  'credits',
+  'studios',
+  'media'
 ];
 
+// DECISION: пустое вложение — не данные. media с пустыми backdrops/videos не
+// должно попадать в $set: иначе переимпорт без images затирал бы уже
+// сохранённую галерею (media — подобъект, а $set заменяет его целиком).
 function hasValue(value) {
   if (value === undefined || value === null) return false;
   if (typeof value === 'string') return value.trim().length > 0;
   if (Array.isArray(value)) return value.length > 0;
+  if (value instanceof Date) return Number.isFinite(value.getTime());
+  // year/runtime: 0 — «нет данных», а не валидное значение.
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0;
+  if (typeof value === 'object') return Object.values(value).some(item => hasValue(item));
   return true;
 }
 
