@@ -151,6 +151,10 @@ ratingSchema.post('insertMany', function refreshFilmStats(docs) {
 });
 
 ratingSchema.index({ userId: 1, filmId: 1 }, { unique: true });
+// DECISION: составной { filmId: 1, weight: 1 } не заводим — обоснование в
+// migrations/004-comment-review-indexes.js. filmId — ведущий ключ всех выборок
+// по фильму, а weight: { $ne: 0 } фильтрует документы, а не сужает индексный
+// диапазон; на горячей по записи коллекции пятый индекс не окупается.
 ratingSchema.index({ filmId: 1 });
 ratingSchema.index({ userId: 1 });
 ratingSchema.index({ userId: 1, vibeCreatedAt: -1 });

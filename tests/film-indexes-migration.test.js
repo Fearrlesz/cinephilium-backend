@@ -1,8 +1,8 @@
-// Тесты раннера миграций и миграции индексов films.
+// Тесты раннера миграций и миграций индексов films/comments/reviews.
 //
 // Проверяют идемпотентность (два запуска подряд), наличие всех индексов из
-// схемы и то, что старый unique-индекс tmdbId без sparse заменяется на
-// unique+sparse. База — in-memory MongoDB.
+// схемы, замену старого unique-индекса tmdbId без sparse и то, что миграция
+// 004 не удаляет ручные индексы. База — in-memory MongoDB.
 process.env.NODE_ENV = 'test';
 process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/placeholder';
 process.env.JWT_ACCESS_SECRET = 'film-indexes-test-access';
@@ -26,6 +26,8 @@ mongoose.set('autoIndex', false);
 let mongod;
 let dbPath;
 let Film;
+let Comment;
+let Review;
 let runMigrations;
 
 const silent = { log() {} };
@@ -43,15 +45,42 @@ const EXPECTED_INDEXES = [
   { 'stats.averageVibe': -1, 'stats.votesCount': -1 }
 ];
 
+// 004: индексы чтения профильных вкладок и модерации.
+const NEW_COMMENT_INDEXES = [
+  { userId: 1, createdAt: -1 },
+  { parentId: 1, createdAt: 1 },
+  { status: 1, createdAt: -1 }
+];
+
+const NEW_REVIEW_INDEXES = [
+  { userId: 1, createdAt: -1 }
+];
+
+const EXPECTED_COMMENT_INDEXES = [
+  { filmId: 1, createdAt: -1 },
+  { targetType: 1, targetId: 1, createdAt: -1 },
+  ...NEW_COMMENT_INDEXES
+];
+
+const EXPECTED_REVIEW_INDEXES = [
+  { filmId: 1, createdAt: -1 },
+  { userId: 1, filmId: 1 },
+  ...NEW_REVIEW_INDEXES
+];
+
 function keyOf(index) {
   return Object.entries(index.key)
     .map(([field, direction]) => `${field}:${direction}`)
     .join(',');
 }
 
-async function listIndexes() {
+function createdKeysOf(result) {
+  return new Set(result.toCreate.map(keys => keyOf({ key: keys })));
+}
+
+async function listIndexes(Model = Film) {
   try {
-    return await Film.collection.indexes();
+    return await Model.collection.indexes();
   } catch (error) {
     if (error?.codeName === 'NamespaceNotFound') return [];
     throw error;
@@ -69,13 +98,17 @@ before(async () => {
 
   await mongoose.connect(process.env.MONGODB_URI);
   Film = require('../src/models/Film');
+  Comment = require('../src/models/Comment');
+  Review = require('../src/models/Review');
   ({ runMigrations } = require('../scripts/migrate'));
 });
 
 beforeEach(async () => {
-  await Film.collection.drop().catch(error => {
-    if (error?.codeName !== 'NamespaceNotFound') throw error;
-  });
+  for (const Model of [Film, Comment, Review]) {
+    await Model.collection.drop().catch(error => {
+      if (error?.codeName !== 'NamespaceNotFound') throw error;
+    });
+  }
   await mongoose.connection.db.collection('migrations').deleteMany({});
 });
 
@@ -89,13 +122,20 @@ after(async () => {
 
 test('миграция дважды подряд не падает и пишет манифест один раз', async () => {
   const first = await runMigrations({ logger: silent });
-  assert.equal(first.length, 2);
-  assert.deepEqual(first.map(item => item.name), ['001-film-indexes', '002-film-stats']);
+  assert.equal(first.length, 3);
+  assert.deepEqual(
+    first.map(item => item.name),
+    ['001-film-indexes', '002-film-stats', '004-comment-review-indexes']
+  );
   assert.equal(first[0].status, 'applied');
   assert.equal(first[1].status, 'applied');
+  assert.equal(first[2].status, 'applied');
 
   const second = await runMigrations({ logger: silent });
-  assert.equal(second[0].status, 'skipped', 'второй запуск должен пропустить применённую миграцию');
+  assert.ok(
+    second.every(item => item.status === 'skipped'),
+    'второй запуск должен пропустить все применённые миграции'
+  );
 
   const manifest = mongoose.connection.db.collection('migrations');
   assert.equal(await manifest.countDocuments({ name: '001-film-indexes' }), 1);
@@ -136,12 +176,82 @@ test('старый unique-индекс tmdbId без sparse заменяется
   assert.equal(tmdb.sparse, true);
 });
 
+test('после миграции в comments и reviews есть новые индексы', async () => {
+  const results = await runMigrations({ logger: silent });
+  const m004 = results.find(item => item.name === '004-comment-review-indexes');
+  assert.equal(m004.status, 'applied');
+  assert.equal(m004.result.dryRun, false);
+
+  // На пустой базе toCreate содержит все индексы схемы, поэтому проверяем
+  // вхождение новых, а не общее число: иначе тест сломается от любого
+  // добавленного позже индекса.
+  const toCreate = createdKeysOf(m004.result);
+  for (const expected of [...NEW_COMMENT_INDEXES, ...NEW_REVIEW_INDEXES]) {
+    assert.ok(
+      toCreate.has(keyOf({ key: expected })),
+      `004 не планирует создать ${keyOf({ key: expected })}, план: ${[...toCreate].join('; ')}`
+    );
+  }
+  for (const expectedName of [
+    'userId_1_createdAt_-1',
+    'parentId_1_createdAt_1',
+    'status_1_createdAt_-1'
+  ]) {
+    assert.ok(m004.result.created.includes(expectedName), `в отчёте нет созданного ${expectedName}`);
+  }
+
+  const commentKeys = new Set((await listIndexes(Comment)).map(keyOf));
+  for (const expected of EXPECTED_COMMENT_INDEXES) {
+    assert.ok(
+      commentKeys.has(keyOf({ key: expected })),
+      `нет индекса comments ${keyOf({ key: expected })}, есть: ${[...commentKeys].join('; ')}`
+    );
+  }
+
+  const reviewKeys = new Set((await listIndexes(Review)).map(keyOf));
+  for (const expected of EXPECTED_REVIEW_INDEXES) {
+    assert.ok(
+      reviewKeys.has(keyOf({ key: expected })),
+      `нет индекса reviews ${keyOf({ key: expected })}, есть: ${[...reviewKeys].join('; ')}`
+    );
+  }
+});
+
+test('004 не удаляет индексы, которых нет в схеме', async () => {
+  // Ручной индекс под конкретный запрос — ровно то, что syncIndexes снёс бы.
+  await Comment.collection.createIndex({ text: 1 }, { name: 'manual_comment_text' });
+
+  const results = await runMigrations({ logger: silent });
+  const m004 = results.find(item => item.name === '004-comment-review-indexes');
+  assert.equal(m004.status, 'applied');
+  assert.ok(
+    m004.result.toDrop.includes('manual_comment_text'),
+    'diffIndexes должен показать ручной индекс в toDrop'
+  );
+
+  const indexes = await listIndexes(Comment);
+  assert.ok(
+    indexes.some(index => index.name === 'manual_comment_text'),
+    'миграция удалила ручной индекс'
+  );
+});
+
 test('dry-run не создаёт индексы и не пишет манифест', async () => {
   const results = await runMigrations({ dryRun: true, logger: silent });
-  assert.equal(results.length, 2);
+  assert.equal(results.length, 3);
   assert.ok(results.every(item => item.status === 'dry-run'));
 
+  const m004 = results.find(item => item.name === '004-comment-review-indexes');
+  const toCreate = createdKeysOf(m004.result);
+  for (const expected of [...NEW_COMMENT_INDEXES, ...NEW_REVIEW_INDEXES]) {
+    assert.ok(
+      toCreate.has(keyOf({ key: expected })),
+      `dry-run не показал ${keyOf({ key: expected })} в toCreate`
+    );
+  }
   assert.deepEqual(await listIndexes(), []);
+  assert.deepEqual(await listIndexes(Comment), []);
+  assert.deepEqual(await listIndexes(Review), []);
   assert.equal(
     await mongoose.connection.db.collection('migrations').countDocuments(),
     0

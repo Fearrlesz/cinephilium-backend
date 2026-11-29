@@ -37,4 +37,12 @@ commentSchema.index({ filmId: 1, createdAt: -1 });
 // Новый GET /api/comments по targetType+targetId (DECISION B8/5A).
 commentSchema.index({ targetType: 1, targetId: 1, createdAt: -1 });
 
+// Вкладка «комментарии» в профиле: find({ userId }).sort({ createdAt: -1 }).
+// Без составного индекса Mongo сортирует в памяти все комментарии пользователя.
+commentSchema.index({ userId: 1, createdAt: -1 });
+// Ответы в треде: find({ parentId: { $in } }) по возрастанию createdAt.
+commentSchema.index({ parentId: 1, createdAt: 1 });
+// Очередь модерации: find({ status: 'pending' }).sort({ createdAt: -1 }).
+commentSchema.index({ status: 1, createdAt: -1 });
+
 module.exports = mongoose.model('Comment', commentSchema);
