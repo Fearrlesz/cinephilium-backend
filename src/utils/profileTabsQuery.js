@@ -55,7 +55,7 @@ function presentReview(review, req) {
   };
 }
 
-function presentComment(comment, req) {
+function presentComment(comment, req, rawTargetId = null) {
   const targetType = comment.targetType || 'film';
   const populatedTarget = comment.targetId;
 
@@ -67,6 +67,13 @@ function presentComment(comment, req) {
     && typeof populatedTarget === 'object'
     && populatedTarget.title !== undefined;
 
+  // populate с match: { status: 'approved' } не нашёл цель: рецензия на
+  // модерации, отклонена или удалена. Mongoose в этом случае затирает
+  // targetId в null, поэтому исходный id приходит из listComments отдельным
+  // аргументом — без него targetId подменился бы id фильма и форма ответа
+  // «поехала» бы вместе с типом цели.
+  const isHiddenReviewTarget = targetType === 'review' && !isReviewTarget;
+
   return {
     id: comment._id,
     film: withPosterUrl(comment.filmId, req),
@@ -77,19 +84,27 @@ function presentComment(comment, req) {
     targetType,
     targetId: isReviewTarget
       ? populatedTarget._id
-      : (comment.targetId || comment.filmId?._id || comment.filmId),
+      : (isHiddenReviewTarget
+        ? (rawTargetId || null)
+        : (comment.targetId || comment.filmId?._id || comment.filmId || null)),
     // Для targetType: 'review' — популенная рецензия, к которой написан ответ.
     // Для targetType: 'film' — null, сама цель уже в `film`.
+    //
+    // DECISION: B9/comments-target-privacy — text и status цели здесь не
+    // отдаются вовсе (их нет и в select). Для неодобренной цели — нейтральная
+    // заглушка { hidden: true, title: null }: факт ответа на рецензию виден,
+    // а её заголовок и текст — нет. Правило одинаково для всех зрителей:
+    // владелец и админ тоже получают заглушку, потому что статус своей
+    // рецензии и её полный текст они читают во вкладке /reviews, а не в
+    // чужом/публичном списке комментариев.
     target: isReviewTarget
       ? {
           id: populatedTarget._id,
           title: populatedTarget.title,
-          text: populatedTarget.text,
           isSpoiler: populatedTarget.isSpoiler === true,
-          status: populatedTarget.status,
           createdAt: populatedTarget.createdAt
         }
-      : null,
+      : (isHiddenReviewTarget ? { hidden: true, title: null } : null),
     parentId: comment.parentId || null,
     likes: comment.likes || [],
     status: comment.status,
@@ -166,19 +181,36 @@ async function listComments(userId, query, statusFilter, req) {
   // targetId у комментария к рецензии — это Review; у комментария к фильму —
   // Film. Популируем только review-подмножество, чтобы не подменять ObjectId
   // film-комментариев пустым результатом поиска в чужой коллекции.
-  const reviewTargets = items.filter(comment =>
-    (comment.targetType || 'film') === 'review' && comment.targetId
-  );
+  //
+  // DECISION: B9/comments-target-privacy — populate идёт ТОЛЬКО по approved.
+  // Иначе через публичный профиль утекал черновик чужой рецензии (её title и
+  // text) после ухода на ре-модерацию, а с новыми targetType эта же утечка
+  // размножилась бы на Person/list.
+  //
+  // Исходные id снимаем ДО populate: `match` несовпавшую цель обнуляет, и
+  // восстановить id из документа после этого уже нельзя (см. presentComment).
+  const reviewTargetIds = new Map();
+  const reviewTargets = [];
+  for (const comment of items) {
+    if ((comment.targetType || 'film') !== 'review' || !comment.targetId) continue;
+    reviewTargetIds.set(String(comment._id), comment.targetId);
+    reviewTargets.push(comment);
+  }
+
   if (reviewTargets.length > 0) {
     await Comment.populate(reviewTargets, {
       path: 'targetId',
+      match: { status: 'approved' },
       model: 'Review',
-      select: 'title text isSpoiler status createdAt'
+      // text не выбираем вовсе: публичная вкладка не должна отдавать до 15 000
+      // символов чужой рецензии. title/isSpoiler/createdAt — достаточно для UI.
+      select: 'title isSpoiler createdAt'
     });
   }
 
   return {
-    items: items.map(comment => presentComment(comment, req)),
+    items: items.map(comment =>
+      presentComment(comment, req, reviewTargetIds.get(String(comment._id)) || null)),
     pagination: paginationMeta({ page, limit, total })
   };
 }
