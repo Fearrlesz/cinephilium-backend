@@ -11,7 +11,7 @@
 // числа не разъезжаются между эндпоинтами.
 
 const { roundTenth } = require('../config/scoring');
-const { buildProjection, pickFields } = require('./filmFields');
+const { buildProjection, pickFields, FILM_STAT_FIELDS } = require('./filmFields');
 
 // Оси сортировки: параметр запроса → поле ответа.
 const SORT_AXES = {
@@ -48,6 +48,51 @@ const FILM_DETAIL_PROJECTION = buildProjection('detail');
 const FILM_CARD_STAGES = [
   { $project: FILM_CARD_PROJECTION }
 ];
+
+// Поля карточки, которые проецируются как есть (значение 1), без переименования.
+// Берём их из FILM_CARD_PROJECTION, а не из FILM_CARD_FIELDS: если в проекцию
+// карточки добавят поле, оно автоматически попадёт и в тонкую проекцию.
+const FILM_CARD_INCLUSIONS = Object.freeze(
+  Object.fromEntries(
+    Object.entries(FILM_CARD_PROJECTION).filter(([, value]) => value === 1)
+  )
+);
+
+/**
+ * Тонкая проекция для стадии $sort (DECISION: C1/thin-sort).
+ *
+ * Blocking sort держит в памяти входные документы целиком: пока в каталог и
+ * топ приезжал весь документ фильма, $sort тянул description/actors, а после
+ * B-FILM потянет ещё credits[] и media[]. На объёме это упирается в лимит
+ * 100 МБ и отдаёт 500. Поэтому $sort ставится ПОСЛЕ проекции.
+ *
+ * В проекцию входят поля карточки и статистика — то есть ровно то, что нужно
+ * ответу. Это важнее буквального «только ключи сортировки и _id»: следующий
+ * $project после $facet собирает карточку из этих же документов, и если
+ * выкинуть year/genres/posterPath, они не вернутся — контракт ответа
+ * сломается. Тяжёлых полей (description/actors/credits/media) здесь нет —
+ * ради этого проекция и нужна.
+ *
+ * mode:
+ *   'catalog' — нужен createdAt для sort=new;
+ *   'top'     — сортировка только по stats.*, createdAt не нужен.
+ */
+function thinSortProjection(sortField, mode = 'catalog') {
+  const projection = { ...FILM_CARD_INCLUSIONS };
+  if (mode === 'top') delete projection.createdAt;
+
+  // Карточке нужны все поля статистики, а не только ось сортировки: ответ
+  // отдаёт averageVibe/averageCombined/vibesCount/fullCount.
+  for (const field of FILM_STAT_FIELDS) {
+    projection[`stats.${field}`] = 1;
+  }
+
+  // Ось сортировки обязана быть в проекции, даже если её добавят в SORT_AXES
+  // раньше, чем в FILM_STAT_FIELDS: иначе $sort молча сравнивает null.
+  projection[`stats.${sortField}`] = 1;
+
+  return projection;
+}
 
 /**
  * Фильтр участника оси: в топ попадает только тот, у кого есть число по ней.
@@ -126,6 +171,7 @@ module.exports = {
   FILM_CARD_PROJECTION,
   FILM_DETAIL_PROJECTION,
   FILM_CARD_STAGES,
+  thinSortProjection,
   participantFilter,
   participantMatch,
   shapeFilmAggregates,
