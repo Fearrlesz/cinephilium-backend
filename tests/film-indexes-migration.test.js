@@ -39,6 +39,9 @@ const EXPECTED_INDEXES = [
   { createdAt: -1 },
   { createdBy: 1 },
   { 'studios.studioId': 1 },
+  // B-FILM/P4: точечные фильтры страниц персоны и студии.
+  { 'credits.tmdbPersonId': 1 },
+  { 'studios.tmdbId': 1 },
   // C1: индексы под top и каталог по денормализованной статистике.
   { 'stats.averageTechnical': -1, 'stats.votesCount': -1 },
   { 'stats.averageCombined': -1, 'stats.votesCount': -1 },
@@ -122,14 +125,15 @@ after(async () => {
 
 test('миграция дважды подряд не падает и пишет манифест один раз', async () => {
   const first = await runMigrations({ logger: silent });
-  assert.equal(first.length, 4);
+  assert.equal(first.length, 5);
   assert.deepEqual(
     first.map(item => item.name),
     [
       '001-film-indexes',
       '002-film-stats',
       '003-comment-target-backfill',
-      '004-comment-review-indexes'
+      '004-comment-review-indexes',
+      '005-bfilm-credit-indexes'
     ]
   );
   assert.equal(first[0].status, 'applied');
@@ -138,6 +142,7 @@ test('миграция дважды подряд не падает и пишет
   // вызывает Comment.createIndexes(), а dry-run ничего не пишет.
   assert.equal(first[2].status, 'applied');
   assert.equal(first[3].status, 'applied');
+  assert.equal(first[4].status, 'applied');
 
   const second = await runMigrations({ logger: silent });
   assert.ok(
@@ -241,12 +246,13 @@ test('004 не удаляет индексы, которых нет в схем�
 
 test('dry-run не создаёт индексы и не пишет манифест', async () => {
   const results = await runMigrations({ dryRun: true, logger: silent });
-  assert.equal(results.length, 4);
+  assert.equal(results.length, 5);
   assert.ok(results.every(item => item.status === 'dry-run'));
   assert.equal(results[0].status, 'dry-run');
   assert.equal(results[1].status, 'dry-run');
   assert.equal(results[2].status, 'dry-run');
   assert.equal(results[3].status, 'dry-run');
+  assert.equal(results[4].status, 'dry-run');
 
   const m004 = results.find(item => item.name === '004-comment-review-indexes');
   const toCreate = createdKeysOf(m004.result);
@@ -265,7 +271,31 @@ test('dry-run не создаёт индексы и не пишет манифе
   );
 });
 
-// B4: полная материализация stats вынесена из миграции в отдельную команду.
+// B-FILM/P4: 005 создаёт ровно два индекса под страницы персоны/студии.
+// Схема объявляет те же индексы, поэтому проверяем миграцию в изоляции:
+// коллекция пуста, 001/002 не запускаем.
+test('005 создаёт индексы под credits/studios и повторный запуск — no-op', async () => {
+  const migration = require('../migrations/005-bfilm-credit-indexes');
+
+  const dryRun = await migration.up({ dryRun: true, logger: silent });
+  assert.equal(dryRun.toCreate.length, 2);
+  assert.deepEqual(await listIndexes(), [], 'dry-run не должен создавать индексы');
+
+  const applied = await migration.up({ logger: silent });
+  assert.deepEqual(
+    applied.created.slice().sort(),
+    ['credits.tmdbPersonId_1', 'studios.tmdbId_1']
+  );
+
+  const keys = new Set((await listIndexes()).map(keyOf));
+  assert.ok(keys.has('credits.tmdbPersonId:1'));
+  assert.ok(keys.has('studios.tmdbId:1'));
+
+  const again = await migration.up({ logger: silent });
+  assert.deepEqual(again.toCreate, [], 'повторный apply не должен ничего создавать');
+  assert.deepEqual(again.created, []);
+});
+
 // apply не должен трогать документы даже там, где stats заведомо разошёлся.
 test('apply 002 синхронизирует индексы, но не пересчитывает stats', async () => {
   const film = await Film.create({

@@ -151,6 +151,12 @@ filmSchema.index({ genres: 1 });
 filmSchema.index({ createdAt: -1 });
 filmSchema.index({ createdBy: 1 });
 filmSchema.index({ 'studios.studioId': 1 });
+// DECISION: B-FILM/P4-indexes — страницы /person/:id и /studio/:id матчатся по
+// этим путям (creditDirectory.js), поэтому без индексов каждый заход — COLLSCAN
+// по всей коллекции films. Индексы создаёт миграция 005: на проде autoIndex
+// может быть выключен, а 001 уже помечена применённой и не перезапустится.
+filmSchema.index({ 'credits.tmdbPersonId': 1 });
+filmSchema.index({ 'studios.tmdbId': 1 });
 // DECISION: C1/indexes — индексы под top и sort=technical/combined/vibe.
 // Второй ключ votesCount повторяет тай-брейкер сортировки: при равном среднем
 // выше тот, у кого больше голосов. _id в индекс не входит — он остаётся третьим
