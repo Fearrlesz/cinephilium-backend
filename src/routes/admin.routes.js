@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('node:crypto');
 const { body } = require('express-validator');
 const mongoose = require('mongoose');
 const User    = require('../models/User');
@@ -7,6 +8,7 @@ const Comment = require('../models/Comment');
 const Review  = require('../models/Review');
 const Event   = require('../models/Event');
 const { authenticate, isAdmin } = require('../middleware/auth');
+const { adminSecretLimiter } = require('../middleware/security');
 const { addPoints, removePointsByAction } = require('../utils/points');
 const { incCounter } = require('../utils/counters');
 const { createEvent, updateAchievements } = require('../utils/helpers');
@@ -23,7 +25,10 @@ const { checkValidation } = require('../utils/validate');
 const router = express.Router();
 
 // POST /api/admin/make — активация админа через секретный ключ
-router.post('/make', [
+// DECISION: секрет сравнивается timingSafeEqual по sha256-хешам: длины строк
+// могут отличаться, а timingSafeEqual требует одинаковой длины буферов.
+// Хеширование уравнивает длину и не даёт тайминговой утечки по префиксу.
+router.post('/make', adminSecretLimiter, [
   body('secretKey').notEmpty().withMessage('Введите секретный ключ')
 ], authenticate, asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
@@ -33,10 +38,13 @@ router.post('/make', [
     const adminSecret = process.env.ADMIN_SECRET_KEY;
 
     if (!adminSecret) {
-      throw new Error('ADMIN_SECRET_KEY is not configured');
+      throw new AppError('ADMIN_SECRET_NOT_CONFIGURED', 'Секретный ключ не настроен', 500);
     }
 
-    if (secretKey !== adminSecret) {
+    const providedHash = crypto.createHash('sha256').update(String(secretKey)).digest();
+    const expectedHash = crypto.createHash('sha256').update(String(adminSecret)).digest();
+
+    if (!crypto.timingSafeEqual(providedHash, expectedHash)) {
       throw new ForbiddenError('Неверный секретный ключ');
     }
 
@@ -55,7 +63,7 @@ router.post('/make', [
 
     const updatedUser = await User.findById(req.userId).select('totalPoints');
     res.json({
-      message: 'Поздравляю! Вы теперь администратор! 👑',
+      message: 'Поздравляю! Вы теперь администратор!',
       isAdmin: true,
       totalPoints: updatedUser.totalPoints
     });
