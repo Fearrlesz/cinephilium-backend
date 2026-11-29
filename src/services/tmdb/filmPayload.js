@@ -10,7 +10,11 @@ const { AppError, NotFoundError } = require('../../utils/errors');
 
 const TMDB_API_BASE = 'https://api.themoviedb.org/3';
 const DESCRIPTION_MAX = 1000;
-const TMDB_TIMEOUT_MS = 5000;
+// DECISION: 8 с, а не 5. Импорт делает один запрос с
+// append_to_response=credits,videos,images,release_dates: на холодном ответе
+// TMDb это 1-3 с, на images ближе к границе 5 с. Таймаут ниже 8 с давал бы
+// ложные 502 на живом сервисе. api/tmdb-image.js держит 10 с по той же причине.
+const TMDB_TIMEOUT_MS = 8000;
 
 // TMDB принимает два несовместимых способа аутентификации:
 //   • v4 Read Access Token (JWT, начинается с "eyJ") — только заголовок
