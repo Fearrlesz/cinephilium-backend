@@ -31,6 +31,10 @@ let Review;
 let Comment;
 let Event;
 let migrateCommentTarget;
+let migrateCommentTargetBackfill;
+
+// Миграция 003 логирует прогресс через logger; в тестах вывод не нужен.
+const quietLogger = { log() {} };
 
 function signAccessToken(userId) {
   return jwt.sign(
@@ -126,6 +130,7 @@ before(async () => {
   Comment = require('../src/models/Comment');
   Event = require('../src/models/Event');
   migrateCommentTarget = require('../scripts/migrate-comment-target').migrate;
+  migrateCommentTargetBackfill = require('../migrations/003-comment-target-backfill');
 
   await Promise.all([
     User.init(), Film.init(), Rating.init(), Review.init(), Comment.init(), Event.init()
@@ -561,6 +566,65 @@ test('ник автора комментария к рецензии виден 
   assert.equal(json.items[0].userId.nickname, author.nickname);
 });
 
+// ─────────────────────────── МОДЕЛЬ: ЦЕЛИ КОММЕНТАРИЯ (B8) ───────────────────────────
+
+test('модель: комментарий к фильму по-прежнему создаётся, targetId = filmId', async () => {
+  // Явная проверка на уровне модели: старый путь { userId, filmId, text }
+  // не должен требовать targetType/targetId от вызывающего кода.
+  const user = await createUser();
+  const film = await createFilm('Модель: фильм');
+
+  const comment = await Comment.create({ userId: user._id, filmId: film._id, text: 'К фильму' });
+
+  assert.equal(comment.targetType, 'film');
+  assert.equal(String(comment.targetId), String(film._id));
+  assert.equal(String(comment.filmId), String(film._id));
+
+  const stored = await Comment.findById(comment._id);
+  assert.equal(stored.targetType, 'film');
+  assert.equal(String(stored.targetId), String(film._id));
+});
+
+test('модель: review без filmId создаётся и сохраняется', async () => {
+  // filmId больше не required на уровне схемы: адрес цели у review — targetId.
+  const author = await createUser();
+  const reader = await createUser();
+  const film = await createFilm('Модель: рецензия');
+  const review = await createReview(author._id, film._id);
+
+  const comment = new Comment({
+    userId: reader._id, targetType: 'review', targetId: review._id, text: 'К рецензии'
+  });
+
+  await comment.validate();
+  assert.equal(comment.filmId, undefined, 'filmId появился у review без явной передачи');
+  assert.equal(comment.targetType, 'review');
+  assert.equal(String(comment.targetId), String(review._id));
+
+  await comment.save();
+  const stored = await Comment.findById(comment._id);
+  assert.equal(stored.filmId, undefined);
+  assert.equal(stored.targetType, 'review');
+  assert.equal(String(stored.targetId), String(review._id));
+});
+
+test('модель: film без filmId падает с ValidationError по filmId', async () => {
+  // Роут сам подставляет filmId из targetId, поэтому проверяем именно модель:
+  // документ с targetType 'film' и targetId, но без filmId невалиден.
+  const user = await createUser();
+  const film = await createFilm('Модель: без filmId');
+
+  const comment = new Comment({
+    userId: user._id, targetType: 'film', targetId: film._id, text: 'Без filmId'
+  });
+
+  await assert.rejects(
+    comment.validate(),
+    (err) => err.name === 'ValidationError' && Boolean(err.errors.filmId)
+  );
+  assert.equal(await Comment.countDocuments({ userId: user._id }), 0, 'невалидный документ сохранился');
+});
+
 // ─────────────────────────── МИГРАЦИЯ ───────────────────────────
 
 test('миграция проставляет targetType и targetId, идемпотентна', async () => {
@@ -584,4 +648,45 @@ test('миграция проставляет targetType и targetId, идемп
   const again = await migrateCommentTarget();
   assert.equal(again.withoutType, 0);
   assert.equal(again.typed, 0);
+});
+
+test('миграция 003: бэкфилл targetType/targetId, dry-run и идемпотентность', async () => {
+  const user = await createUser();
+  const film = await createFilm('Миграция 003');
+
+  // insertOne обходит pre('validate')/defaults — так выглядит документ,
+  // записанный старым кодом до B8 (без targetType и targetId).
+  const inserted = await Comment.collection.insertOne({
+    userId: user._id,
+    filmId: film._id,
+    text: 'Старый комментарий',
+    status: 'approved',
+    createdAt: new Date('2024-01-01T00:00:00.000Z')
+  });
+
+  const dry = await migrateCommentTargetBackfill.up({
+    dryRun: true, logger: quietLogger, CommentModel: Comment
+  });
+  assert.equal(dry.dryRun, true);
+  assert.ok(dry.withoutType >= 1, 'dry-run не нашёл legacy-документ');
+
+  const afterDry = await Comment.collection.findOne({ _id: inserted.insertedId });
+  assert.equal(afterDry.targetType, undefined, 'dry-run изменил targetType');
+  assert.equal(afterDry.targetId, undefined, 'dry-run изменил targetId');
+
+  const applied = await migrateCommentTargetBackfill.up({ logger: quietLogger, CommentModel: Comment });
+  assert.equal(applied.dryRun, false);
+  assert.ok(applied.typed >= 1, 'apply не проставил targetType');
+  assert.equal(applied.remaining, 0, 'после apply остались документы без targetType');
+
+  const migrated = await Comment.collection.findOne({ _id: inserted.insertedId });
+  assert.equal(migrated.targetType, 'film');
+  assert.equal(String(migrated.targetId), String(film._id));
+  assert.equal(String(migrated.filmId), String(film._id));
+
+  const again = await migrateCommentTargetBackfill.up({ logger: quietLogger, CommentModel: Comment });
+  assert.equal(again.withoutType, 0);
+  assert.equal(again.typed, 0);
+  assert.equal(again.targeted, 0);
+  assert.equal(await Comment.countDocuments({ filmId: film._id }), 1, 'документ задублировался');
 });
