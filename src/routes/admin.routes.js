@@ -15,11 +15,13 @@ const { createEvent, updateAchievements } = require('../utils/helpers');
 const { generateInviteCode, hashToken, generateResetToken } = require('../utils/tokens');
 const { normalizeTelegram, isValidTelegram } = require('../utils/telegram');
 const ContactRequest = require('../models/ContactRequest');
+const Film = require('../models/Film');
+const { ENRICHABLE_FIELDS } = require('../services/tmdb/filmPayload');
 const { PASSWORD_RESET_TTL_MIN, INVITE_TTL_DAYS } = require('../config/env');
 const { parsePaging, paginationMeta } = require('../utils/paging');
 
 const asyncHandler = require('../utils/asyncHandler');
-const { NotFoundError, ForbiddenError, AppError } = require('../utils/errors');
+const { NotFoundError, ForbiddenError, AppError, ValidationError } = require('../utils/errors');
 const { checkValidation } = require('../utils/validate');
 
 const router = express.Router();
@@ -440,6 +442,95 @@ router.post('/contact-requests/:id/reject', authenticate, isAdmin, asyncHandler(
   await request.save();
 
   res.json({ id: request._id, status: request.status });
+}));
+
+// ─── ФИЛЬМЫ: РУЧНОЕ ПЕРЕОПРЕДЕЛЕНИЕ ПОЛЕЙ ────────────────
+// DECISION: P3.5 — писатель для Film.manualFields. Без него метка ставилась
+// только прямой записью в БД, а после переноса manualFields в
+// SERVICE_SCHEMA_FIELDS (B-FILM/3) пропало и чтение: админ не видел, что
+// заморожено. Оба эндпоинта — админские; в публичный контракт фильма
+// manualFields не возвращается.
+
+// Белый список замороженных полей — подмножество ENRICHABLE_FIELDS из
+// src/services/tmdb/filmPayload.js. credits/studios/media сюда сознательно НЕ
+// входят: заморозка credits означала бы, что новые актёры/студии из TMDB не
+// приедут никогда, а чинится такое переимпортом, а не ручной правкой.
+const MANUAL_FIELD_WHITELIST = Object.freeze([
+  'title',
+  'year',
+  'description',
+  'genres',
+  'posterPath',
+  'director',
+  'actors',
+  'trailer'
+]);
+
+// Проверка на загрузке, а не в рантайме: если из ENRICHABLE_FIELDS уберут поле,
+// заморозка станет бессмысленной, и приложение должно упасть сразу, а не
+// молча разрешать метку, которую buildEnrichment никогда не увидит.
+for (const field of MANUAL_FIELD_WHITELIST) {
+  if (!ENRICHABLE_FIELDS.includes(field)) {
+    throw new Error(`MANUAL_FIELD_WHITELIST: поле "${field}" отсутствует в ENRICHABLE_FIELDS`);
+  }
+}
+
+function parseManualFields(raw) {
+  if (!Array.isArray(raw)) {
+    throw new ValidationError('manualFields должен быть массивом строк');
+  }
+
+  for (const field of raw) {
+    if (typeof field !== 'string' || !MANUAL_FIELD_WHITELIST.includes(field)) {
+      throw new ValidationError(
+        `Поле "${field}" нельзя заморозить. Разрешены: ${MANUAL_FIELD_WHITELIST.join(', ')}`
+      );
+    }
+  }
+
+  // Дубль в списке ничего не меняет: Set убирает его до записи в Mongo.
+  return [...new Set(raw)];
+}
+
+// GET /api/admin/films/:id/fields — какие поля заморожены от переимпорта.
+router.get('/films/:id/fields', authenticate, isAdmin, asyncHandler(async (req, res) => {
+  // Код FILM_NOT_FOUND, а не общий NOT_FOUND: админский UI должен отличать
+  // «фильма нет» от «нет прав»/«нет такого роута» по коду, а не по тексту.
+  if (!mongoose.isValidObjectId(req.params.id)) throw new AppError('FILM_NOT_FOUND', 'Фильм не найден', 404);
+
+  const film = await Film.findById(req.params.id).select('title manualFields').lean();
+  if (!film) throw new AppError('FILM_NOT_FOUND', 'Фильм не найден', 404);
+
+  res.json({ id: film._id, title: film.title, manualFields: film.manualFields || [] });
+}));
+
+// PATCH /api/admin/films/:id/fields — заменить список заморозок целиком.
+// DECISION: $set без чтения-изменения-сохранения. Список — единственное поле,
+// конфликтующих правок тут нет: последний PATCH и есть намерение админа,
+// OPTIMISTIC_CONCURRENCY не нужен.
+// DECISION: отдельной модели аудита в проекте нет, а PrivacyChangeLog про
+// приватность, а не про контент. Поэтому пишем console.info и фиксируем это
+// здесь: журнал осознанно минимальный, а не забытый.
+router.patch('/films/:id/fields', authenticate, isAdmin, asyncHandler(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) throw new AppError('FILM_NOT_FOUND', 'Фильм не найден', 404);
+
+  const manualFields = parseManualFields(req.body?.manualFields);
+
+  const film = await Film.findByIdAndUpdate(
+    req.params.id,
+    { $set: { manualFields } },
+    { new: true, projection: 'title manualFields' }
+  ).lean();
+
+  if (!film) throw new AppError('FILM_NOT_FOUND', 'Фильм не найден', 404);
+
+  console.info('[admin] manualFields', {
+    filmId: String(film._id),
+    fields: film.manualFields,
+    by: String(req.userId)
+  });
+
+  res.json({ id: film._id, manualFields: film.manualFields });
 }));
 
 // ─── ПОЛЬЗОВАТЕЛИ И СБРОС ПАРОЛЯ ─────────────────────────
