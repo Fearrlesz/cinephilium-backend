@@ -4,6 +4,7 @@ const { body } = require('express-validator');
 const Comment = require('../models/Comment');
 const Film    = require('../models/Film');
 const Review  = require('../models/Review');
+const { COMMENT_TARGET_TYPES } = require('../models/constants');
 const { authenticate } = require('../middleware/auth');
 const { validateObjectId } = require('../middleware/validate');
 const { writeLimiter, extractBearer } = require('../middleware/security');
@@ -21,20 +22,25 @@ const { checkValidation } = require('../utils/validate');
 
 const router = express.Router();
 
-const TARGET_TYPES = ['film', 'review'];
-
 // DECISION: B8/legacy-read — у документов до B8 нет targetType/targetId. Считаем
 // их комментариями к фильму прямо в фильтрах, чтобы окно «деплой → миграция»
 // не заставляло старые комментарии исчезнуть с сайта.
+//
+// DECISION: B-FILM/target-types — фильтр по filmId намеренно не полагается на
+// targetType: комментарий к персоне/списку/студии не должен попасть в тред
+// фильма, даже если у него когда-нибудь появится filmId. Неизвестный targetType
+// сюда не проходит по $or, поэтому новые типы безопасны.
 const FILM_TARGET_FILTER = {
   $or: [{ targetType: 'film' }, { targetType: { $exists: false } }]
 };
 
 // Фильтр по цели. Для фильма идём по legacy-полю filmId (он равен targetId
 // и проиндексирован), плюс отсекаем комментарии к рецензиям того же фильма.
+// Для остальных типов адрес цели — {targetType, targetId}: хардкод 'review'
+// здесь не нужен и молча сломался бы на первом 'person'.
 function targetFilter(targetType, targetId) {
   if (targetType === 'film') return { filmId: targetId, ...FILM_TARGET_FILTER };
-  return { targetType: 'review', targetId };
+  return { targetType, targetId };
 }
 
 // $or из фильтра цели и $or из видимости нельзя склеивать одним spread —
@@ -117,8 +123,10 @@ function resolveTarget(req, _res, next) {
     ? 'film'
     : rawType;
 
-  if (!TARGET_TYPES.includes(targetType)) {
-    throw new ValidationError('targetType должен быть film или review');
+  if (!COMMENT_TARGET_TYPES.includes(targetType)) {
+    throw new ValidationError(
+      `targetType должен быть одним из: ${COMMENT_TARGET_TYPES.join(', ')}`
+    );
   }
 
   const rawTargetId = targetType === 'film'
@@ -234,10 +242,14 @@ router.get('/', asyncHandler(async (req, res, next) => {
   const { targetType, targetId } = req.query;
 
   if (targetType === undefined || targetType === '') {
-    throw new ValidationError('targetType обязателен: film или review');
+    throw new ValidationError(
+      `targetType обязателен: ${COMMENT_TARGET_TYPES.join(' или ')}`
+    );
   }
-  if (!TARGET_TYPES.includes(targetType)) {
-    throw new ValidationError('targetType должен быть film или review');
+  if (!COMMENT_TARGET_TYPES.includes(targetType)) {
+    throw new ValidationError(
+      `targetType должен быть одним из: ${COMMENT_TARGET_TYPES.join(', ')}`
+    );
   }
   if (!targetId || !mongoose.Types.ObjectId.isValid(String(targetId))) {
     throw new ValidationError('Некорректный targetId');

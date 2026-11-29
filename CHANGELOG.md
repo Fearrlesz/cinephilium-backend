@@ -2,6 +2,42 @@
 
 **Дата и время среза: 03.11.2026 (Europe/Moscow, UTC+03:00)**
 
+## B-FILM/comment-target-types — filmId только для комментариев к фильму
+
+**Дата: 29.11.2026.**
+
+### Смысл
+
+`Comment.filmId` был `required: true`, а `targetType` — enum'ом из двух значений,
+продублированным в модели и роуте. Комментарий к персоне, списку или студии
+нельзя было сохранить без filmId, а расширение типов требовало одновременно
+менять схему, бэкфилл и все фильтры — уже на импортированных данных.
+
+Теперь `filmId` обязателен только для `targetType: 'film'`
+(`required`-функция + `pre('validate')`), `targetId` обязателен для остальных
+типов и по-прежнему дублирует `filmId` у фильма. Список типов вынесен в
+`COMMENT_TARGET_TYPES` (`src/models/constants.js`); сам enum пока не расширен.
+
+`pre('validate')` переписан на promise-style: в Mongoose 9 / Kareem 3 хук не
+получает `next`, поэтому прежний `next(errors)` падал бы с `TypeError` вместо
+`ValidationError`. Хук бросает `mongoose.Error.ValidationError`.
+
+Миграция `003-comment-target-backfill` проставляет `targetType: 'film'` и
+`targetId = filmId` существующим документам (aggregation-pipeline,
+идемпотентно), затем создаёт недостающий индекс
+`{targetType, targetId, parentId}` через `createIndexes()`, не удаляя
+legacy-индексы. Два старых индекса (`filmId+createdAt`, `targetType+targetId+createdAt`)
+сохранены.
+
+### Проверка
+
+`tests/comment-targets.test.js` (27): film-комментарий создаётся как раньше,
+review без filmId создаётся, film без filmId падает с `ValidationError` по
+`filmId`, миграция 003 идемпотентна и в dry-run ничего не пишет.
+`tests/comment-gating.test.js` (15): гейтинг film-комментариев не изменился.
+`tests/film-indexes-migration.test.js` (6): раннер видит три миграции, dry-run
+не создаёт индексы и не пишет манифест.
+
 ## B4/review-like-gating — лайк только одобренной рецензии
 
 **Дата: 29.11.2026.**
