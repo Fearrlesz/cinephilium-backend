@@ -399,3 +399,79 @@ test('у неоценённого фильма алиас тоже null в ка�
   assert.equal(item.averageRating, null);
   assert.equal(item.averageTechnical, null);
 });
+
+// ─── B-FILM/1: тонкая проекция для $sort не должна тяжелеть ───
+
+test('thinSortProjection не содержит тяжёлых полей B-FILM', () => {
+  const { thinSortProjection } = require('../src/utils/filmAggregates');
+
+  // B-FILM добавил в документ фильма credits/studios/media. В $sort они не
+  // нужны: blocking sort держит документы в памяти, и тяжёлые массивы
+  // возвращают риск упереться в лимит 100 МБ. Проверяем оба режима, потому
+  // что catalog и top собирают проекцию по-разному (createdAt).
+  for (const mode of ['catalog', 'top']) {
+    const keys = Object.keys(thinSortProjection('averageTechnical', mode));
+    for (const heavy of ['credits', 'media', 'studios', 'description']) {
+      assert.equal(
+        keys.some(key => key === heavy || key.startsWith(`${heavy}.`)),
+        false,
+        `${mode}: $sort не должен проецировать ${heavy}`
+      );
+    }
+  }
+
+  // Позитивная часть: статистика нужна карточке после $facet, поэтому остаётся
+  // в тонкой проекции — иначе sort по вычисленному полю упадёт.
+  const catalog = thinSortProjection('averageTechnical', 'catalog');
+  assert.equal(catalog['stats.averageTechnical'], 1);
+  assert.equal(catalog['stats.averageVibe'], 1);
+  assert.equal(catalog.createdAt, 1, 'catalog: createdAt нужен для sort=new');
+
+  const top = thinSortProjection('averageVibe', 'top');
+  assert.equal(top.createdAt, undefined, 'top не сортирует по createdAt');
+});
+
+test('thinSortProjection — подмножество card-проекции и stats', () => {
+  const { thinSortProjection } = require('../src/utils/filmAggregates');
+  const { buildProjection, FILM_STAT_FIELDS } = require('../src/utils/filmFields');
+
+  // В card-проекции два вида ключей: поля документа (значение 1) и
+  // переименование stats.* в имена ответа ($stats.x). В тонкую проекцию входят
+  // только первые — статистика там живёт под stats.<field>.
+  const cardFields = Object.entries(buildProjection('card'))
+    .filter(([, value]) => value === 1)
+    .map(([field]) => field);
+
+  const allowed = new Set([
+    ...cardFields,
+    ...FILM_STAT_FIELDS.map(field => `stats.${field}`)
+  ]);
+
+  // Инвариант: добавление поля в карточку автоматически протаскивает его в
+  // $sort, но поле, добавленное только в detail, туда не попадает. Если тест
+  // упал — значит в thinSortProjection появился ключ из ниоткуда.
+  const catalog = thinSortProjection('averageTechnical', 'catalog');
+  for (const key of Object.keys(catalog)) {
+    assert.ok(allowed.has(key), `catalog: ключ ${key} не выводится из card/stats`);
+  }
+  for (const field of cardFields) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(catalog, field), true,
+      `catalog: поле карточки ${field} потерялось в тонкой проекции`
+    );
+  }
+
+  const top = thinSortProjection('averageVibe', 'top');
+  for (const key of Object.keys(top)) {
+    assert.ok(allowed.has(key), `top: ключ ${key} не выводится из card/stats`);
+  }
+  assert.equal(Object.prototype.hasOwnProperty.call(top, 'createdAt'), false,
+    'top: createdAt не должен попадать в $sort');
+  for (const field of cardFields) {
+    if (field === 'createdAt') continue;
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(top, field), true,
+      `top: поле карточки ${field} потерялось в тонкой проекции`
+    );
+  }
+});

@@ -233,29 +233,71 @@ test('pickFields отдаёт только поля набора и не спр�
     createdBy: 'user-id',
     stats: { votesCount: 1 },
     __v: 0,
-    // Поле, которого пока нет в декларации: имитируем новое поле схемы.
-    // pickFields обязан его отбросить, а не протащить спредом.
-    credits: [{ name: 'Кто-то' }]
+    // B-FILM/1: поля, которые раньше были живым примером «нового поля вне
+    // декларации» (credits), теперь объявлены в FILM_FIELDS.detail. Смысл теста
+    // прежний: pickFields — белый список, а не спред; изменился только ответ на
+    // вопрос, что считается объявленным. credits обязан доехать до detail и
+    // обязан не доехать до card: иначе каталог потянет тяжёлый массив.
+    runtime: 136,
+    originalTitle: 'The Matrix',
+    originalLanguage: 'en',
+    tagline: 'Добро пожаловать в реальный мир',
+    releaseDate: new Date('1999-03-31'),
+    // credits — массив кредитов: cast и crew строки, объявлен в detail.
+    credits: [
+      { personId: 'person-id', name: 'Актёр', creditType: 'cast', character: 'Нео', order: 0, profilePath: '/actor.jpg' },
+      { personId: 'person-id-2', name: 'Режиссёр', creditType: 'crew', job: 'Director', department: 'Directing', order: 1, profilePath: '' }
+    ],
+    // studios — денормализованный список студий на фильм.
+    studios: [{ studioId: 'studio-id', tmdbId: 1, name: 'Студия', logoPath: '/s.jpg', country: 'US' }],
+    // media — галерея и видео; странице отдаётся целиком, каталогу не нужна.
+    media: {
+      backdrops: [{ filePath: '/b.jpg', width: 1920, height: 1080, lang: 'ru' }],
+      videos: []
+    }
   };
 
+  // --- card-проекция: НЕ должен содержать тяжелых/страничных полей ---
   const card = pickFields(doc, 'card');
-  assert.deepEqual(Object.keys(card).sort(), [...FILM_FIELDS.card].sort());
-  for (const forbidden of ['createdBy', 'stats', '__v', 'credits', 'description', 'createdAt']) {
-    assert.equal(hasOwn(card, forbidden), false, `карточка не должна отдавать ${forbidden}`);
+  // Точный набор ключей карточки из декларации.
+  assert.deepEqual(Object.keys(card).sort(), [...FILM_FIELDS.card].sort(),
+    'card должен содержать ровно поля FILM_FIELDS.card');
+  // forbidden: служебные + новые тяжёлые поля, которых card не должен тянуть.
+  for (const forbidden of [
+    'createdBy', 'stats', '__v', 'description', 'createdAt',
+    'credits', 'studios', 'media', 'runtime', 'tagline',
+    'releaseDate', 'originalTitle', 'originalLanguage'
+  ]) {
+    assert.equal(hasOwn(card, forbidden), false,
+      `карточка не должна отдавать ${forbidden}`);
   }
-  assert.deepEqual(card.genres, doc.genres, 'значение поля должно сохраниться');
+  assert.deepEqual(card.genres, doc.genres, 'значение genres должно сохраниться');
 
+  // --- detail-проекция: должны проходить все declared fields ---
   const detail = pickFields(doc, 'detail');
-  assert.deepEqual(Object.keys(detail).sort(), [...FILM_FIELDS.detail].sort());
-  for (const forbidden of ['createdBy', 'stats', '__v', 'credits']) {
-    assert.equal(hasOwn(detail, forbidden), false, `страница не должна отдавать ${forbidden}`);
+  // Точный набор ключей детали из декларации.
+  assert.deepEqual(Object.keys(detail).sort(), [...FILM_FIELDS.detail].sort(),
+    'detail должен содержать ровно поля FILM_FIELDS.detail');
+  // В detail forbidden только служебные поля, credits/media теперь объявлены и проходят.
+  for (const forbidden of ['createdBy', 'stats', '__v']) {
+    assert.equal(hasOwn(detail, forbidden), false,
+      `страница не должна отдавать ${forbidden}`);
   }
+  // credits обязан пройти в detail — проверяем совпадение по значению.
+  assert.deepEqual(detail.credits, doc.credits, 'detail.credits должен совпадать с исходным массивом');
+  // media проходит целиком: это поле страницы, а не карточки. Обрезка
+  // backdrops до 10 проверяется на схеме в tests/film-credits.test.js.
+  assert.equal(detail.media.backdrops[0].filePath, '/b.jpg',
+    'detail.media.backdrops[0].filePath должен сохраниться');
+  assert.equal(detail.runtime, doc.runtime, 'detail.runtime должен сохраниться');
+  assert.equal(detail.releaseDate, doc.releaseDate, 'detail.releaseDate должен сохраниться');
+  // description должен пройти (оно в detail).
   assert.equal(detail.description, 'Только страница');
-  assert.equal(detail.createdAt, createdAt);
 
   // Результат — новый объект на каждый вызов, входной документ не мутируется.
   assert.notStrictEqual(pickFields(doc, 'card'), pickFields(doc, 'card'));
-  assert.equal(hasOwn(doc, 'credits'), true);
+  assert.notStrictEqual(pickFields(doc, 'detail'), pickFields(doc, 'detail'));
+  assert.equal(hasOwn(doc, 'credits'), true, 'входной документ не должен мутироваться');
 
   assert.throws(() => pickFields(doc, 'unknown'), TypeError);
 });

@@ -36,6 +36,68 @@ function defaultStats() {
   };
 }
 
+// ───────────────────────── B-FILM/1: credits / studios / media ─────────────
+// DECISION: B-FILM/1-no-lookup — строки credits и studios денормализованы:
+// имя, роль и profilePath лежат рядом со ссылкой на справочник. Странице фильма
+// они нужны всегда, а populate/$lookup на каждый показ дал бы N+1 — ровно то,
+// что B-FILM убирает из чтения. personId/studioId остаются для будущих
+// переходов и фильтра каталога; при расхождении со справочником источник истины
+// — Person/Studio, сверка — P8, а не чтение.
+const creditSchema = new mongoose.Schema({
+  personId:     { type: mongoose.Schema.Types.ObjectId, ref: 'Person' },
+  tmdbPersonId: Number,
+  name:         String,
+  originalName: String,
+  character:    String,
+  job:          String,
+  department:   String,
+  order:        Number,
+  profilePath:  String,
+  // Тип задаёт ответ TMDB: у актёра нет job, у сценариста не бывает character.
+  // Выводить cast/crew из job на чтении нельзя — получим «режиссёра в касте».
+  creditType:   { type: String, enum: ['cast', 'crew'], required: true }
+}, { _id: false });
+
+const studioRefSchema = new mongoose.Schema({
+  studioId: { type: mongoose.Schema.Types.ObjectId, ref: 'Studio' },
+  tmdbId:   Number,
+  name:     String,
+  logoPath: String,
+  country:  String
+}, { _id: false });
+
+// DECISION: B-FILM/1-backdrops-limit — TMDB отдаёт десятки кадров, а странице
+// фильма хватает ограниченной галереи. Режем на записи (setter), а не на
+// чтении: иначе лишние пути занимают место в каждом документе и тянутся через
+// $project в ответ, который их всё равно отбросит.
+const MEDIA_BACKDROPS_LIMIT = 10;
+
+const backdropSchema = new mongoose.Schema({
+  filePath: String,
+  width:    Number,
+  height:   Number,
+  lang:     String
+}, { _id: false });
+
+const videoSchema = new mongoose.Schema({
+  key:         String,
+  name:        String,
+  site:        String,
+  type:        String,
+  official:    Boolean,
+  lang:        String,
+  publishedAt: Date
+}, { _id: false });
+
+const mediaSchema = new mongoose.Schema({
+  backdrops: {
+    type: [backdropSchema],
+    default: [],
+    set: value => (Array.isArray(value) ? value.slice(0, MEDIA_BACKDROPS_LIMIT) : value)
+  },
+  videos: { type: [videoSchema], default: [] }
+}, { _id: false });
+
 const filmSchema = new mongoose.Schema({
   // DECISION: sparse — фильм, добавленный вручную (без TMDB), не должен
   // блокировать других таких же фильмов: уникальность нужна только там, где
@@ -50,6 +112,20 @@ const filmSchema = new mongoose.Schema({
   director:    { type: String, maxlength: 100 },
   actors:      [String],
   trailer:     String,
+  // B-FILM/1: страница фильма. Наружу уходит только через FILM_FIELDS.detail —
+  // в карточку каталога не попадает ничего из этого блока.
+  // Скалярные поля с default, а не undefined: страница отдаёт стабильный набор
+  // полей и для фильма, у которого TMDB их не вернул (null/'' — «нет данных»).
+  runtime:          { type: Number, default: null, min: 0 },
+  originalTitle:    { type: String, default: '' },
+  originalLanguage: { type: String, default: '' },
+  tagline:          { type: String, default: '' },
+  releaseDate:      { type: Date, default: null },
+  credits:          { type: [creditSchema], default: [] },
+  studios:          { type: [studioRefSchema], default: [] },
+  // Пустой media — валидное состояние, но ключ media обязан существовать:
+  // иначе $project страницы и pickFields молча выкинут его из ответа.
+  media:            { type: mediaSchema, default: () => ({}) },
   createdAt:   { type: Date, default: Date.now },
   createdBy:   { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   // DECISION: B7/5C — денормализованный публичный счётчик сердечек.
@@ -60,8 +136,8 @@ const filmSchema = new mongoose.Schema({
 });
 
 // DECISION: индексы под фильтры каталога (год, жанр) и сортировки
-// (свежие/автор). studios.studioId появится позже — индекс создаётся заранее,
-// чтобы миграция не понадобилась ещё раз; на пустом поле он ничего не стоит.
+// (свежие/автор). Индекс studios.studioId заведён заранее под фильтр ?studio=
+// (P5): поле появилось в B-FILM/1, второй миграции под него не будет.
 filmSchema.index({ year: 1 });
 filmSchema.index({ genres: 1 });
 filmSchema.index({ createdAt: -1 });

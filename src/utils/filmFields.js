@@ -40,7 +40,18 @@ const FILM_FIELDS = Object.freeze({
     'actors',
     'trailer',
     'likesCount',
-    'createdAt'
+    'createdAt',
+    // B-FILM/1: страница фильма. В card этих полей нет и быть не должно —
+    // каталог и топ не платят за credits/медиа, а thinSortProjection выводится
+    // из card-проекции, поэтому автоматически остаётся тонким.
+    'runtime',
+    'originalTitle',
+    'originalLanguage',
+    'tagline',
+    'releaseDate',
+    'credits',
+    'studios',
+    'media'
   ])
 });
 
