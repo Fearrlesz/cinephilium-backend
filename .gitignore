@@ -12,6 +12,8 @@ coverage/
 .cache/
 .npm-cache/
 .mongo-test/
+# Временные каталоги тестов (dbPath, скачанные бинарники, логи прогонов).
+tests/.tmp*/
 # Временный стенд mongod для локального прогона тестов.
 tmp-test-mongod.js
 

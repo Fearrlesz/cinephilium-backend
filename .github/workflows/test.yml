@@ -1,0 +1,51 @@
+# Тесты бэкенда в чистом клоне.
+#
+# mongod на 127.0.0.1:27017 поднимает сам `npm test` (scripts/run-tests.js),
+# поэтому отдельный service-контейнер не нужен. Перед прогоном и после него
+# скрипт дропает БД `cinephilium-test-*` — остатки прошлого прогона ломают
+# auth-bootstrap и инвайты.
+#
+# Кэш ~/.cache/mongodb-binaries: mongodb-memory-server скачивает mongod (~80 МБ)
+# один раз на версию package-lock.json.
+
+name: tests
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MONGOMS_DOWNLOAD_DIR: /home/runner/.cache/mongodb-binaries
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Cache MongoDB binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mongodb-binaries
+          key: mongodb-binaries-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            mongodb-binaries-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Tests
+        run: npm test
