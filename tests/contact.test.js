@@ -69,6 +69,8 @@ async function createRequest(overrides = {}) {
 
 before(async () => {
   await mongoose.connect(process.env.MONGODB_URI);
+  // Ждём сборки индексов: тест TTL ниже читает их из коллекции сразу.
+  await ContactRequest.init();
   server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -124,6 +126,27 @@ test('заявка сохраняется и содержит контакт и 
   assert.equal(saved.contact, '@novichok');
   assert.equal(saved.status, 'new');
   assert.ok(saved.ip, 'IP заявки не записан');
+});
+
+test('syncIndexes создаёт TTL-индекс заявок на 180 дней', async () => {
+  // Сносим индексы, чтобы syncIndexes действительно строил план, а не
+  // подтверждал уже созданное Mongoose через autoIndex.
+  await ContactRequest.collection.dropIndexes();
+
+  const { toCreate } = await ContactRequest.diffIndexes();
+  assert.ok(
+    toCreate.some(keys => keys.createdAt === 1),
+    `syncIndexes не увидел TTL-индекс: ${JSON.stringify(toCreate)}`
+  );
+
+  await ContactRequest.syncIndexes();
+
+  const indexes = await ContactRequest.collection.indexes();
+  const ttl = indexes.find(
+    index => index.key?.createdAt === 1 && index.expireAfterSeconds !== undefined
+  );
+  assert.ok(ttl, 'TTL-индекс на createdAt отсутствует');
+  assert.equal(ttl.expireAfterSeconds, 180 * 24 * 60 * 60);
 });
 
 test('скрытое поле-ловушка не создаёт заявку, но отвечает успехом', async () => {

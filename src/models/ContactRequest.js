@@ -18,4 +18,9 @@ const contactRequestSchema = new mongoose.Schema({
 contactRequestSchema.index({ status: 1, createdAt: -1 });
 contactRequestSchema.index({ ip: 1, createdAt: -1 });
 
+// DECISION: заявка хранит PII — свободный контакт и ip (contact.routes.js:54),
+// поэтому живёт 180 дней, как PrivacyChangeLog. TTL удаляет и необработанные
+// заявки: если админ не разобрал очередь за полгода, эти данные не нужны.
+contactRequestSchema.index({ createdAt: 1 }, { expireAfterSeconds: 180 * 24 * 60 * 60 });
+
 module.exports = mongoose.model('ContactRequest', contactRequestSchema);

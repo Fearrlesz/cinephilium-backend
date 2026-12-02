@@ -10,6 +10,7 @@ const { after, before, test } = require('node:test');
 const assert = require('node:assert/strict');
 const User = require('../src/models/User');
 const { signAccessToken } = require('../src/utils/jwt');
+const { errorHandler } = require('../src/middleware/errorHandler');
 const app = require('../src/app');
 
 let server;
@@ -119,6 +120,45 @@ test('unexpected errors are hidden from clients and logged', async () => {
     assert.ok(logged.some(args => JSON.stringify(args).includes('boom')));
   } finally {
     console.error = originalConsoleError;
+  }
+});
+
+test('E11000 пишет имя поля, но не продублированное значение', () => {
+  const originalWarn = console.warn;
+  const logged = [];
+  console.warn = (...args) => logged.push(args);
+  try {
+    const err = Object.assign(
+      new Error('E11000 duplicate key error collection: db.users index: email_1 dup key: { email: "secret@example.com" }'),
+      {
+        code: 11000,
+        keyPattern: { email: 1 },
+        keyValue: { email: 'secret@example.com' }
+      }
+    );
+    const res = {
+      headersSent: false,
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      }
+    };
+
+    errorHandler(err, { path: '/api/auth/register', method: 'POST' }, res, () => {});
+
+    const text = JSON.stringify(logged);
+    assert.ok(!text.includes('secret@example.com'), 'значение дубликата (PII) попало в лог');
+    assert.ok(text.includes('email'), 'имя поля должно остаться в логе');
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.body.error.code, 'CONFLICT');
+  } finally {
+    console.warn = originalWarn;
   }
 });
 
