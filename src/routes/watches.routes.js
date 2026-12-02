@@ -51,13 +51,32 @@ function normalizeTags(rawTags) {
 // будущего не бывает. Разрешаем любой момент сегодняшнего дня по серверному
 // времени, запрещаем начиная с завтрашнего: «отметил, что посмотрю завтра» —
 // это watchlist, а не дневник.
-function parseWatchedAt(value) {
-  if (value === undefined || value === null || value === '') return new Date();
+const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
-  const date = new Date(value);
+function localDateKey(date) {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+function parseWatchedAt(value, now = new Date()) {
+  if (value === undefined || value === null || value === '') return new Date(now);
+
+  const raw = typeof value === 'string' ? value.trim() : value;
+  const date = new Date(raw);
   if (Number.isNaN(date.getTime())) throw new ValidationError('Некорректная дата просмотра');
 
-  const endOfToday = new Date();
+  // date-only не несёт часового пояса и парсится как UTC-полночь. Сравнивать его
+  // с концом серверных суток нельзя: в UTC+3 «сегодня» после полуночи выглядело
+  // бы будущим, а в UTC-8 «завтра» проходило бы как сегодня. Сравниваем даты.
+  if (typeof raw === 'string' && DATE_ONLY_PATTERN.test(raw)) {
+    if (raw > localDateKey(now)) {
+      throw new ValidationError('Дата просмотра не может быть в будущем');
+    }
+    return date;
+  }
+
+  const endOfToday = new Date(now);
   endOfToday.setHours(23, 59, 59, 999);
   if (date.getTime() > endOfToday.getTime()) {
     throw new ValidationError('Дата просмотра не может быть в будущем');
@@ -201,3 +220,6 @@ router.delete('/:id', writeLimiter, authenticate, validateObjectId('id'), asyncH
 }));
 
 module.exports = router;
+// Экспорт для тестов границы суток: парсер принимает точку отсчёта, чтобы
+// проверять date-only независимо от реального времени и часового пояса машины.
+module.exports.parseWatchedAt = parseWatchedAt;
