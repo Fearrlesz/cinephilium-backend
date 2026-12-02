@@ -104,6 +104,11 @@ const filmSchema = new mongoose.Schema({
   // tmdbId вообще есть.
   tmdbId:      { type: Number, unique: true, sparse: true },
   title:       { type: String, required: true },
+  // Денормализованный title в нижнем регистре. Поиск каталога идёт префиксом
+  // по этому полю: регистронезависимый regex по title индекс не использует.
+  // select: false — поле служебное: фильтр по нему работает, но в ответах
+  // (включая старый /search-by-title, который отдаёт документ целиком) его нет.
+  titleLower:  { type: String, select: false },
   year:        Number,
   posterPath:  { type: String, default: '' },
   poster:      String, // Deprecated; retained for migration compatibility.
@@ -165,5 +170,45 @@ filmSchema.index({ 'studios.tmdbId': 1 });
 filmSchema.index({ 'stats.averageTechnical': -1, 'stats.votesCount': -1 });
 filmSchema.index({ 'stats.averageCombined': -1, 'stats.votesCount': -1 });
 filmSchema.index({ 'stats.averageVibe': -1, 'stats.votesCount': -1 });
+// DECISION: titleLower впереди — префиксный поиск и sort=title обслуживаются
+// одним индексом. _id в индексе — детерминированный тай-брейкер пагинации:
+// без него Mongo не может отдать сортировку из индекса и делает blocking sort.
+filmSchema.index({ titleLower: 1, _id: 1 });
+
+function withTitleLower(doc) {
+  if (typeof doc.title === 'string') doc.titleLower = doc.title.toLowerCase();
+}
+
+// save() и insertMany() не проходят через один и тот же набор middleware,
+// поэтому производное поле поддерживается в обоих путях.
+filmSchema.pre('validate', function () {
+  withTitleLower(this);
+});
+
+filmSchema.pre('insertMany', function (docs) {
+  for (const doc of docs) withTitleLower(doc);
+});
+
+// Импорт пишет через findOneAndUpdate/upsert, где save-хуки не выполняются.
+// $setOnInsert.title учитываем только при upsert: на существующем документе
+// Mongo его игнорирует, и titleLower разошёлся бы с фактическим title.
+function withTitleLowerInUpdate(update, { upsert = false } = {}) {
+  if (!update || typeof update !== 'object' || Array.isArray(update)) return null;
+
+  const title = update.$set?.title ?? (upsert ? update.$setOnInsert?.title : undefined);
+  if (typeof title !== 'string') return null;
+
+  update.$set = { ...(update.$set || {}), titleLower: title.toLowerCase() };
+  return update;
+}
+
+filmSchema.pre(['findOneAndUpdate', 'updateOne', 'updateMany'], function () {
+  const update = withTitleLowerInUpdate(this.getUpdate(), {
+    upsert: Boolean(this.getOptions()?.upsert)
+  });
+  // setUpdate, а не мутация объекта из getUpdate(): Mongoose не гарантирует,
+  // что изменения копии увидят сериализация запроса.
+  if (update) this.setUpdate(update);
+});
 
 module.exports = mongoose.model('Film', filmSchema);

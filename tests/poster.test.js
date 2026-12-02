@@ -130,7 +130,7 @@ test('POST /api/films/import persists posterPath and leaves poster empty', async
     },
     lastErrorObject: { updatedExisting: false, upserted: '507f1f77bcf86cd799439013' }
   });
-  User.findById = async () => user;
+  User.findById = () => ({ select() { return this; }, lean: async () => user, then: resolve => resolve(user) });
   User.findByIdAndUpdate = async () => user;
   // C-3: addPoints начисляет баллы через updateOne — без заглушки запрос
   // упирается в буферизацию (в этом тесте нет подключения к Mongo).

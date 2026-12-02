@@ -28,6 +28,7 @@ let dbPath;
 let Film;
 let Comment;
 let Review;
+let User;
 let runMigrations;
 
 const silent = { log() {} };
@@ -45,7 +46,9 @@ const EXPECTED_INDEXES = [
   // C1: индексы под top и каталог по денормализованной статистике.
   { 'stats.averageTechnical': -1, 'stats.votesCount': -1 },
   { 'stats.averageCombined': -1, 'stats.votesCount': -1 },
-  { 'stats.averageVibe': -1, 'stats.votesCount': -1 }
+  { 'stats.averageVibe': -1, 'stats.votesCount': -1 },
+  // 006: префиксный поиск каталога и sort=title.
+  { titleLower: 1, _id: 1 }
 ];
 
 // 004: индексы чтения профильных вкладок и модерации.
@@ -103,11 +106,12 @@ before(async () => {
   Film = require('../src/models/Film');
   Comment = require('../src/models/Comment');
   Review = require('../src/models/Review');
+  User = require('../src/models/User');
   ({ runMigrations } = require('../scripts/migrate'));
 });
 
 beforeEach(async () => {
-  for (const Model of [Film, Comment, Review]) {
+  for (const Model of [Film, Comment, Review, User]) {
     await Model.collection.drop().catch(error => {
       if (error?.codeName !== 'NamespaceNotFound') throw error;
     });
@@ -125,7 +129,7 @@ after(async () => {
 
 test('миграция дважды подряд не падает и пишет манифест один раз', async () => {
   const first = await runMigrations({ logger: silent });
-  assert.equal(first.length, 5);
+  assert.equal(first.length, 7);
   assert.deepEqual(
     first.map(item => item.name),
     [
@@ -133,7 +137,9 @@ test('миграция дважды подряд не падает и пишет
       '002-film-stats',
       '003-comment-target-backfill',
       '004-comment-review-indexes',
-      '005-bfilm-credit-indexes'
+      '005-bfilm-credit-indexes',
+      '006-film-title-lower',
+      '007-user-read-indexes'
     ]
   );
   assert.equal(first[0].status, 'applied');
@@ -143,6 +149,8 @@ test('миграция дважды подряд не падает и пишет
   assert.equal(first[2].status, 'applied');
   assert.equal(first[3].status, 'applied');
   assert.equal(first[4].status, 'applied');
+  assert.equal(first[5].status, 'applied');
+  assert.equal(first[6].status, 'applied');
 
   const second = await runMigrations({ logger: silent });
   assert.ok(
@@ -246,13 +254,15 @@ test('004 не удаляет индексы, которых нет в схем�
 
 test('dry-run не создаёт индексы и не пишет манифест', async () => {
   const results = await runMigrations({ dryRun: true, logger: silent });
-  assert.equal(results.length, 5);
+  assert.equal(results.length, 7);
   assert.ok(results.every(item => item.status === 'dry-run'));
   assert.equal(results[0].status, 'dry-run');
   assert.equal(results[1].status, 'dry-run');
   assert.equal(results[2].status, 'dry-run');
   assert.equal(results[3].status, 'dry-run');
   assert.equal(results[4].status, 'dry-run');
+  assert.equal(results[5].status, 'dry-run');
+  assert.equal(results[6].status, 'dry-run');
 
   const m004 = results.find(item => item.name === '004-comment-review-indexes');
   const toCreate = createdKeysOf(m004.result);
@@ -346,4 +356,71 @@ test('dry-run 002 показывает отчёт reconcile, но не пише�
   const stored = await Film.findById(film._id).lean();
   assert.equal(stored.stats.averageTechnical, 99);
   assert.equal(stored.stats.votesCount, 42);
+});
+
+// 006: старые документы не имеют titleLower. Индекс без backfill находил бы
+// только новые фильмы, поэтому сначала проверяем заполнение, потом индекс.
+test('006 заполняет titleLower и создаёт индекс; повторный apply — no-op', async () => {
+  const migration = require('../migrations/006-film-title-lower');
+
+  await Film.collection.insertMany([
+    { tmdbId: 4_000_001, title: 'Alpha', year: 2001, createdAt: new Date() },
+    { tmdbId: 4_000_002, title: 'Бета', year: 2002, createdAt: new Date() },
+    { tmdbId: 4_000_003, title: 'Gamma', titleLower: 'gamma', year: 2003, createdAt: new Date() }
+  ]);
+
+  const dry = await migration.up({ dryRun: true, logger: silent });
+  assert.equal(dry.matched, 2);
+  assert.deepEqual(dry.toCreate, [{ titleLower: 1, _id: 1 }]);
+  assert.equal(
+    (await listIndexes()).some(index => keyOf(index) === 'titleLower:1,_id:1'),
+    false,
+    'dry-run не должен создавать индекс'
+  );
+
+  const applied = await migration.up({ logger: silent });
+  assert.equal(applied.matched, 2);
+  assert.equal(applied.modified, 2);
+  assert.deepEqual(applied.created, ['titleLower_1__id_1']);
+
+  const raw = await Film.collection
+    .find({}, { projection: { title: 1, titleLower: 1 } })
+    .toArray();
+  const byTitle = Object.fromEntries(raw.map(doc => [doc.title, doc.titleLower]));
+  assert.equal(byTitle.Alpha, 'alpha');
+  assert.equal(byTitle['Бета'], 'бета');
+  assert.equal(byTitle.Gamma, 'gamma');
+
+  const keys = new Set((await listIndexes()).map(keyOf));
+  assert.ok(keys.has('titleLower:1,_id:1'));
+
+  const again = await migration.up({ logger: silent });
+  assert.equal(again.matched, 0);
+  assert.deepEqual(again.toCreate, []);
+  assert.deepEqual(again.created, []);
+});
+
+// 007: partial-индекс должен индексировать только true. Если миграция создаст
+// обычный индекс, тест на partialFilterExpression поймает расхождение со схемой.
+test('007 создаёт partial-индекс hideFromFeed и totalPoints; повторный apply — no-op', async () => {
+  const migration = require('../migrations/007-user-read-indexes');
+
+  const dry = await migration.up({ dryRun: true, logger: silent });
+  assert.equal(dry.toCreate.length, 2);
+  assert.deepEqual(await listIndexes(User), [], 'dry-run не должен создавать индексы');
+
+  const applied = await migration.up({ logger: silent });
+  assert.deepEqual(
+    applied.created.slice().sort(),
+    ['privacy.hideFromFeed_1', 'totalPoints_-1']
+  );
+
+  const indexes = await listIndexes(User);
+  const feed = indexes.find(index => keyOf(index) === 'privacy.hideFromFeed:1');
+  assert.deepEqual(feed.partialFilterExpression, { 'privacy.hideFromFeed': true });
+  assert.ok(indexes.some(index => keyOf(index) === 'totalPoints:-1'));
+
+  const again = await migration.up({ logger: silent });
+  assert.deepEqual(again.toCreate, []);
+  assert.deepEqual(again.created, []);
 });

@@ -411,7 +411,8 @@ router.get('/', asyncHandler(async (req, res, next) => {
     : ['0', 'without', 'unrated'].includes(ratedParam) ? 'unrated' : null;
 
   const match = {};
-  if (q) match.title = { $regex: escapeRegex(q), $options: 'i' };
+  // Префикс по titleLower: только такой regex планировщик покрывает индексом.
+  if (q) match.titleLower = { $regex: `^${escapeRegex(q.toLowerCase())}` };
   if (genre) match.genres = genre;
   if (Number.isFinite(yearFrom) || Number.isFinite(yearTo)) {
     match.year = {};
@@ -425,38 +426,53 @@ router.get('/', asyncHandler(async (req, res, next) => {
 
   // DECISION: C1/read — сортировка стоит ДО $facet: $sort внутри $facet
   // планировщик не покрывает индексом.
-  // DECISION: C1/thin-sort — $project стоит перед $sort: в blocking sort
-  // приходят только поля карточки и статистика, без description/actors и
-  // будущих credits/media. Плата за это — индексная сортировка больше не
-  // используется ни для stats.*, ни для {createdAt:-1} (sort=new): $project
-  // между $match и $sort снимает покрытие индекса. Размен осознанный — на
-  // объёме важнее не держать полные документы в лимите 100 МБ. Чтобы
-  // превышение лимита сбрасывалось на диск, а не отдавало 500, aggregate
-  // выполняется с allowDiskUse. Неоценённые (нет stats или votesCount = 0)
-  // остаются в конце/null — это контракт B2/6A, денормализация его не меняет.
+  // DECISION: C1/thin-sort — для stats.*/createdAt $project стоит перед $sort:
+  // в blocking sort приходят только поля карточки и статистика, без
+  // description/actors и будущих credits/media. Плата за это — индексная
+  // сортировка для этих осей не используется: $project между $match и $sort
+  // снимает покрытие индекса. Размен осознанный — на объёме важнее не держать
+  // полные документы в лимите 100 МБ. Чтобы превышение лимита сбрасывалось на
+  // диск, а не отдавало 500, aggregate выполняется с allowDiskUse.
+  // DECISION: sort=title — обратный порядок: $sort идёт сразу после $match,
+  // чтобы {titleLower:1,_id:1} обслуживал и префиксный поиск, и порядок.
+  // Тонкая проекция стоит уже после сортировки и индексу не мешает.
   const pipeline = [{ $match: match }];
   if (rated === 'rated') pipeline.push({ $match: { 'stats.votesCount': { $gt: 0 } } });
   // $in [0, null] — фильмы, созданные до появления stats, тоже «без оценок».
   if (rated === 'unrated') pipeline.push({ $match: { 'stats.votesCount': { $in: [0, null] } } });
 
-  pipeline.push(
-    { $project: thinSortProjection(sortField, 'catalog') },
-    isNew
+  const sortStage = isTitle
+    ? { $sort: { titleLower: 1, _id: 1 } }
+    : isNew
       ? { $sort: { createdAt: -1, _id: -1 } }
-      : isTitle
-        ? { $sort: { title: 1, _id: 1 } }
-        : { $sort: { [`stats.${sortField}`]: -1, 'stats.votesCount': -1, _id: 1 } },
-    {
-      $facet: {
-        films: [
-          { $skip: (page - 1) * limit },
-          { $limit: limit },
-          { $project: FILM_CARD_PROJECTION }
-        ],
-        total: [{ $count: 'total' }]
-      }
+      // Неоценённые (нет stats или votesCount = 0) остаются в конце/null —
+      // это контракт B2/6A, денормализация его не меняет.
+      : { $sort: { [`stats.${sortField}`]: -1, 'stats.votesCount': -1, _id: 1 } };
+
+  const facetStage = {
+    $facet: {
+      films: [
+        { $skip: (page - 1) * limit },
+        { $limit: limit },
+        { $project: FILM_CARD_PROJECTION }
+      ],
+      total: [{ $count: 'total' }]
     }
-  );
+  };
+
+  if (isTitle) {
+    pipeline.push(
+      sortStage,
+      { $project: thinSortProjection(sortField, 'catalog') },
+      facetStage
+    );
+  } else {
+    pipeline.push(
+      { $project: thinSortProjection(sortField, 'catalog') },
+      sortStage,
+      facetStage
+    );
+  }
 
   const [result = {}] = await Film.aggregate(pipeline).option({ allowDiskUse: true });
   const films = result.films || [];

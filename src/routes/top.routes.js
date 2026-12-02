@@ -19,9 +19,12 @@ router.get('/users', asyncHandler(async (req, res, next) => {
     };
     const total = await User.countDocuments(visibleFilter);
 
+    // DECISION: $sort сразу после $match, чтобы индекс {totalPoints:-1}
+    // обслуживал порядок и $skip/$limit читали только страницу. $project
+    // {password:0} стоял между ними и снимал покрытие индекса; финальный
+    // белый список и так не отдаёт password.
     const users = await User.aggregate([
       { $match: visibleFilter },
-      { $project: { password: 0 } },
       { $sort: { totalPoints: -1 } },
       { $skip: (page - 1) * limit },
       { $limit: limit },

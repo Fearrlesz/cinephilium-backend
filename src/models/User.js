@@ -93,5 +93,14 @@ const userSchema = new mongoose.Schema({
 
 userSchema.index({ registeredIp: 1, registeredAt: -1 });
 userSchema.index({ flagged: 1 });
+// DECISION: partial-индекс под GET /api/events. Запрос выбирает только
+// скрытых авторов, поэтому индексируем true, а не всех пользователей.
+userSchema.index(
+  { 'privacy.hideFromFeed': 1 },
+  { partialFilterExpression: { 'privacy.hideFromFeed': true } }
+);
+// DECISION: топ пользователей сортирует по totalPoints. Индекс снимает
+// blocking sort, чтобы $skip/$limit читали только нужную страницу.
+userSchema.index({ totalPoints: -1 });
 
 module.exports = mongoose.model('User', userSchema);

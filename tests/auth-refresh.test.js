@@ -186,7 +186,7 @@ test('6. logout-all removes all sessions for the authenticated user', async () =
   const token = signAccessToken(userId);
   let removedUserId;
   await withOverrides([
-    [User, 'findById', async () => ({ _id: userId, isAdmin: false })],
+    [User, 'findById', () => ({ select: async () => ({ _id: userId, isAdmin: false }) })],
     [Session, 'deleteMany', async query => { removedUserId = query.userId; return { deletedCount: 2 }; }]
   ], async () => {
     const response = await request('auth/logout-all', { token });

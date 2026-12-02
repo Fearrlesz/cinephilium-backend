@@ -572,7 +572,7 @@ test('каталог с genre/q + sort=technical: те же поля и поря
     title: 'Alpha Beta', year: 2005, genres: ['Comedy'], posterPath: '/beta.jpg'
   });
   const gammaDrama = await createFilm({
-    title: 'Gamma Drama', year: 2010, genres: ['Drama'], posterPath: '/gamma.jpg'
+    title: 'Alpha Gamma', year: 2010, genres: ['Drama'], posterPath: '/gamma.jpg'
   });
 
   await createFullRating({ userId: user._id, filmId: alphaDrama._id, technicalScore: 80, combinedScore: 70 });
@@ -580,15 +580,15 @@ test('каталог с genre/q + sort=technical: те же поля и поря
   await createFullRating({ userId: user._id, filmId: gammaDrama._id, technicalScore: 90, combinedScore: 80 });
 
   // genre и q применяются вместе; порядок — по техническому среднему.
-  const { status, data } = await get('/api/films?genre=Drama&q=drama&sort=technical&limit=10');
+  const { status, data } = await get('/api/films?genre=Drama&q=alpha&sort=technical&limit=10');
   assert.equal(status, 200);
-  assert.deepEqual(data.films.map(film => film.title), ['Gamma Drama', 'Alpha Drama']);
+  assert.deepEqual(data.films.map(film => film.title), ['Alpha Gamma', 'Alpha Drama']);
   assert.deepEqual(data.pagination, { page: 1, limit: 10, total: 2, pages: 1 });
   assert.equal(data.sort, 'averageTechnical');
 
   const [first] = data.films;
   assert.deepEqual(Object.keys(first), CARD_KEYS);
-  assert.equal(first.title, 'Gamma Drama');
+  assert.equal(first.title, 'Alpha Gamma');
   assert.equal(first.year, 2010);
   assert.deepEqual(first.genres, ['Drama']);
   assert.equal(first.averageTechnical, 90);

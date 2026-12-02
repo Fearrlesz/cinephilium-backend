@@ -171,7 +171,7 @@ test('auth-required routes reject requests without a token', async () => {
 
 test('admin routes reject authenticated non-admin users', async () => {
   const originalFindById = User.findById;
-  User.findById = async () => ({ _id: 'regular-user', isAdmin: false });
+  User.findById = () => ({ select: async () => ({ _id: 'regular-user', isAdmin: false }) });
   try {
     const token = signAccessToken('regular-user');
     const response = await fetch(`${baseUrl}/api/admin/pending/comments`, {
