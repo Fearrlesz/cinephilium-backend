@@ -6,10 +6,12 @@
 // (DECISION 2A), а не результат. Поэтому эти два средних считаются только по
 // completeness: 'full'. Иначе vibe-нули тянут их вниз — баг, который чинит B2.
 //
-// Одна и та же цепочка стадий используется страницей фильма, каталогом и топом,
-// чтобы средние не разъезжались между эндпоинтами.
+// Средние и счётчики хранятся на Film.stats (C1) и пересчитываются при записи
+// оценки. Каталог, топ и страница фильма читают одни и те же поля — поэтому
+// числа не разъезжаются между эндпоинтами.
 
 const { roundTenth } = require('../config/scoring');
+const { buildProjection, pickFields, FILM_STAT_FIELDS } = require('./filmFields');
 
 // Оси сортировки: параметр запроса → поле ответа.
 const SORT_AXES = {
@@ -22,161 +24,91 @@ function sortFieldFor(sort) {
   return SORT_AXES[sort] || SORT_AXES.technical;
 }
 
-// Оценки фильма, участвующие в агрегатах.
-// weight: { $ne: 0 } — анти-накрутка: помеченные оценки не входят ни в одно
-// среднее и ни в один счётчик. Фильтр не убирать.
-// completeness нормализуется через $ifNull: миграция P1 проставила поле, но
-// восстановление из старого бэкапа не должно превращать полные оценки в vibe.
-const RATINGS_LOOKUP = {
-  $lookup: {
-    from: 'ratings',
-    let: { filmId: '$_id' },
-    pipeline: [
-      { $match: { $expr: { $eq: ['$filmId', '$$filmId'] }, weight: { $ne: 0 } } },
-      {
-        $project: {
-          technicalScore: 1,
-          combinedScore: 1,
-          vibe: 1,
-          completeness: { $ifNull: ['$completeness', 'full'] }
-        }
-      }
-    ],
-    as: 'ratings'
-  }
-};
+// DECISION: C1/read — статистика больше не считается на чтении. Раньше здесь
+// был $lookup всех ratings фильма (weight != 0), и каталог/топ платили за каждую
+// оценку каждого фильма в выборке. Теперь Film.stats пересчитывается при записи
+// оценки (src/utils/filmStats.js), а чтение только проецирует готовые поля.
+// Фильтр weight != 0 живёт в пересчёте: дублировать его здесь нельзя — иначе
+// легко получить расхождение между stats и ответом.
 
-const FULL_RATINGS = {
-  $filter: {
-    input: '$ratings',
-    as: 'rating',
-    cond: { $eq: ['$$rating.completeness', 'full'] }
-  }
-};
+// Белые списки полей живут в src/utils/filmFields.js — единственном месте, куда
+// добавляется новое поле фильма. Здесь только готовые Mongo-проекции.
+//
+// DECISION: B2/4A — votesCount означает «сколько людей оценили фильм», то есть
+// vibe + full; разделение живёт в vibesCount и fullCount. Это считается в
+// filmStats.computeFilmStats, buildProjection только проецирует stats.*.
+//
+// createdAt в card-проекции нужен исключительно сортировке sort=new: наружу он
+// не выходит, потому что shapeFilmAggregates собирает ответ через pickFields.
+const FILM_CARD_PROJECTION = buildProjection('card');
+const FILM_DETAIL_PROJECTION = buildProjection('detail');
 
-const VIBE_RATINGS = {
-  $filter: {
-    input: '$ratings',
-    as: 'rating',
-    cond: { $eq: ['$$rating.completeness', 'vibe'] }
-  }
-};
-
-// Белый список полей карточки фильма. Списки и топы не отдают документ
-// целиком: `createdBy` — служебная ссылка, а у B-FILM появятся credits/медиа,
-// которые нужны только странице фильма. Всё, чего нет в этом списке, в списки
-// не попадает — ни из Mongo, ни из shapeFilmAggregates.
-const FILM_CARD_FIELDS = Object.freeze([
-  '_id',
-  'tmdbId',
-  'title',
-  'year',
-  'posterPath',
-  'poster',      // legacy-поле, его читает старый фронтенд
-  'genres',
-  'likesCount'
-]);
-
-// Белый список страницы фильма. Отличие от карточки — текстовые и справочные
-// поля, которые нужны только ей. createdBy сюда сознательно не входит: это
-// служебная ссылка на автора импорта, фронтенд её не читает (ему нужен только
-// _id). B-FILM: enrichment/media/studios появятся позже — добавлять их сюда
-// осознанно, иначе они снова начнут утекать из документа целиком.
-const FILM_DETAIL_FIELDS = Object.freeze([
-  '_id',
-  'tmdbId',
-  'title',
-  'year',
-  'posterPath',
-  'poster',      // legacy-поле, его читает старый фронтенд
-  'description',
-  'genres',
-  'director',
-  'actors',
-  'trailer',
-  'likesCount',
-  'createdAt'
-  // B-FILM: enrichment, media, studios — зарезервировано, в схеме пока нет.
-]);
-
-const FILM_STAT_FIELDS = Object.freeze([
-  'averageTechnical',
-  'averageVibe',
-  'averageCombined',
-  'votesCount',
-  'vibesCount',
-  'fullCount'
-]);
-
-// createdAt нужен только сортировке sort=new и наружу не выходит:
-// shapeFilmAggregates собирает ответ по FILM_CARD_FIELDS.
-const FILM_CARD_PROJECTION = Object.fromEntries([
-  ...FILM_CARD_FIELDS.map(field => [field, 1]),
-  ...FILM_STAT_FIELDS.map(field => [field, 1]),
-  ['createdAt', 1]
-]);
-
-const FILM_STATS_STAGES = [
-  RATINGS_LOOKUP,
-  {
-    $addFields: {
-      // Вайб — по всем оценкам: его ставят и те, кто прошёл 15 критериев.
-      averageVibe: { $avg: '$ratings.vibe' },
-      // Технический и комбинированный — только по полным. $avg по пустому
-      // массиву даёт null, а не ноль: это «числа нет», а не «ноль баллов».
-      averageTechnical: {
-        $avg: { $map: { input: FULL_RATINGS, as: 'rating', in: '$$rating.technicalScore' } }
-      },
-      averageCombined: {
-        $avg: { $map: { input: FULL_RATINGS, as: 'rating', in: '$$rating.combinedScore' } }
-      },
-      // DECISION: B2/4A — votesCount означает «сколько людей оценили фильм»,
-      // то есть vibe + full. Разделение живёт в vibesCount и fullCount, иначе
-      // подпись «N оценок» врала бы про фильм, у которого есть только вайб.
-      votesCount: { $size: '$ratings' },
-      vibesCount: { $size: VIBE_RATINGS },
-      fullCount: { $size: FULL_RATINGS }
-    }
-  },
-  { $project: { ratings: 0 } }
-];
-
-// Версия стадий для списков: после агрегатов оставляем только карточку.
-// Так из Mongo не приезжают description/actors/trailer/createdBy и будущие
-// credits/медиа B-FILM. Страница фильма использует FILM_STATS_STAGES и
-// получает документ целиком.
+// Стадии карточки: из сырого документа фильма получить ровно поля карточки.
+// Раньше здесь были $lookup + $addFields; теперь достаточно проекции.
 const FILM_CARD_STAGES = [
-  ...FILM_STATS_STAGES,
   { $project: FILM_CARD_PROJECTION }
 ];
 
+// Поля карточки, которые проецируются как есть (значение 1), без переименования.
+// Берём их из FILM_CARD_PROJECTION, а не из FILM_CARD_FIELDS: если в проекцию
+// карточки добавят поле, оно автоматически попадёт и в тонкую проекцию.
+const FILM_CARD_INCLUSIONS = Object.freeze(
+  Object.fromEntries(
+    Object.entries(FILM_CARD_PROJECTION).filter(([, value]) => value === 1)
+  )
+);
+
+/**
+ * Тонкая проекция для стадии $sort (DECISION: C1/thin-sort).
+ *
+ * Blocking sort держит в памяти входные документы целиком: пока в каталог и
+ * топ приезжал весь документ фильма, $sort тянул description/actors, а после
+ * B-FILM потянет ещё credits[] и media[]. На объёме это упирается в лимит
+ * 100 МБ и отдаёт 500. Поэтому $sort ставится ПОСЛЕ проекции.
+ *
+ * В проекцию входят поля карточки и статистика — то есть ровно то, что нужно
+ * ответу. Это важнее буквального «только ключи сортировки и _id»: следующий
+ * $project после $facet собирает карточку из этих же документов, и если
+ * выкинуть year/genres/posterPath, они не вернутся — контракт ответа
+ * сломается. Тяжёлых полей (description/actors/credits/media) здесь нет —
+ * ради этого проекция и нужна.
+ *
+ * mode:
+ *   'catalog' — нужен createdAt для sort=new;
+ *   'top'     — сортировка только по stats.*, createdAt не нужен.
+ */
+function thinSortProjection(sortField, mode = 'catalog') {
+  const projection = { ...FILM_CARD_INCLUSIONS };
+  if (mode === 'top') delete projection.createdAt;
+
+  // Карточке нужны все поля статистики, а не только ось сортировки: ответ
+  // отдаёт averageVibe/averageCombined/vibesCount/fullCount.
+  for (const field of FILM_STAT_FIELDS) {
+    projection[`stats.${field}`] = 1;
+  }
+
+  // Ось сортировки обязана быть в проекции, даже если её добавят в SORT_AXES
+  // раньше, чем в FILM_STAT_FIELDS: иначе $sort молча сравнивает null.
+  projection[`stats.${sortField}`] = 1;
+
+  return projection;
+}
+
 /**
  * Фильтр участника оси: в топ попадает только тот, у кого есть число по ней.
- * null > 0 в агрегации не проходит, поэтому одна проверка закрывает и «нет
- * оценок вообще», и «нет полных оценок» (DECISION B2/6A).
+ * В stats отсутствие числа — null, поэтому $gt: 0 закрывает и «нет оценок
+ * вообще», и «нет полных оценок» (DECISION B2/6A).
  */
+function participantFilter(sortField) {
+  return { [`stats.${sortField}`]: { $gt: 0 } };
+}
+
 function participantMatch(sortField) {
-  return { $match: { $expr: { $gt: [`$${sortField}`, 0] } } };
+  return { $match: participantFilter(sortField) };
 }
 
 function roundNullable(value) {
   return value === null || value === undefined ? null : roundTenth(value);
-}
-
-// Собирает только поля карточки. own-property проверка важна для mongoose-
-// документов: отсутствующее поле не должно появиться в ответе со значением
-// undefined (JSON его всё равно выбросит, но ключ успеет попасть в Object.keys).
-function pickCardFields(film) {
-  const source = typeof film?.toObject === 'function' ? film.toObject() : film;
-  if (!source) return {};
-
-  const card = {};
-  for (const field of FILM_CARD_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(source, field)) {
-      card[field] = source[field];
-    }
-  }
-  return card;
 }
 
 /**
@@ -191,7 +123,7 @@ function shapeFilmAggregates(film) {
   // Никакого ...film: документ может содержать служебные и тяжёлые поля,
   // которые списку не нужны. Белый список — единственный источник полей.
   return {
-    ...pickCardFields(film),
+    ...pickFields(film, 'card'),
     averageTechnical,
     // DECISION: B2/1A — легаси-поле averageRating остаётся алиасом среднего
     // технического, которым оно и было. Удаление — вместе с F1, когда новый
@@ -206,22 +138,6 @@ function shapeFilmAggregates(film) {
   };
 }
 
-// Собирает только поля страницы. Та же own-property проверка, что в
-// pickCardFields: отсутствующее в документе поле не должно появляться ключом
-// со значением undefined.
-function pickDetailFields(film) {
-  const source = typeof film?.toObject === 'function' ? film.toObject() : film;
-  if (!source) return {};
-
-  const detail = {};
-  for (const field of FILM_DETAIL_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(source, field)) {
-      detail[field] = source[field];
-    }
-  }
-  return detail;
-}
-
 /**
  * Форма страницы фильма. Отличие от списков ровно одно: отсутствующее среднее
  * здесь 0, а не null — «ноль как маркер» это уже язык B1 (DECISION 2A), и фронт
@@ -229,8 +145,8 @@ function pickDetailFields(film) {
  *
  * DECISION: страница больше не спредит документ целиком. Раньше ...film отдавал
  * createdBy и всё, что появится в схеме; теперь ответ собирается по
- * FILM_DETAIL_FIELDS, как карточка. Новое поле не утечёт само — его нужно
- * добавить в список.
+ * FILM_FIELDS.detail (src/utils/filmFields.js), как карточка. Новое поле не
+ * утечёт само — его нужно добавить в декларацию.
  */
 function shapeFilmDetail(film) {
   const averageTechnical = roundNullable(film.averageTechnical) ?? 0;
@@ -238,7 +154,7 @@ function shapeFilmDetail(film) {
   const averageCombined = roundNullable(film.averageCombined) ?? 0;
 
   return {
-    ...pickDetailFields(film),
+    ...pickFields(film, 'detail'),
     averageTechnical,
     averageRating: averageTechnical,
     averageVibe,
@@ -252,10 +168,11 @@ function shapeFilmDetail(film) {
 module.exports = {
   SORT_AXES,
   sortFieldFor,
-  FILM_CARD_FIELDS,
-  FILM_DETAIL_FIELDS,
-  FILM_STATS_STAGES,
+  FILM_CARD_PROJECTION,
+  FILM_DETAIL_PROJECTION,
   FILM_CARD_STAGES,
+  thinSortProjection,
+  participantFilter,
   participantMatch,
   shapeFilmAggregates,
   shapeFilmDetail

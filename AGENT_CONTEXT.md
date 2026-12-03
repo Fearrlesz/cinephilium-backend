@@ -116,7 +116,8 @@
    - `GET /api/users/:id/likes` гейтится `canViewProfile` → 404; `/me/likes` — нет.
    - `likeLimiter`: 200/час на IP; событие не создаётся; достижения не затрагиваются.
    - `flag-sybil-accounts.js` теперь трогает 4 места и **пересчитывает** `likesCount`
-     затронутых фильмов (не инкремент) — идемпотентно.
+     затронутых фильмов (не инкремент) — идемпотентно. Stats пересчитывается явным
+     bulk-проходом (B3/sybil-batching, см. п. 19).
    - Миграции `add-film-likes-fields` и `reconcile-film-likes` — до деплоя.
 11. **B8 — полиморфные комментарии (фильм | рецензия) — реализован в этой ветке.**
    - `Comment.targetType` (`film`/`review`) + `targetId`; `filmId` остаётся legacy-полем
@@ -161,7 +162,7 @@
     - `GET /api/films/facets` → `{ genres: [{value,count}], years: {min,max} }`;
       объявлен **до** `/:id`, иначе `facets` перехватывается как id.
     - Регулярка экранируется через `escapeRegex`; фильтр по рейтингу —
-      `votesCount > 0` / `= 0` после `FILM_STATS_STAGES`.
+      `stats.votesCount > 0` / `= 0` (C1/stats, п. 18).
     - Тесты: `tests/catalog-filters.test.js` — 6/6.
 
 14. **6.0.2 — отмена вайба — реализована в этой ветке.**
@@ -219,6 +220,70 @@
       (dry-run; `--apply` чистит дубли и вычитает лишние баллы).
     - Тесты: `tests/concurrency.test.js` — 14/14 на `mongodb-memory-server`,
       `Promise.all` по 5 параллельных запросов на каждый сценарий.
+
+18. **C1/stats — денормализация статистики фильма — реализована в этой ветке.**
+    - `Film.stats` (`filmStatsSchema`, `defaultStats()`): средние
+      `averageTechnical`/`averageCombined`/`averageVibe`, счётчики
+      `votesCount`/`vibesCount`/`fullCount`, `updatedAt` и `revision`;
+      индексы `stats.averageTechnical`+`stats.votesCount`,
+      `stats.averageCombined`+`stats.votesCount` и
+      `stats.averageVibe`+`stats.votesCount` (по убыванию). `revision` —
+      `select: false`, для CAS.
+    - `src/utils/filmStats.js`: `computeFilmStats` (агрегация `Rating` с
+      `weight > 0`; техническое/комбинированное — только по `full`),
+      `recomputeFilmStats` (revision-CAS), `recomputeFilmStatsFor` (батч),
+      `reconcileFilmStats` (dry-run/apply, revision-CAS, прогресс каждые 1000
+      фильмов, счётчики films/mismatched/fixed).
+    - Хуки `Rating`: post `save`/`findOneAndUpdate`/`findOneAndDelete`/`insertMany`;
+      pre/post query-middleware для `updateOne`/`updateMany`/`deleteOne`/
+      `deleteMany` — filmId собирается `distinct('filmId', filter)`, ошибки
+      пересчёта только логируются и не валят запись.
+    - `src/utils/filmAggregates.js`: вместо `RATINGS_LOOKUP`, `FULL_RATINGS`,
+      `VIBE_RATINGS`, `FILM_STATS_STAGES` — `FILM_CARD_PROJECTION`,
+      `FILM_DETAIL_PROJECTION`, `FILM_CARD_STAGES` и `participantFilter(sortField)`
+      (`{ 'stats.<field>': { $gt: 0 } }`).
+    - `films.routes.js`: `/top`, `/:id` и каталог читают `stats.*`; `rated`
+      фильтруется по `stats.votesCount`, сортировка — по `stats.*` до `$facet`;
+      `total`/`vibeTotal` — `countDocuments`, без `$lookup`.
+    - Миграция `002-film-stats` — **только индексы** (dry-run: `diffIndexes` +
+      reconcile в режиме отчёта; apply: `diffIndexes()` в лог + `syncIndexes()`,
+      без материализации stats). Материализация — отдельная команда
+      `npm run reconcile:film-stats` (`--dry-run`), после миграции и по cron.
+    - Тесты: `tests/film-stats.test.js` — 10/10 (create/update/delete/reconcile,
+      дрейф на 3 фильмах, прогресс, гонка с параллельным recompute,
+      detail/каталог/топ/unrated, bulk + skip-хук), `tests/film-aggregates.test.js` — 14/14,
+      `tests/film-indexes-migration.test.js` — 6/6 (ожидает
+      `['001-film-indexes','002-film-stats']`; apply не трогает stats, dry-run
+      показывает отчёт reconcile).
+ 19. **B3/sybil-batching — явный батч-пересчёт stats в анти-накрутке — эта ветка.**
+    - `flagSybilAccounts`: `Rating.distinct('filmId', filter)` **до** апдейта,
+      затем `Rating.updateMany(..., { [SKIP_FILM_STATS_HOOKS]: true })`, затем
+      `recomputeFilmStatsBulk` пачками по 500. `FilmLike` — так же для `likesCount`.
+    - `unflagAll`: страницы distinct filmId через агрегацию с курсором `$gt`
+      (`filmIdPages`), на страницу — `updateMany` со skip-хуком и bulk stats.
+      Каталог целиком в памяти не держится.
+    - Отчёт: `counts: { ratingsUpdated, filmsRecomputed, failed }`; `--dry-run`
+      показывает `planned` до изменений; `--progress-every=N` — размер страницы
+      и частота прогресса. `reconcile-film-likes.js` читает `Film` курсором.
+    - `Rating` pre/post хуки понимают `SKIP_FILM_STATS_HOOKS`; по умолчанию
+      поведение прежнее (тест «300 фильмов — одна агрегация» остаётся зелёным).
+ 20. **B4/reconcile-cas — сверка stats вне миграции — эта ветка.**
+    - `reconcileFilmStats` читает `stats.revision` вместе с документом (сырая
+      коллекция: `revision` — `select: false`), пересчитывает и пишет под
+      `{ _id, ...revisionCasFilter(revision) }` с `$inc: { 'stats.revision': 1 }`.
+      Проигранный CAS не ошибка: конкурентный `recomputeFilmStats` уже записал
+      более новый снимок, поэтому `fixed` не растёт.
+    - Расхождение — только фактическое несовпадение `sameStats`; `fixed` — только
+      при `modifiedCount > 0`. Прогресс (`progressEvery`, по умолчанию 1000)
+      печатает films / расхождений / исправлено.
+    - Миграция `002-film-stats` больше не материализует stats: на 50k фильмов это
+      десятки минут в деплое. Её dry-run оставляет отчёт reconcile (ничего не
+      пишет), apply — только индексы. Материализация:
+      `npm run reconcile:film-stats -- --dry-run` → `npm run reconcile:film-stats`.
+    - Тесты: `tests/film-stats.test.js` — 10/10 (включая гонку: параллельный
+      recompute во время reconcile не затирается), `tests/film-indexes-migration.test.js`
+      — 6/6 (apply 002 не трогает испорченный stats; dry-run показывает
+      `mismatched=1`, `fixed=0`).
 
 > Важно: миграция уже прошла. Не запускай её на проде «на всякий случай». Для проверки
 > достаточно `countDocuments` из §7.
@@ -634,7 +699,10 @@ mongosh "$MONGODB_URI" --quiet --eval 'db.users.countDocuments({ "counters.vibes
   записи дневника, включая `weight: 0`. Это намеренно (DECISION B5/6), а не забытый фильтр.
 - Списки `/films/:id/ratings` и `/films/:id/users` тоже фильтруют `weight: 0`.
 - `/api/top/users` исключает `flagged: true`.
-- Детектор: `scripts/flag-sybil-accounts.js`.
+- Детектор: `scripts/flag-sybil-accounts.js`. Он пересчитывает stats **явно и
+  батчем** (`counts.filmsRecomputed`), не через хуки `Rating`; `--dry-run`
+  показывает `planned` до изменений, `--progress-every` печатает прогресс.
+  `unflagAll` идёт страницами по filmId, а не собирает весь каталог в память.
 - Рецензии/комментарии: `pending`; публично — `approved`; автор видит свой pending
   в карточке фильма, админ — всё.
 
@@ -847,8 +915,8 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 | `scripts/add-event-userid.js` | B-PRIVACY: `Event.userId` по нику; >1 несматченных — стоп |
 | `scripts/add-watchlist-counters.js` | B6: `counters.watchlist` по факту |
 | `scripts/add-film-likes-fields.js` | B7: `Film.likesCount` + `counters.filmLikes` |
-| `scripts/reconcile-film-likes.js` | B7: сверка `Film.likesCount` с `FilmLike` (weight > 0) |
-| `scripts/flag-sybil-accounts.js` | помечает фермы: `trustWeight`, `Rating.weight`, `FilmLike.weight` + пересчёт `likesCount` |
+| `scripts/reconcile-film-likes.js` | B7: сверка `Film.likesCount` с `FilmLike` (weight > 0); B3: чтение курсором + прогресс |
+| `scripts/flag-sybil-accounts.js` | помечает фермы: `trustWeight`, `Rating.weight`, `FilmLike.weight` + пересчёт `likesCount`; B3: filmId до апдейта, skip-хук, bulk stats, dry-run/planned, пагинация unflag |
 | `scripts/migrate-comment-target.js` | B8: `targetType: 'film'` + `targetId = filmId` у старых комментариев |
 | `tests/vibe-rating.test.js` | 17 тестов B1 |
 | `tests/film-aggregates.test.js` | 14 тестов B2 (in-memory MongoDB) |
@@ -857,7 +925,7 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 | `tests/watch-diary.test.js` | 23 теста B5 (in-memory MongoDB) |
 | `tests/privacy.test.js` | 25 тестов B-PRIVACY (in-memory MongoDB) |
 | `tests/watchlist.test.js` | 17 тестов B6 (in-memory MongoDB) |
-| `tests/film-likes.test.js` | 19 тестов B7 (in-memory MongoDB) |
+| `tests/film-likes.test.js` | 21 тест B7 (in-memory MongoDB), включая B3 dry-run/пагинацию |
 | `tests/comment-targets.test.js` | 23 теста B8 (in-memory MongoDB) |
 | `tests/profile-tabs.test.js` | 22 теста B9 (in-memory MongoDB) |
 | `tests/counters.test.js` | `vibes`/`watches`/`watchlist`/`filmLikes` в ожиданиях; мокает `Rating.exists` (B3) |
@@ -875,7 +943,7 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 2. `npm run test:vibe` (17/17), `npm run test:aggregates` (14/14),
    `npm run test:gating` (15/15), `npm run test:reviews` (15/15),
    `npm run test:watches` (23/23), `npm run test:privacy` (25/25),
-   `npm run test:watchlist` (17/17), `npm run test:likes` (19/19),
+   `npm run test:watchlist` (17/17), `npm run test:likes` (21/21),
    `npm run test:targets` (23/23), `npm run test:tabs` (22/22),
    `npm run test:rate-limit-ip` (15/15), `npm run test:concurrency` (14/14) —
    внешняя Mongo не нужна.

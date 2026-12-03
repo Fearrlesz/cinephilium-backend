@@ -1,5 +1,10 @@
 const mongoose = require('mongoose');
 const { BLOCK_CRITERIA } = require('../config/scoring');
+const {
+  recomputeFilmStatsFor,
+  recomputeFilmStatsBulk,
+  SKIP_FILM_STATS_HOOKS
+} = require('../utils/filmStats');
 
 const ratingSchema = new mongoose.Schema({
   userId:       { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
@@ -75,7 +80,81 @@ ratingSchema.pre('validate', function ensureFullScores() {
   }
 });
 
+// DECISION: C1/hooks — любая запись оценки обновляет денормализованную
+// статистику фильма. Хуки висят на модели, а не на роуте: оценку пишут ещё
+// апгрейд vibe→full, админские/анти-накрутка-скрипты и тесты, и каждый такой
+// путь иначе оставлял бы stats устаревшими.
+//
+// Ошибки пересчёта не валят запись оценки: stats чинится reconcile-скриптом,
+// а потеря сохранённой оценки — нет.
+ratingSchema.post('save', function refreshFilmStats(doc) {
+  return recomputeFilmStatsFor([doc.filmId]);
+});
+
+// findOneAndUpdate с includeResultMetadata в Mongoose 9 отдаёт в post-хук
+// обёртку { value, lastErrorObject, ok }, без него — сам документ.
+ratingSchema.post('findOneAndUpdate', function refreshFilmStats(result) {
+  const doc = result?.value ?? result;
+  return recomputeFilmStatsFor([doc?.filmId]);
+});
+
+ratingSchema.post('findOneAndDelete', function refreshFilmStats(result) {
+  const doc = result?.value ?? result;
+  return recomputeFilmStatsFor([doc?.filmId]);
+});
+
+// Query-middleware для массовых операций: до записи запоминаем затронутые
+// filmId (distinct по тому же фильтру), после — пересчитываем их. Так
+// Rating.updateMany/deleteMany (анти-накрутка, чистка) не оставляют stats
+// устаревшими.
+//
+// DECISION: B3/sybil-batching — скрипт анти-накрутки сам собирает filmIds и
+// пересчитывает их одним bulk-проходом, поэтому ему неявный пересчёт не нужен.
+// Опция SKIP_FILM_STATS_HOOKS отключает оба хука, чтобы одна и та же работа не
+// делалась дважды; остальные пути записи продолжают пересчитывать stats.
+function skipsStatsHooks(query) {
+  if (typeof query.getOptions !== 'function') return false;
+  return Boolean(query.getOptions()?.[SKIP_FILM_STATS_HOOKS]);
+}
+
+async function rememberFilmIds(query) {
+  try {
+    const filter = typeof query.getFilter === 'function' ? query.getFilter() : {};
+    query._statsFilmIds = await query.model.distinct('filmId', filter);
+  } catch (error) {
+    console.error('[rating-stats] не удалось определить фильмы для пересчёта:', error.message);
+    query._statsFilmIds = [];
+  }
+}
+
+function refreshRememberedFilms(query, bulk) {
+  const ids = query._statsFilmIds || [];
+  // Массовые операции затрагивают сотни фильмов: одиночный пересчёт дал бы
+  // столько же одновременных агрегаций. Bulk — одна агрегация + bulkWrite.
+  return bulk ? recomputeFilmStatsBulk(ids) : recomputeFilmStatsFor(ids);
+}
+
+for (const op of ['updateOne', 'updateMany', 'deleteOne', 'deleteMany']) {
+  const bulk = op === 'updateMany' || op === 'deleteMany';
+  ratingSchema.pre(op, { document: false, query: true }, function remember() {
+    if (skipsStatsHooks(this)) return;
+    return rememberFilmIds(this);
+  });
+  ratingSchema.post(op, { document: false, query: true }, function refresh() {
+    if (skipsStatsHooks(this)) return;
+    return refreshRememberedFilms(this, bulk);
+  });
+}
+
+ratingSchema.post('insertMany', function refreshFilmStats(docs) {
+  return recomputeFilmStatsFor((docs || []).map(doc => doc.filmId));
+});
+
 ratingSchema.index({ userId: 1, filmId: 1 }, { unique: true });
+// DECISION: составной { filmId: 1, weight: 1 } не заводим — обоснование в
+// migrations/004-comment-review-indexes.js. filmId — ведущий ключ всех выборок
+// по фильму, а weight: { $ne: 0 } фильтрует документы, а не сужает индексный
+// диапазон; на горячей по записи коллекции пятый индекс не окупается.
 ratingSchema.index({ filmId: 1 });
 ratingSchema.index({ userId: 1 });
 ratingSchema.index({ userId: 1, vibeCreatedAt: -1 });

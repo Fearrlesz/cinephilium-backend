@@ -73,11 +73,16 @@ after(async () => {
   if (dbPath) fs.rmSync(dbPath, { recursive: true, force: true });
 });
 
-test('q filters by escaped title substring', async () => {
-  const { status, data } = await get('/api/films?q=alp');
+test('q filters by escaped title prefix and ignores case', async () => {
+  const { status, data } = await get('/api/films?q=ALPHA');
   assert.equal(status, 200);
   assert.deepEqual(data.films.map(f => f.title), ['Alpha']);
   assert.equal(data.pagination.total, 1);
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(data.films[0], 'titleLower'),
+    false,
+    'служебный titleLower не должен попадать в ответ'
+  );
 });
 
 test('q escapes regex metacharacters instead of throwing', async () => {
@@ -108,6 +113,11 @@ test('sort=title and sort=new are stable and paginated', async () => {
   const title = await get('/api/films?sort=title&limit=2&page=1');
   assert.deepEqual(title.data.films.map(f => f.title), ['Alpha', 'Beta']);
   assert.equal(title.data.pagination.pages, 3);
+
+  // Вторая страница идёт по тому же {titleLower, _id}: порядок не зависит от
+  // того, что первая страница уже прочитана.
+  const titlePage2 = await get('/api/films?sort=title&limit=2&page=2');
+  assert.deepEqual(titlePage2.data.films.map(f => f.title), ['Delta', 'Epsilon']);
 
   const fresh = await get('/api/films?sort=new&limit=2&page=1');
   assert.deepEqual(fresh.data.films.map(f => f.title), ['Epsilon', 'Delta']);

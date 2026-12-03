@@ -280,7 +280,10 @@ cookie с vercel.app на onrender.com), `path: '/api/auth'`.
 | Рейтинг | `/api/top/users` исключает `flagged: true` |
 | Детектор | `scripts/flag-sybil-accounts.js`: кластеры `>= 5` аккаунтов за час с одного IP → `trustWeight = 0`, `weight = 0` |
 
-Детектор запускается вручную (cron/руками), есть `--dry-run` и `--unflag`.
+Детектор запускается вручную (cron/руками), есть `--dry-run` (в том числе для
+`--unflag`, с планом `planned` до изменений) и `--progress-every=N` для прогресса.
+Stats после пометки пересчитывается явным bulk-проходом, без неявных хуков
+`Rating.updateMany`.
 Порог консервативный, чтобы не задеть семью или офис с общим IP.
 
 Списки `/api/films/:id/ratings` и `/api/films/:id/users` тоже фильтруют `weight: 0`,
@@ -344,6 +347,21 @@ cookie с vercel.app на onrender.com), `path: '/api/auth'`.
 
 Заявка не отправляет писем: она попадает в очередь админки. Скрытое поле `website` —
 ловушка для ботов: если заполнено, сервер отвечает «успехом», но ничего не сохраняет.
+
+### Персоны и студии
+
+| Метод | Путь | Доступ | Описание |
+|---|---|---|---|
+| GET | `/api/persons/:id` | — | персона: `id`, `tmdbId`, `name`, `originalName`, `profilePath`, `department`, `filmographyCount` |
+| GET | `/api/persons/:id/films` | — | фильмография карточками (`page`, `limit` <= 100) + `pagination` |
+| GET | `/api/persons` | — | поиск по имени: `q` (<=100 символов), `limit` (1..20) → `{ items }` |
+| GET | `/api/studios/:id` | — | студия: `id`, `tmdbId`, `name`, `logoPath`, `country`, `filmsCount` |
+| GET | `/api/studios/:id/films` | — | фильмы студии карточками + `pagination` |
+
+`:id` принимает числовой `tmdbId` или 24-hex ObjectId. Данные читаются из
+денормализованных `Film.credits` / `Film.studios`, пока `Person`/`Studio` не
+заполнены (P8); `$lookup` для этого не нужен. Неизвестный id — 404 с кодом
+`PERSON_NOT_FOUND` / `STUDIO_NOT_FOUND`.
 
 ### Фильмы
 
@@ -974,6 +992,26 @@ node scripts/add-pinned-achievement.js --dry-run
 прогон безопасен и даёт нули. Миграция нужна до деплоя B9: Mongoose прочитает
 отсутствующее поле как `null` и без неё, но миграция выравнивает документы.
 
+### C1/B4 — статистика фильма (`Film.stats`)
+
+```bash
+# 1. Индексы stats.* (миграция 002). Stats она больше не материализует.
+npm run migrate -- --dry-run
+npm run migrate
+
+# 2. Материализация и сверка stats — отдельной командой, после миграции.
+npm run reconcile:film-stats -- --dry-run
+# ожидаемо: [reconcile-film-stats] dry-run: films=N, расхождений=0
+npm run reconcile:film-stats
+# ожидаемо: [reconcile-film-stats] apply: films=N, расхождений=0, исправлено=0
+```
+
+`reconcile:film-stats` идемпотентен: пишет только при фактическом расхождении и
+под revision-CAS, поэтому не затирает stats, которые в этот момент пересчитывает
+живой трафик. Прогресс печатается каждые 1000 фильмов. После миграции 002 команда
+обязательна: без неё у старых фильмов останутся `null`-средние и они не попадут
+в `rated`-фильтр каталога. На большой базе её можно повесить на cron.
+
 ---
 
 ## 12. Деплой
@@ -1034,12 +1072,16 @@ node scripts/add-event-userid.js          # B-PRIVACY: Event.userId по ник�
 node scripts/add-watchlist-counters.js    # B6: counters.watchlist по факту
 node scripts/add-film-likes-fields.js     # B7: Film.likesCount + counters.filmLikes
 node scripts/reconcile-film-likes.js      # B7: сверка публичного счётчика лайков
+npm run reconcile:film-stats -- --dry-run # C1/B4: сверка статистики фильмов
+npm run reconcile:film-stats             # C1/B4: материализация/исправление stats
 node scripts/migrate-comment-target.js    # B8: targetType/targetId у комментариев
 node scripts/add-pinned-achievement.js    # B9: pinnedAchievement=null у всех
 node scripts/backfill-anti-farm.js        # поля анти-накрутки + индексы
 node scripts/flag-sybil-accounts.js --dry-run   # найти фермы
 node scripts/flag-sybil-accounts.js             # пометить (weight=0)
+node scripts/flag-sybil-accounts.js --unflag --dry-run  # план снятия пометок
 node scripts/flag-sybil-accounts.js --unflag    # снять пометки
+node scripts/flag-sybil-accounts.js --unflag --progress-every=200  # прогресс
 node scripts/check-secrets.js                   # проверка индекса git на секреты
 node scripts/demo-registration.js               # демо-прогон регистрации (локальная база)
 ```

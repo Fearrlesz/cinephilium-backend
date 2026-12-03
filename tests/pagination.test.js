@@ -305,6 +305,32 @@ test('админ-очереди pending/comments и pending/reviews листаю
   assert.deepEqual(reviews.json.pagination, { page: 1, limit: 2, total: 3, pages: 2 });
 });
 
+// ─────────────────────────── КРАЙНИЕ ЗНАЧЕНИЯ PAGE/LIMIT ───────────────────────────
+
+test('page=0 → 1, limit>100 → 100, страница за пределами выдачи (>1000) пуста', async () => {
+  const film = await createFilm('Крайние страницы');
+  const user = await createUser();
+  await createRating(user._id, film._id);
+
+  // page=0 и limit=500 одновременно: обе границы нормализуются в 1 и 100.
+  const zero = await call(`/api/films/${film._id}/ratings?page=0&limit=500`);
+  assert.equal(zero.status, 200, zero.text);
+  assert.deepEqual(zero.json.pagination, { page: 1, limit: 100, total: 1, pages: 1 });
+  assert.equal(zero.json.ratings.length, 1);
+
+  // 1001-я страница при одной странице данных — валидный пустой ответ, а не 500.
+  const far = await call(`/api/films/${film._id}/ratings?page=1001&limit=1`);
+  assert.equal(far.status, 200, far.text);
+  assert.deepEqual(far.json.pagination, { page: 1001, limit: 1, total: 1, pages: 1 });
+  assert.deepEqual(far.json.ratings, []);
+
+  // Каталог идёт через $skip в агрегации — проверяем тот же крайний page там.
+  const catalog = await call('/api/films?page=1001&limit=100');
+  assert.equal(catalog.status, 200, catalog.text);
+  assert.deepEqual(catalog.json.pagination, { page: 1001, limit: 100, total: 1, pages: 1 });
+  assert.deepEqual(catalog.json.films, []);
+});
+
 // ─────────────────────────── CORS PREFLIGHT ───────────────────────────
 
 test('preflight к API и к /api/tmdb-image отвечает 204 и кэшируется на 10 минут', async () => {

@@ -10,6 +10,7 @@ const { after, before, test } = require('node:test');
 const assert = require('node:assert/strict');
 const User = require('../src/models/User');
 const { signAccessToken } = require('../src/utils/jwt');
+const { errorHandler } = require('../src/middleware/errorHandler');
 const app = require('../src/app');
 
 let server;
@@ -122,6 +123,45 @@ test('unexpected errors are hidden from clients and logged', async () => {
   }
 });
 
+test('E11000 пишет имя поля, но не продублированное значение', () => {
+  const originalWarn = console.warn;
+  const logged = [];
+  console.warn = (...args) => logged.push(args);
+  try {
+    const err = Object.assign(
+      new Error('E11000 duplicate key error collection: db.users index: email_1 dup key: { email: "secret@example.com" }'),
+      {
+        code: 11000,
+        keyPattern: { email: 1 },
+        keyValue: { email: 'secret@example.com' }
+      }
+    );
+    const res = {
+      headersSent: false,
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      }
+    };
+
+    errorHandler(err, { path: '/api/auth/register', method: 'POST' }, res, () => {});
+
+    const text = JSON.stringify(logged);
+    assert.ok(!text.includes('secret@example.com'), 'значение дубликата (PII) попало в лог');
+    assert.ok(text.includes('email'), 'имя поля должно остаться в логе');
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.body.error.code, 'CONFLICT');
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
 test('auth-required routes reject requests without a token', async () => {
   const response = await fetch(`${baseUrl}/api/auth/me`);
   const body = await response.json();
@@ -131,7 +171,7 @@ test('auth-required routes reject requests without a token', async () => {
 
 test('admin routes reject authenticated non-admin users', async () => {
   const originalFindById = User.findById;
-  User.findById = async () => ({ _id: 'regular-user', isAdmin: false });
+  User.findById = () => ({ select: async () => ({ _id: 'regular-user', isAdmin: false }) });
   try {
     const token = signAccessToken('regular-user');
     const response = await fetch(`${baseUrl}/api/admin/pending/comments`, {

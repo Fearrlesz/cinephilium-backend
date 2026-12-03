@@ -15,7 +15,7 @@ const mongoose = require('mongoose');
 const Film = require('../src/models/Film');
 const FilmLike = require('../src/models/FilmLike');
 
-async function reconcile({ dryRun = false, logger = console } = {}) {
+async function reconcile({ dryRun = false, logger = console, progressEvery = 500 } = {}) {
   // Один проход по лайкам: группировка по фильму, только активные (weight > 0).
   const groups = await FilmLike.aggregate([
     { $match: { weight: { $gt: 0 } } },
@@ -23,30 +23,40 @@ async function reconcile({ dryRun = false, logger = console } = {}) {
   ]);
   const expected = new Map(groups.map(group => [String(group._id), group.total]));
 
-  const films = await Film.find().select('_id likesCount').lean();
+  // Курсор, а не find().lean(): каталог бывает большим, а держать все фильмы
+  // в памяти ради сверки одного поля незачем. Прогресс — каждые N фильмов.
+  const cursor = Film.find().select('_id likesCount').lean().cursor();
+  const width = Math.max(1, Math.floor(Number(progressEvery)) || 500);
 
+  let films = 0;
   let mismatched = 0;
   let fixed = 0;
 
-  for (const film of films) {
+  for await (const film of cursor) {
+    films += 1;
     const want = expected.get(String(film._id)) || 0;
     const actual = film.likesCount || 0;
-    if (want === actual) continue;
 
-    mismatched += 1;
-    if (!dryRun) {
-      await Film.updateOne({ _id: film._id }, { $set: { likesCount: want } });
-      fixed += 1;
+    if (want !== actual) {
+      mismatched += 1;
+      if (!dryRun) {
+        await Film.updateOne({ _id: film._id }, { $set: { likesCount: want } });
+        fixed += 1;
+      }
+    }
+
+    if (logger && films % width === 0) {
+      logger.log(`[reconcile-film-likes] проверено ${films} фильмов, расхождений ${mismatched}`);
     }
   }
 
   logger.log(
     `[reconcile-film-likes] ${dryRun ? 'dry-run' : 'apply'}: ` +
-    `films=${films.length}, расхождений=${mismatched}` +
+    `films=${films}, расхождений=${mismatched}` +
     (dryRun ? '' : `, исправлено=${fixed}`)
   );
 
-  return { dryRun, films: films.length, mismatched, fixed };
+  return { dryRun, films, mismatched, fixed };
 }
 
 if (require.main === module) {

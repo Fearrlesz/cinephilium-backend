@@ -424,7 +424,7 @@ test('параллельные лайки рецензии начисляют 5 
   );
 
   const statuses = results.map(result => result.status).sort();
-  assert.deepEqual(statuses, [200, 400, 400, 400, 400]);
+  assert.deepEqual(statuses, [200, 200, 200, 200, 200], 'повторные лайки идемпотентны');
 
   const stored = await Review.findById(review._id).lean();
   assert.equal(stored.likes.length, 1);

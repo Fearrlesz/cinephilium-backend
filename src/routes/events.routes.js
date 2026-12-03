@@ -15,9 +15,11 @@ const router = express.Router();
 router.get('/', asyncHandler(async (req, res, next) => {
   const hidden = await User.find({ 'privacy.hideFromFeed': true }).select('_id').lean();
 
-  // События без userId (не прошли миграцию) остаются видимыми: скрыть их нечем,
-  // а исчезновение всей старой ленты было бы хуже. Миграция add-event-userid
-  // закрывает этот разрыв.
+  // DECISION: legacy-события без userId остаются видимыми осознанно: скрытость
+  // автора по ним определить нечем, а исчезновение всей старой ленты хуже.
+  // Это долг данных, а не код: если scripts/check-legacy-events.js показывает
+  // count > 0 на проде, записи нужно дотянуть add-event-userid.js, а не менять
+  // выдачу. Миграция add-event-userid закрывает этот разрыв.
   const filter = hidden.length > 0
     ? { userId: { $nin: hidden.map(user => user._id) } }
     : {};

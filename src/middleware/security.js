@@ -142,6 +142,48 @@ function createClientIp({ trustedProxyCidrs = configuredProxyCidrs() } = {}) {
 
 const clientIp = createClientIp();
 
+/* ── Store лимитеров ────────────────────────────────────────────────────────
+ *
+ * express-rate-limit по умолчанию считает окна в MemoryStore — Map в памяти
+ * процесса. Отсюда три ограничения, о которых нужно помнить:
+ *   1. рестарт или деплой обнуляет все окна — исчерпавший лимит сразу получает
+ *      новое ведро;
+ *   2. несколько инстансов считают независимо, и фактический лимит равен
+ *      limit × число инстансов;
+ *   3. Map растёт с числом уникальных ключей (IP/userId), пока не истечёт окно.
+ * Пока сервер работает одним процессом, MemoryStore приемлем. Внешний store
+ * (Redis/Mongo) — отдельная зависимость и отдельное решение, поэтому здесь он
+ * НЕ подключён. Когда его согласуют, достаточно заменить значение limiterStore
+ * на объект с интерфейсом express-rate-limit (init/increment/decrement/resetKey)
+ * при инициализации модуля — переписывать лимитеры не придётся, все они
+ * создаются через createLimiter().
+ *
+ * Конфиг для будущего store читается из окружения:
+ *   RATE_LIMIT_STORE     — 'memory' (по умолчанию), 'redis' или 'mongo';
+ *   RATE_LIMIT_STORE_URL — адрес store, если он не memory.
+ * Без реализации драйвера неизвестное значение не роняет старт: предупреждаем
+ * и остаёмся на памяти, иначе сервис не поднимется из-за неготовой настройки.
+ */
+const limiterStoreConfig = {
+  driver: String(process.env.RATE_LIMIT_STORE || 'memory').trim().toLowerCase() || 'memory',
+  url: String(process.env.RATE_LIMIT_STORE_URL || '').trim()
+};
+
+if (limiterStoreConfig.driver !== 'memory') {
+  console.warn(
+    `[security] RATE_LIMIT_STORE=${limiterStoreConfig.driver} не подключён: ` +
+    'внешний store требует отдельной зависимости. Лимиты работают в памяти процесса.'
+  );
+}
+
+// Единая точка подключения внешнего store: undefined — библиотека сама создаёт
+// MemoryStore. См. комментарий выше.
+const limiterStore = undefined;
+
+function createLimiter(options) {
+  return rateLimit({ ...options, store: limiterStore });
+}
+
 /* 1. Helmet */
 const helmetMiddleware = helmet({
   contentSecurityPolicy: false,
@@ -150,7 +192,7 @@ const helmetMiddleware = helmet({
 });
 
 /* 2. Общий rate limiter */
-const globalLimiter = rateLimit({
+const globalLimiter = createLimiter({
   windowMs: 60 * 1000,
   limit: 200,
   standardHeaders: 'draft-7',
@@ -163,7 +205,7 @@ const globalLimiter = rateLimit({
    В РФ image.tmdb.org недоступен, поэтому постеры идут через этот же сервер.
    Общий лимит в 200/мин они выжигают за пару экранов, поэтому у прокси свой,
    заметно более щедрый лимит (и монтируется он до globalLimiter). */
-const imageLimiter = rateLimit({
+const imageLimiter = createLimiter({
   windowMs: 60 * 1000,
   limit: 1200,
   standardHeaders: 'draft-7',
@@ -173,7 +215,7 @@ const imageLimiter = rateLimit({
 });
 
 /* 3. Жёсткий лимит для авторизации */
-const authLimiter = rateLimit({
+const authLimiter = createLimiter({
   windowMs: 15 * 60 * 1000,
   limit: 10,
   standardHeaders: 'draft-7',
@@ -184,7 +226,7 @@ const authLimiter = rateLimit({
 });
 
 /* 4. Лимит для записи */
-const writeLimiter = rateLimit({
+const writeLimiter = createLimiter({
   windowMs: 60 * 1000,
   limit: 30,
   standardHeaders: 'draft-7',
@@ -195,7 +237,7 @@ const writeLimiter = rateLimit({
 
 /* 4a. Лимит на регистрации: считает и успешные запросы,
    иначе с одного IP можно наделать сколько угодно аккаунтов. */
-const registerLimiter = rateLimit({
+const registerLimiter = createLimiter({
   windowMs: 60 * 60 * 1000,
   limit: 10,
   standardHeaders: 'draft-7',
@@ -205,7 +247,7 @@ const registerLimiter = rateLimit({
 });
 
 /* 4b. Лимит на оценки с одного IP — тормозит накрутку с одной точки. */
-const ratingLimiter = rateLimit({
+const ratingLimiter = createLimiter({
   windowMs: 60 * 60 * 1000,
   limit: 40,
   standardHeaders: 'draft-7',
@@ -215,7 +257,7 @@ const ratingLimiter = rateLimit({
 });
 
 /* 4c. Лимит на заявки «хочу доступ»: 5 в час с одного IP. */
-const contactLimiter = rateLimit({
+const contactLimiter = createLimiter({
   windowMs: 60 * 60 * 1000,
   limit: 5,
   standardHeaders: 'draft-7',
@@ -228,7 +270,7 @@ const contactLimiter = rateLimit({
    Ключ — userId, поэтому лимитер ставится ПОСЛЕ authenticate: инфраструктура
    это позволяет, переделка на IP-ключ не понадобилась. validate: false — стандартные
    проверки библиотеки рассчитаны на IP-ключ и к этому лимитеру неприменимы. */
-const watchlistLimiter = rateLimit({
+const watchlistLimiter = createLimiter({
   windowMs: 60 * 60 * 1000,
   limit: 200,
   standardHeaders: 'draft-7',
@@ -240,7 +282,7 @@ const watchlistLimiter = rateLimit({
 
 /* 4e. Лимит на сердечки: 200/час с одного IP (DECISION B7/8B), по аналогии
    с ratingLimiter. Toggle — это запись, поэтому лимит нужен такой же, как у оценок. */
-const likeLimiter = rateLimit({
+const likeLimiter = createLimiter({
   windowMs: 60 * 60 * 1000,
   limit: 200,
   standardHeaders: 'draft-7',
@@ -253,13 +295,26 @@ const likeLimiter = rateLimit({
    DECISION: поиск ходит во внешний сервис и стоит денег/квоты, поэтому у него
    отдельное ведро, а не общий 200/мин. Ключ — clientIp: лимитер ставится ДО
    authenticate, чтобы неавторизованный перебор тоже расходовал квоту. */
-const tmdbLimiter = rateLimit({
+const tmdbLimiter = createLimiter({
   windowMs: 15 * 60 * 1000,
   limit: 60,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   keyGenerator: clientIp,
   handler: rateLimitHandler('Слишком много поисков в TMDB, подождите')
+});
+
+/* 4g. Лимит на ввод секрета администратора: 5 попыток / 15 минут с одного IP.
+   DECISION: отдельное ведро от authLimiter — /admin/make не логин, но это
+   подбор секрета; 5 попыток хватает на опечатку и не даёт брутфорсить ключ.
+   Считаются все попытки, включая успешную: ключ вводят один раз. */
+const adminSecretLimiter = createLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: clientIp,
+  handler: rateLimitHandler('Слишком много попыток ввода секретного ключа. Попробуйте через 15 минут')
 });
 
 /* 5. Ограничение размера JSON-тела */
@@ -331,6 +386,7 @@ module.exports = {
   watchlistLimiter,
   likeLimiter,
   tmdbLimiter,
+  adminSecretLimiter,
   bodyLimit,
   noSqlSanitizer,
   clientIp,

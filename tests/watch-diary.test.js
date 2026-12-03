@@ -209,6 +209,49 @@ test('дата в будущем отклоняется', async () => {
   assert.equal(await Watch.countDocuments({}), 0);
 });
 
+test('граница суток: date-only сравнивается по календарю, а не по UTC-полуночи', () => {
+  const { parseWatchedAt } = require('../src/routes/watches.routes');
+  const now = new Date('2026-12-02T00:00:00Z');
+  const key = date => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+
+  const today = key(now);
+  const tomorrowDate = new Date(now);
+  tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+  const tomorrow = key(tomorrowDate);
+
+  assert.equal(parseWatchedAt(today, now).toISOString(), `${today}T00:00:00.000Z`);
+  assert.throws(
+    () => parseWatchedAt(tomorrow, now),
+    error => error.code === 'VALIDATION_ERROR',
+    'date-only «завтра» не должно проходить в часовом поясе, где UTC-полночь ещё сегодня'
+  );
+});
+
+test('граница суток через API: date-only «сегодня» принимается, «послезавтра» — нет', async () => {
+  const user = await createUser();
+  const film = await createFilm('Граница суток');
+  const token = signAccessToken(user._id);
+  const key = date => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+
+  const today = key(new Date());
+  const accepted = await call('/api/watches', {
+    method: 'POST', token,
+    body: { filmId: String(film._id), watchedAt: today }
+  });
+  assert.equal(accepted.status, 201, accepted.text);
+  assert.equal(new Date(accepted.json.watchedAt).toISOString(), `${today}T00:00:00.000Z`);
+
+  const later = new Date();
+  later.setDate(later.getDate() + 2);
+  const rejected = await call('/api/watches', {
+    method: 'POST', token,
+    body: { filmId: String(film._id), watchedAt: key(later) }
+  });
+  assert.equal(rejected.status, 400);
+  assert.equal(rejected.json.error.code, 'VALIDATION_ERROR');
+  assert.equal(await Watch.countDocuments({}), 1, 'отклонённая дата не должна создавать запись');
+});
+
 test('некорректная дата отклоняется', async () => {
   const user = await createUser();
   const film = await createFilm('Мусор');

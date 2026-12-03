@@ -2,6 +2,219 @@
 
 **Дата и время среза: 03.11.2026 (Europe/Moscow, UTC+03:00)**
 
+## P4 — чтение персон и студий без отдельных коллекций
+
+**Дата: 29.11.2026.**
+
+### Смысл
+
+Фронтенду B-FILM нужны страницы `/person/:id` и `/studio/:id`, но `Person` и
+`Studio` пока не заполняются импортом (`personId`/`studioId` в титрах — `null`
+до P8). Заводить `$lookup` и ждать P8 нельзя: это заблокировало бы весь UI.
+Поэтому чтение идёт из уже денормализованных `Film.credits` и `Film.studios` —
+тех же массивов, которые отдаёт страница фильма. Справочники подключатся позже
+без смены контракта: `// DECISION` в `creditDirectory.js` фиксирует, что имя и
+фото берутся из `Person`, если документ есть, и из титров, если его ещё нет.
+
+### Что изменено
+
+- `src/utils/creditDirectory.js` — общий слой для персон и студий: разбор
+  `:id` (24-hex ObjectId или числовой `tmdbId`), `$match` по титрам,
+  фильмография через `FILM_CARD_PROJECTION`, поиск персон по имени.
+- `src/routes/persons.routes.js` — `GET /api/persons/:id`,
+  `/api/persons/:id/films`, `GET /api/persons?q=&limit=`.
+- `src/routes/studios.routes.js` — `GET /api/studios/:id`,
+  `/api/studios/:id/films`.
+- `src/app.js` — монтирование `/api/persons` и `/api/studios` после
+  `/api/contact`; новых лимитеров нет, работает общий `globalLimiter`.
+- Ошибки — `AppError` с кодами `PERSON_NOT_FOUND` / `STUDIO_NOT_FOUND`;
+  пагинация — только `parsePaging`/`paginationMeta`; `allowDiskUse: true`,
+  `$lookup` не добавлен.
+
+Вне скоупа намеренно остались фильтры каталога `?person=`/`?studio=` (P5,
+нужен индекс `credits.personId`), заполнение `personId`/`studioId` (P8) и
+изменения `filmPayload.js`.
+
+### Проверка
+
+`tests/persons-studios.test.js` (16): 404 на неизвестный `tmdbId`; фильмография
+отдаёт карточки и честную пагинацию; `limit > 100` зажимается; ObjectId и
+числовой `tmdbId` дают один результат; поиск персоны, пустой `q`, массив в
+`q`, экранирование regex. Полный прогон: 482 теста, 0 падений.
+
+## B-FILM/comment-target-types — filmId только для комментариев к фильму
+
+**Дата: 29.11.2026.**
+
+### Смысл
+
+`Comment.filmId` был `required: true`, а `targetType` — enum'ом из двух значений,
+продублированным в модели и роуте. Комментарий к персоне, списку или студии
+нельзя было сохранить без filmId, а расширение типов требовало одновременно
+менять схему, бэкфилл и все фильтры — уже на импортированных данных.
+
+Теперь `filmId` обязателен только для `targetType: 'film'`
+(`required`-функция + `pre('validate')`), `targetId` обязателен для остальных
+типов и по-прежнему дублирует `filmId` у фильма. Список типов вынесен в
+`COMMENT_TARGET_TYPES` (`src/models/constants.js`); сам enum пока не расширен.
+
+`pre('validate')` переписан на promise-style: в Mongoose 9 / Kareem 3 хук не
+получает `next`, поэтому прежний `next(errors)` падал бы с `TypeError` вместо
+`ValidationError`. Хук бросает `mongoose.Error.ValidationError`.
+
+Миграция `003-comment-target-backfill` проставляет `targetType: 'film'` и
+`targetId = filmId` существующим документам (aggregation-pipeline,
+идемпотентно), затем создаёт недостающий индекс
+`{targetType, targetId, parentId}` через `createIndexes()`, не удаляя
+legacy-индексы. Два старых индекса (`filmId+createdAt`, `targetType+targetId+createdAt`)
+сохранены.
+
+### Проверка
+
+`tests/comment-targets.test.js` (27): film-комментарий создаётся как раньше,
+review без filmId создаётся, film без filmId падает с `ValidationError` по
+`filmId`, миграция 003 идемпотентна и в dry-run ничего не пишет.
+`tests/comment-gating.test.js` (15): гейтинг film-комментариев не изменился.
+`tests/film-indexes-migration.test.js` (8): раннер видит четыре миграции, dry-run
+не создаёт индексы и не пишет манифест.
+
+## B-FILM/4 — индексы чтения comments и reviews (миграция 004)
+
+**Дата: 29.11.2026.**
+
+### Смысл
+
+Профильные вкладки и модерация читали без индексов:
+`Comment.find({ userId }).sort({ createdAt: -1 })`,
+`Comment.find({ parentId: { $in } })`,
+`Comment.find({ status: 'pending' }).sort({ createdAt: -1 })` и
+`Review.find({ userId, status }).sort({ createdAt: -1 })`. На 50k комментариев
+это COLLSCAN плюс сортировка в памяти, а после B-FILM (страница персоны, лента
+активности) запросов по тем же коллекциям станет больше.
+
+Добавлены индексы `{ userId: 1, createdAt: -1 }`, `{ parentId: 1, createdAt: 1 }`,
+`{ status: 1, createdAt: -1 }` в `Comment` и `{ userId: 1, createdAt: -1 }` в
+`Review`. Миграция `migrations/004-comment-review-indexes.js` — новая, а не
+расширение 001: 001 уже могла быть применена в проде, и её манифест не
+перезапустится.
+
+### Решение по syncIndexes
+
+`004` не вызывает `syncIndexes`: он приводит коллекцию к схеме целиком и удаляет
+индексы, которых в схеме нет (ручные индексы под конкретный инцидент). Вместо
+этого `diffIndexes({ indexOptionsToCreate: true })` только читает и печатает
+`toDrop`/`toCreate`, а apply создаёт ровно `toCreate` через
+`createIndexes({ toCreate })` и ничего не удаляет. `toDrop` остаётся в отчёте:
+судьбу лишнего индекса решает владелец, а не миграция.
+
+### Решение по ratings
+
+`{ filmId: 1, weight: 1 }` на `ratings` не добавляется: пересчёт stats и список
+оценок фильма уже покрыты `{ filmId: 1 }`, оценок на фильм десятки/сотни, а
+`weight: { $ne: 0 }` — фильтр документа, а не сужение индексного диапазона.
+Пятый индекс на самой горячей по записи коллекции не окупается (подробно — в
+шапке миграции).
+
+### Проверка
+
+`tests/film-indexes-migration.test.js` (8): набор имён миграций
+(`001`, `002`, `003`, `004`), наличие всех новых индексов после прогона, dry-run
+показывает `toCreate`, но не создаёт индексы и не пишет манифест, а ручной
+`manual_comment_text` переживает apply. Все зелёные на
+`mongodb-memory-server`.
+
+## B4/review-like-gating — лайк только одобренной рецензии
+
+**Дата: 29.11.2026.**
+
+### Смысл
+
+`POST /api/reviews/:id/like` делал `Review.findById(...).select('userId likes')`
+без проверки `status`: лайк на pending/rejected проходил, начислял автору баллы
+и самим ответом подтверждал существование черновика. Теперь
+`status: 'approved'` входит в тот же атомарный `findOneAndUpdate`, что и
+`$addToSet`: pending/rejected неотличимы от несуществующей рецензии
+(404 `NOT_FOUND`), а `addPoints`, `likesReceived` и `updateAchievements`
+вызываются только после успешного обновления документа. Повторный лайк
+approved идемпотентен: `200 {liked:true, likes:N}` без повторного начисления
+(прежний контракт `400` отменён в пользу поведения `POST /api/films/:id/like`).
+
+### Проверка
+
+`tests/review-gating.test.js`: лайк pending и rejected → 404, `likes` пуст,
+`totalPoints`/`likesReceived` не изменились, Action не создан; approved → 200,
++5 баллов и `likesReceived = 1`; повторный → 200 без второго начисления.
+`tests/concurrency.test.js`: пять параллельных лайков рецензии — все 200, но
+`likes.length === 1`, `totalPoints === 5`, `likesReceived === 1`.
+
+## B4/reconcile-cas — сверка stats вне миграции, с CAS и прогрессом
+
+**Дата: 29.11.2026.**
+
+### Смысл
+
+`reconcileFilmStats` делал по одной агрегации на фильм и писал `Film.updateOne`
+без условия по `stats.revision`. На живом трафике это могло затереть stats,
+посчитанный после чужой оценки: reconcile читал документ, пока пользователь
+ставил оценку и запускал `recomputeFilmStats`, и записывал свой старый снимок
+поверх нового. Плюс миграция `002-film-stats` запускала полную сверку внутри
+`npm run migrate`: на каталоге в 50k фильмов — десятки минут в деплое, без
+прогресса, и обрыв оставлял невидимый дрейф.
+
+Теперь reconcile читает `stats.revision` вместе с документом (сырая коллекция:
+поле `select: false`), пересчитывает stats и пишет под CAS
+`{ _id, ...revisionCasFilter(revision) }` с `$inc: { 'stats.revision': 1 }`.
+Проигранный CAS — не ошибка: конкурентный пересчёт уже записал более новый
+результат, поэтому такой фильм не считается исправленным. Расхождение
+считается только при фактическом несовпадении `sameStats`, `fixed` — только
+при `modifiedCount > 0`. Прогресс печатается каждые 1000 фильмов
+(`progressEvery`): films / расхождений / исправлено.
+
+Миграция `002-film-stats` теперь только индексы: `diffIndexes()` до
+`syncIndexes()`, явный список `toDrop` в лог; apply не материализует stats.
+Dry-run по-прежнему прогоняет reconcile в режиме отчёта и ничего не пишет.
+Материализация — отдельная команда `npm run reconcile:film-stats` (после
+миграции и по cron), у неё есть `--dry-run`.
+
+### Проверка
+
+`tests/film-stats.test.js` (10): дрейф на 3 фильмах (dry-run не пишет, apply
+исправляет), прогресс каждые N фильмов и гонка — параллельный
+`recomputeFilmStats` во время reconcile не затирается (CAS проигран,
+`fixed=0`, в базе свежие 80/70). `tests/film-indexes-migration.test.js` (6):
+apply 002 синхронизирует индексы, но не трогает испорченный stats; dry-run 002
+показывает `mismatched=1`, `fixed=0` и не пишет. Оба файла зелёные на
+`mongodb-memory-server`.
+
+## B3/sybil-batching — анти-накрутка пересчитывает stats явным батчем
+
+**Дата: 28.11.2026.**
+
+### Смысл
+
+После C1/stats `Rating.updateMany` внутри `flagSybilAccounts` и `unflagAll` сам
+пересчитывал stats через хуки модели. На большом каталоге это тысячи
+параллельных агрегаций, а `unflagAll` ещё и собирал все filmId в память. Обрыв
+в середине оставлял дрейф: в `Rating.weight` уже `1`, в `Film.stats` ещё `0`,
+и заметить его можно было только ручным reconcile.
+
+Теперь скрипт собирает filmId **до** апдейта (`Rating.distinct` в пометке,
+страницы агрегации по возрастанию filmId в `unflagAll`), отключает неявный
+хук опцией `{ skipFilmStatsHooks: true }` (константа `SKIP_FILM_STATS_HOOKS`)
+и после апдейта вызывает `recomputeFilmStatsBulk` пачками по 500. Отчёт
+содержит `counts: { ratingsUpdated, filmsRecomputed, failed }`; `--dry-run`
+печатает `planned` (сколько фильмов, оценок и лайков будет затронуто) **до**
+изменений; `--progress-every=N` задаёт размер страницы и частоту строк
+прогресса. `reconcile-film-likes.js` тоже читает фильмы курсором, без
+`find().lean()` на весь каталог.
+
+### Проверка
+
+`tests/film-stats.test.js` (8): добавлен тест на `skipFilmStatsHooks` — хук не
+вызывается, stats обновляет только явный bulk. `tests/film-likes.test.js` (21):
+dry-run-план, `counts` после пометки, пагинация `unflagAll` с `batchSize: 1` и
+прогресс в логе. `tests/regression.test.js` требует внешнюю MongoDB.
+
 ## API — удалён legacy-контракт комментариев к фильму
 
 **Дата: 28.11.2026.**
@@ -38,6 +251,32 @@
 `Deprecation`/`Link` отсутствуют, `?legacy=array` → `{ comments, pagination }`
 (10 из 15), `limit=500` → 100, старый роут отдаёт только комментарии к фильму.
 
+## C1/stats — денормализация статистики фильма
+
+**Дата: 28.11.2026.**
+
+### Смысл
+
+`GET /api/films`, `/api/films/top` и `/api/films/:id` считали средние и счётчики
+из всех `Rating` через `$lookup`/`$facet` на каждый запрос: `FILM_STATS_STAGES`,
+`RATINGS_LOOKUP`, `FULL_RATINGS`, `VIBE_RATINGS`. На больших фильмах это дорого
+и растёт вместе с числом оценок.
+
+Теперь у `Film` есть денормализованный `stats`: средние (technical/combined/vibe),
+счётчики (votes/vibes/full) и `revision`. Хуки `Rating` пересчитывают его после
+save/update/delete (включая `updateMany`/`deleteMany` через `distinct`), а
+`recomputeFilmStats` делает revision-CAS, чтобы параллельные пересчёты не
+затирали друг друга. Списки и страница читают `stats.*` через проекции
+`FILM_CARD_PROJECTION`/`FILM_DETAIL_PROJECTION`, топ фильтрует
+`participantFilter` — без `$lookup`.
+
+### Проверка
+
+`tests/film-stats.test.js` (4), `tests/film-aggregates.test.js` (14),
+`tests/film-indexes-migration.test.js` (4) — все зелёные; миграция
+`002-film-stats` и `scripts/reconcile-film-stats.js` (dry-run) добавляют индексы
+`stats.*` и пересчитывают существующие фильмы.
+
 ## B-FILM/2 — страница фильма отдаёт белый список
 
 **Дата: 28.11.2026.**
@@ -51,8 +290,8 @@
 Теперь у страницы свой белый список `FILM_DETAIL_FIELDS`: `_id`, `tmdbId`,
 `title`, `year`, `posterPath`, `poster`, `description`, `genres`, `director`,
 `actors`, `trailer`, `likesCount`, `createdAt` плюс средние и счётчики.
-`createdBy` в него не входит. `shapeFilmAggregates` и `FILM_CARD_STAGES` не
-менялись.
+`createdBy` в него не входит. `shapeFilmAggregates` не менялся; `FILM_CARD_STAGES`
+в C1/stats заменён на `FILM_CARD_PROJECTION` (см. выше).
 
 ### Проверка
 
@@ -76,7 +315,8 @@ credits/медиа, которые нужны только странице фи
 Теперь у карточки есть явный белый список `FILM_CARD_FIELDS`: `_id`, `tmdbId`,
 `title`, `year`, `posterPath`, `poster`, `genres`, `likesCount` плюс средние и
 счётчики. Белый список стоит в двух местах: `$project` в пайплайне
-(`FILM_CARD_STAGES`) не даёт тяжёлым полям приехать из Mongo, а
+(`FILM_CARD_STAGES`, в C1/stats — `FILM_CARD_PROJECTION`) не даёт тяжёлым полям
+приехать из Mongo, а
 `shapeFilmAggregates` собирает ответ только из разрешённых полей. `createdAt`
 остаётся внутри пайплайна для `sort=new`, но наружу не выходит.
 

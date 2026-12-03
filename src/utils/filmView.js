@@ -1,34 +1,14 @@
 // Публичная проекция Film для ответа POST /api/films/import.
 //
-// Наружу уходит явный список полей, а не документ целиком: createdBy — это
-// ObjectId автора импорта, и он не нужен клиенту для перехода на страницу
-// фильма. Новое поле схемы само не утечёт — его придётся добавить сюда
-// осознанно (как в src/utils/ratingView.js).
-const PUBLIC_FILM_FIELDS = [
-  '_id',
-  'tmdbId',
-  'title',
-  'year',
-  'posterPath',
-  'poster',
-  'description',
-  'genres',
-  'director',
-  'actors',
-  'trailer',
-  'createdAt',
-  'likesCount'
-];
+// Список полей живёт в src/utils/filmFields.js (PUBLIC_FIELDS): новое поле
+// фильма добавляется ТОЛЬКО там, иначе ответ импорта и страница фильма начнут
+// расходиться. createdBy наружу не уходит: это ObjectId автора импорта, клиенту
+// он не нужен.
+const { PUBLIC_FIELDS, pickFields } = require('./filmFields');
 
 function toPublicFilm(film) {
   if (!film) return null;
-  const source = typeof film.toObject === 'function' ? film.toObject() : film;
-
-  const result = {};
-  for (const field of PUBLIC_FILM_FIELDS) {
-    if (source[field] !== undefined) result[field] = source[field];
-  }
-  return result;
+  return pickFields(film, 'public');
 }
 
-module.exports = { PUBLIC_FILM_FIELDS, toPublicFilm };
+module.exports = { PUBLIC_FIELDS, toPublicFilm };

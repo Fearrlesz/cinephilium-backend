@@ -446,7 +446,84 @@ test('/comments: оба targetType, targetType в каждом, рецензия
   assert.equal(String(toFilm.targetId), String(film._id));
   assert.equal(String(toReview.targetId), String(review._id));
   assert.equal(toReview.target.title, 'Рецензия');
-  assert.equal(toReview.target.status, 'approved');
+  // Цель популится только по approved (B9/comments-target-privacy), поэтому
+  // status в ответе не нужен и text цели в публичную вкладку не тянется.
+  assert.ok(!('status' in toReview.target), 'status цели не должен попадать в ответ');
+  assert.ok(!('text' in toReview.target), 'text цели не должен попадать в ответ');
+});
+
+test('/comments: неодобренная цель-рецензия — заглушка, длина та же, text не утекает', async () => {
+  const author = await createUser();
+  const film = await createFilm('Скрытая цель');
+  const rating = await createRating({ userId: author._id, filmId: film._id });
+  const reviewMarker = 'СЕКРЕТНЫЙ-МАРКЕР-РЕЦЕНЗИИ';
+  const review = await Review.create({
+    userId: author._id,
+    filmId: film._id,
+    ratingId: rating._id,
+    title: 'Заголовок-маркер',
+    // minlength у Review.text — 350, маркер должен дожить до ответа целиком.
+    text: `${reviewMarker} ${'нейтральное описание кадра '.repeat(20)}`,
+    status: 'approved'
+  });
+  await Comment.create({
+    userId: author._id, filmId: film._id, targetType: 'review', targetId: review._id,
+    text: 'Ответ под рецензией', status: 'approved'
+  });
+
+  const before = await call(`/api/users/${author._id}/comments`);
+  assert.equal(before.status, 200);
+  assert.equal(before.json.items.length, 1);
+  assert.equal(before.json.items[0].target.title, 'Заголовок-маркер');
+  assert.equal(String(before.json.items[0].targetId), String(review._id));
+  assert.ok(
+    !('text' in before.json.items[0].target),
+    'text рецензии не должен отдаваться даже для approved'
+  );
+  assert.ok(!before.text.includes(reviewMarker), 'текст рецензии утёк в публичный ответ');
+
+  await Review.updateOne({ _id: review._id }, { $set: { status: 'pending' } });
+
+  const after = await call(`/api/users/${author._id}/comments`);
+  assert.equal(after.status, 200);
+  assert.equal(after.json.items.length, 1, 'длина списка изменилась после смены статуса цели');
+  assert.equal(after.json.pagination.total, 1);
+  assert.deepEqual(after.json.items[0].target, { hidden: true, title: null });
+  assert.equal(
+    String(after.json.items[0].targetId), String(review._id),
+    'targetId потерял исходную рецензию и подменился фильмом'
+  );
+  assert.ok(!after.text.includes(reviewMarker), 'черновик рецензии утёк после ухода на модерацию');
+  assert.ok(!after.text.includes('Заголовок-маркер'), 'заголовок черновика утёк');
+});
+
+test('/comments: владелец и админ тоже не получают черновик цели через вкладку', async () => {
+  const author = await createUser();
+  const admin = await createUser({ isAdmin: true });
+  const film = await createFilm('Черновик цели');
+  const rating = await createRating({ userId: author._id, filmId: film._id });
+  const reviewMarker = 'ЧЕРНОВИК-МАРКЕР-РЕЦЕНЗИИ';
+  const review = await Review.create({
+    userId: author._id,
+    filmId: film._id,
+    ratingId: rating._id,
+    title: 'Черновой заголовок',
+    text: `${reviewMarker} ${'нейтральное описание кадра '.repeat(20)}`,
+    status: 'pending'
+  });
+  await Comment.create({
+    userId: author._id, filmId: film._id, targetType: 'review', targetId: review._id,
+    text: 'Ответ под черновиком', status: 'approved'
+  });
+
+  for (const token of [signAccessToken(author._id), signAccessToken(admin._id)]) {
+    const response = await call(`/api/users/${author._id}/comments`, { token });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.items.length, 1);
+    assert.deepEqual(response.json.items[0].target, { hidden: true, title: null });
+    assert.ok(!response.text.includes(reviewMarker), 'text черновика утёк владельцу/админу');
+    assert.ok(!response.text.includes('Черновой заголовок'), 'заголовок черновика утёк владельцу/админу');
+  }
 });
 
 test('/comments: status-фильтр — pending не виден чужому, виден владельцу', async () => {

@@ -91,14 +91,17 @@ async function createUser() {
 }
 
 let ipSeq = 1;
-async function call(endpoint, { method = 'GET', body, token } = {}) {
-  const headers = { 'x-forwarded-for': `198.51.100.${(ipSeq++ % 250) + 1}` };
-  if (body !== undefined) headers['content-type'] = 'application/json';
-  if (token) headers.authorization = `Bearer ${token}`;
+async function call(endpoint, { method = 'GET', body, token, headers = {} } = {}) {
+  const requestHeaders = {
+    'x-forwarded-for': `198.51.100.${(ipSeq++ % 250) + 1}`,
+    ...headers
+  };
+  if (body !== undefined) requestHeaders['content-type'] = 'application/json';
+  if (token) requestHeaders.authorization = `Bearer ${token}`;
 
   const response = await fetch(baseUrl + endpoint, {
     method,
-    headers,
+    headers: requestHeaders,
     body: body === undefined ? undefined : JSON.stringify(body)
   });
   const text = await response.text();
@@ -264,6 +267,50 @@ test('повторный импорт не меняет createdBy, poster, likes
   assert.equal(await Event.countDocuments({ type: 'film_add' }), 1);
 });
 
+test('переимпорт не меняет поля из manualFields, но обновляет остальные', async () => {
+  const user = await createUser();
+  const token = signAccessToken(user._id);
+
+  const first = await call('/api/films/import', {
+    method: 'POST', token, body: { tmdbId: 550 }
+  });
+  assert.equal(first.status, 201);
+
+  // Пользователь исправил название и жанры вручную. Метка manualFields
+  // должна пережить переимпорт и защитить именно эти два поля; description
+  // намеренно не помечен, поэтому свежий overview из TMDB обязан записаться.
+  await Film.updateOne(
+    { tmdbId: 550 },
+    {
+      $set: {
+        title: 'Ручное название',
+        genres: ['Ручной жанр'],
+        description: 'Ручное описание',
+        manualFields: ['title', 'genres']
+      }
+    }
+  );
+
+  ruPayload = tmdbFilm({
+    title: 'Новое из TMDB',
+    overview: 'Новое описание из TMDB',
+    genres: [{ name: 'Новый жанр' }]
+  });
+
+  const second = await call('/api/films/import', {
+    method: 'POST', token, body: { tmdbId: 550 }
+  });
+
+  assert.equal(second.status, 200);
+  assert.equal(second.json.alreadyExists, true);
+
+  const film = await Film.findOne({ tmdbId: 550 }).lean();
+  assert.equal(film.title, 'Ручное название', 'ручное название не откатывается TMDB');
+  assert.deepEqual(film.genres, ['Ручной жанр'], 'ручной жанр не откатывается TMDB');
+  assert.equal(film.description, 'Новое описание из TMDB', 'неотмеченное поле обновляется');
+  assert.deepEqual(film.manualFields, ['title', 'genres'], 'метка сохраняется для следующих импортов');
+});
+
 test('пустые release_date, overview и trailer не затирают сохранённые значения', async () => {
   const user = await createUser();
   const token = signAccessToken(user._id);
@@ -299,6 +346,67 @@ test('пустые release_date, overview и trailer не затирают со�
 });
 
 // ────────────────────────────────── ГОНКА ───────────────────────────────────
+
+test('переимпорт с credits идемпотентен и не обнуляется пустым ответом TMDB', async () => {
+  const user = await createUser();
+  const token = signAccessToken(user._id);
+
+  const first = await call('/api/films/import', {
+    method: 'POST', token, body: { tmdbId: 550 }
+  });
+  assert.equal(first.status, 201);
+
+  const before = await Film.findOne({ tmdbId: 550 }).lean();
+  assert.equal(before.credits.length, 3, '2 cast + 1 режиссёр');
+  assert.deepEqual(
+    before.credits.map(credit => credit.creditType).sort(),
+    ['cast', 'cast', 'crew']
+  );
+
+  // Повторный импорт того же ответа: $set, а не $push — массив не должен удвоиться.
+  const second = await call('/api/films/import', {
+    method: 'POST', token, body: { tmdbId: 550 }
+  });
+  assert.equal(second.status, 200);
+
+  const afterSame = await Film.findOne({ tmdbId: 550 }).lean();
+  assert.equal(afterSame.credits.length, 3, 'credits не должны дублироваться');
+  assert.deepEqual(afterSame.credits, before.credits);
+
+  // TMDB временно не отдал credits: пустой массив не попадает в $set и не стирает данные.
+  ruPayload = tmdbFilm({ credits: { crew: [], cast: [] } });
+
+  const third = await call('/api/films/import', {
+    method: 'POST', token, body: { tmdbId: 550 }
+  });
+  assert.equal(third.status, 200);
+
+  const afterEmpty = await Film.findOne({ tmdbId: 550 }).lean();
+  assert.deepEqual(afterEmpty.credits, before.credits, 'пустой credits не должен затирать сохранённый');
+  assert.equal(await Action.countDocuments({ type: 'import' }), 1, 'переимпорт не начисляет баллы повторно');
+});
+
+test('квота импорта: 30 запросов в минуту с одного IP, следующий — 429', async () => {
+  const user = await createUser();
+  const token = signAccessToken(user._id);
+  // Уникальный IP, чтобы не пересечься с call() из других тестов (198.51.100.x).
+  const headers = { 'x-forwarded-for': '192.0.2.77' };
+  const statuses = [];
+  let last;
+
+  for (let i = 0; i < 31; i += 1) {
+    last = await call('/api/films/import', {
+      method: 'POST', token, headers, body: { tmdbId: 550 }
+    });
+    statuses.push(last.status);
+  }
+
+  assert.equal(statuses[0], 201);
+  assert.deepEqual(statuses.slice(1, 30), Array(29).fill(200), 'первые 30 запросов проходят');
+  assert.equal(statuses[30], 429, '31-й запрос упирается в writeLimiter');
+  assert.equal(last.json.error.code, 'RATE_LIMIT_EXCEEDED');
+  assert.equal(await Film.countDocuments({ tmdbId: 550 }), 1);
+});
 
 test('два параллельных импорта дают один фильм и оба ответа 2xx', async () => {
   const user = await createUser();

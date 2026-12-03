@@ -2,6 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const { body } = require('express-validator');
 const Film    = require('../models/Film');
+const User    = require('../models/User');
 const Rating  = require('../models/Rating');
 const Watch   = require('../models/Watch');
 const FilmLike = require('../models/FilmLike');
@@ -13,9 +14,10 @@ const { incCounter } = require('../utils/counters');
 const {
   SORT_AXES,
   sortFieldFor,
-  FILM_STATS_STAGES,
-  FILM_CARD_STAGES,
-  participantMatch,
+  FILM_CARD_PROJECTION,
+  FILM_DETAIL_PROJECTION,
+  thinSortProjection,
+  participantFilter,
   shapeFilmAggregates,
   shapeFilmDetail
 } = require('../utils/filmAggregates');
@@ -57,26 +59,32 @@ router.get('/top', asyncHandler(async (req, res, next) => {
   const limit = Math.min(20, Math.max(1, parseInt(req.query.limit, 10) || 5));
   const sortField = sortFieldFor(sort);
 
-  const [result = {}] = await Film.aggregate([
-    ...FILM_CARD_STAGES,
-    {
-      $facet: {
-        films: [
-          participantMatch(sortField),
-          { $sort: { [sortField]: -1, votesCount: -1, _id: 1 } },
-          { $limit: limit }
-        ],
-        axisTotal: [participantMatch(sortField), { $count: 'total' }],
-        // Нужен только для подсказки fallback, но считается всегда: одна
-        // лишняя ветка дешевле второго round-trip.
-        vibeTotal: [participantMatch(SORT_AXES.vibe), { $count: 'total' }]
-      }
-    }
+  // DECISION: C1/read — вместо $facet с $lookup внутри: фильтр, сортировка и
+  // лимит на уровне коллекции, чтобы Mongo могла воспользоваться индексом
+  // stats.*. total и vibeTotal — отдельные countDocuments: они не тянут
+  // документы и дают те же числа участников.
+  // DECISION: C1/thin-sort — $project стоит ПОСЛЕ $limit, а не перед $sort.
+  // $project между $match и $sort снимает с $sort покрытие индексом stats.*:
+  // план распадается на $cursor и отдельную $sort-стадию по всем участникам
+  // оси. После перестановки $sort и $limit схлопываются в top-k (сортировка
+  // держит только limit документов), а проекция срезает тяжёлые поля у уже
+  // отобранных. Тонкость: _id в ключе сортировки — tie-breaker, поэтому
+  // индекс покрывает порядок не полностью: в explain остаётся SORT и
+  // читаются все участники. Без _id план стал бы
+  // LIMIT > PROJECTION > FETCH > IXSCAN и читал бы ровно limit документов;
+  // _id оставлен ради детерминированного порядка при равных stats.
+  const match = participantFilter(sortField);
+  const [films, total, vibeTotal] = await Promise.all([
+    Film.aggregate([
+      { $match: match },
+      { $sort: { [`stats.${sortField}`]: -1, 'stats.votesCount': -1, _id: 1 } },
+      { $limit: limit },
+      { $project: thinSortProjection(sortField, 'top') },
+      { $project: FILM_CARD_PROJECTION }
+    ]),
+    Film.countDocuments(match),
+    Film.countDocuments(participantFilter(SORT_AXES.vibe))
   ]);
-
-  const films     = result.films || [];
-  const total     = result.axisTotal?.[0]?.total || 0;
-  const vibeTotal = result.vibeTotal?.[0]?.total || 0;
 
   // DECISION: B2/3C — пустой топ отдаётся пустым. Молчаливой подмены на
   // vibe-топ нет: иначе пользователь читал бы числа вайба как топ по
@@ -157,7 +165,7 @@ router.get('/:id', validateObjectId('id'), asyncHandler(async (req, res, next) =
 
   const [film] = await Film.aggregate([
     { $match: { _id: new mongoose.Types.ObjectId(String(req.params.id)) } },
-    ...FILM_STATS_STAGES
+    { $project: FILM_DETAIL_PROJECTION }
   ]);
   if (!film) throw new NotFoundError('Фильм не найден');
 
@@ -289,32 +297,44 @@ router.get('/:id/ratings', validateObjectId('id'), asyncHandler(async (req, res,
     // Раньше роут отдавал все оценки фильма разом — на популярном фильме это
     // тяжёлый ответ и лишняя нагрузка; страница фильма грузит первую страницу.
     const { ratings, pagination } = await listFilmRatings(req.params.id, req, {
-      populate: { path: 'userId', select: 'nickname avatar isAdmin' },
+      populate: { path: 'userId', select: 'nickname avatar isAdmin privacy.hideProfile' },
       select: 'technicalScore combinedScore vibe textReview likes createdAt genrePreset blockWeights scores completeness'
     });
 
-    const formattedRatings = ratings.map(r => ({
-      rating: {
-        _id:            r._id,
-        technicalScore: r.technicalScore,
-        combinedScore:  r.combinedScore,
-        finalScore:     r.combinedScore,
-        vibe:           r.vibe,
-        completeness:   r.completeness || 'full',
-        textReview:     r.textReview,
-        likes:          r.likes,
-        createdAt:      r.createdAt,
-        genrePreset:    r.genrePreset,
-        blockWeights:   r.blockWeights,
-        scores:         r.scores
-      },
-      user: {
-        _id:      r.userId?._id,
-        nickname: r.userId?.nickname || 'Пользователь',
-        avatar:   r.userId?.avatar,
-        isAdmin:  r.userId?.isAdmin || false
-      }
-    }));
+    // DECISION: оценка скрытого профиля остаётся в списке и в среднем — это
+    // публичный вклад в агрегат. Прячем только личность: _id/ник/аватар.
+    // Фильтровать саму оценку нельзя, иначе средние на странице разойдутся
+    // с агрегатом фильма (B-PRIVACY/F1).
+    const formattedRatings = ratings.map(r => {
+      const hidden = r.userId?.privacy?.hideProfile === true;
+      return {
+        rating: {
+          _id:            r._id,
+          technicalScore: r.technicalScore,
+          combinedScore:  r.combinedScore,
+          finalScore:     r.combinedScore,
+          vibe:           r.vibe,
+          completeness:   r.completeness || 'full',
+          textReview:     r.textReview,
+          likes:          r.likes,
+          createdAt:      r.createdAt,
+          genrePreset:    r.genrePreset,
+          blockWeights:   r.blockWeights,
+          scores:         r.scores
+        },
+        user: hidden ? {
+          _id:      null,
+          nickname: 'Скрытый профиль',
+          avatar:   null,
+          isAdmin:  false
+        } : {
+          _id:      r.userId?._id,
+          nickname: r.userId?.nickname || 'Пользователь',
+          avatar:   r.userId?.avatar,
+          isAdmin:  r.userId?.isAdmin || false
+        }
+      };
+    });
 
     res.json({ ratings: formattedRatings, pagination });
   } catch (err) {
@@ -328,10 +348,21 @@ router.get('/:id/users', validateObjectId('id'), asyncHandler(async (req, res, n
   if (checkValidation(req, next)) return;
 
   try {
+    // DECISION: «Все оценки» — это список людей, а не вклад в среднее.
+    // Скрытый профиль в нём не показываем; исключаем его id на уровне запроса,
+    // чтобы countDocuments и find работали одним фильтром и pagination.total
+    // не обещал страниц, которых нет. Сами оценки при этом остаются в /ratings
+    // и в агрегате фильма.
+    const hiddenUsers = await User.find({ 'privacy.hideProfile': true }).select('_id').lean();
+    const extraFilter = hiddenUsers.length > 0
+      ? { userId: { $nin: hiddenUsers.map(user => user._id) } }
+      : {};
+
     // Те же оценки, что и /ratings, но лёгкая проекция для модалки «Все оценки».
     const { ratings, pagination } = await listFilmRatings(req.params.id, req, {
       populate: { path: 'userId', select: 'nickname isAdmin' },
-      select: 'combinedScore technicalScore completeness'
+      select: 'combinedScore technicalScore completeness',
+      extraFilter
     });
 
     const result = ratings.map(r => ({
@@ -380,7 +411,8 @@ router.get('/', asyncHandler(async (req, res, next) => {
     : ['0', 'without', 'unrated'].includes(ratedParam) ? 'unrated' : null;
 
   const match = {};
-  if (q) match.title = { $regex: escapeRegex(q), $options: 'i' };
+  // Префикс по titleLower: только такой regex планировщик покрывает индексом.
+  if (q) match.titleLower = { $regex: `^${escapeRegex(q.toLowerCase())}` };
   if (genre) match.genres = genre;
   if (Number.isFinite(yearFrom) || Number.isFinite(yearTo)) {
     match.year = {};
@@ -392,26 +424,57 @@ router.get('/', asyncHandler(async (req, res, next) => {
   const isTitle = sort === 'title';
   const sortField = sortFieldFor(sort);
 
-  const pipeline = [{ $match: match }, ...FILM_CARD_STAGES];
-  if (rated === 'rated') pipeline.push({ $match: { votesCount: { $gt: 0 } } });
-  if (rated === 'unrated') pipeline.push({ $match: { votesCount: 0 } });
+  // DECISION: C1/read — сортировка стоит ДО $facet: $sort внутри $facet
+  // планировщик не покрывает индексом.
+  // DECISION: C1/thin-sort — для stats.*/createdAt $project стоит перед $sort:
+  // в blocking sort приходят только поля карточки и статистика, без
+  // description/actors и будущих credits/media. Плата за это — индексная
+  // сортировка для этих осей не используется: $project между $match и $sort
+  // снимает покрытие индекса. Размен осознанный — на объёме важнее не держать
+  // полные документы в лимите 100 МБ. Чтобы превышение лимита сбрасывалось на
+  // диск, а не отдавало 500, aggregate выполняется с allowDiskUse.
+  // DECISION: sort=title — обратный порядок: $sort идёт сразу после $match,
+  // чтобы {titleLower:1,_id:1} обслуживал и префиксный поиск, и порядок.
+  // Тонкая проекция стоит уже после сортировки и индексу не мешает.
+  const pipeline = [{ $match: match }];
+  if (rated === 'rated') pipeline.push({ $match: { 'stats.votesCount': { $gt: 0 } } });
+  // $in [0, null] — фильмы, созданные до появления stats, тоже «без оценок».
+  if (rated === 'unrated') pipeline.push({ $match: { 'stats.votesCount': { $in: [0, null] } } });
 
-  pipeline.push({
+  const sortStage = isTitle
+    ? { $sort: { titleLower: 1, _id: 1 } }
+    : isNew
+      ? { $sort: { createdAt: -1, _id: -1 } }
+      // Неоценённые (нет stats или votesCount = 0) остаются в конце/null —
+      // это контракт B2/6A, денормализация его не меняет.
+      : { $sort: { [`stats.${sortField}`]: -1, 'stats.votesCount': -1, _id: 1 } };
+
+  const facetStage = {
     $facet: {
       films: [
-        isNew
-          ? { $sort: { createdAt: -1, _id: -1 } }
-          : isTitle
-            ? { $sort: { title: 1, _id: 1 } }
-            : { $sort: { [sortField]: -1, _id: 1 } },
         { $skip: (page - 1) * limit },
-        { $limit: limit }
+        { $limit: limit },
+        { $project: FILM_CARD_PROJECTION }
       ],
       total: [{ $count: 'total' }]
     }
-  });
+  };
 
-  const [result = {}] = await Film.aggregate(pipeline);
+  if (isTitle) {
+    pipeline.push(
+      sortStage,
+      { $project: thinSortProjection(sortField, 'catalog') },
+      facetStage
+    );
+  } else {
+    pipeline.push(
+      { $project: thinSortProjection(sortField, 'catalog') },
+      sortStage,
+      facetStage
+    );
+  }
+
+  const [result = {}] = await Film.aggregate(pipeline).option({ allowDiskUse: true });
   const films = result.films || [];
   const total = result.total?.[0]?.total || 0;
 
@@ -435,8 +498,27 @@ router.post('/import', writeLimiter, authenticate, [
   // существующего фильма не перезаписываются никогда. В $set попадают только
   // непустые значения: пустой overview/release_date/trailer не затирает то,
   // что уже сохранено.
+  //
+  // DECISION: B-FILM/3 — до upsert читаем только manualFields: поля, которые
+  // правили вручную, переимпорт не трогает. Это не возврат к findOne +
+  // findOneAndUpdate: решение «создан или обогащён» по-прежнему принимает сам
+  // upsert по метаданным (C-3), а гонка двух импортов не открывается — оба
+  // увидят один и тот же список.
+  //
+  // DECISION: read-then-write, а не update-pipeline с $cond. Окно гонки — один
+  // запрос: если админ выставит manualFields между findOne и upsert, ручная
+  // правка всё же затрётся. Для админских правок это приемлемо; пайплайн
+  // потребовал бы отказаться от $setOnInsert и schema-defaults. Атомарный
+  // вариант для сравнения — consumeVibeSlot (User.collection.findOneAndUpdate
+  // с pipeline). Не «оптимизировать» это молча в обратную сторону.
+  //
+  // Цена: импорт делает два обращения к Mongo вместо одного — для P7 (backfill
+  // 200+ фильмов) это удвоение запросов, учесть в оценке времени.
+  const existing = await Film.findOne({ tmdbId: filmData.tmdbId })
+    .select('manualFields')
+    .lean();
   const createFields = buildCreateFields(filmData, req.userId);
-  const enrichment = buildEnrichment(filmData);
+  const enrichment = buildEnrichment(filmData, existing?.manualFields);
 
   let write;
   try {

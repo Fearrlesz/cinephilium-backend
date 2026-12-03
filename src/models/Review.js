@@ -18,5 +18,9 @@ const reviewSchema = new mongoose.Schema({
 
 reviewSchema.index({ filmId: 1, createdAt: -1 });
 reviewSchema.index({ userId: 1, filmId: 1 }, { unique: true });
+// Вкладка «рецензии» в профиле: find({ userId, status }).sort({ createdAt: -1 }).
+// Уникальный { userId, filmId } покрывает только равенство userId, сортировку
+// по createdAt он не даёт — поэтому отдельный составной индекс.
+reviewSchema.index({ userId: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Review', reviewSchema);

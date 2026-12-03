@@ -49,10 +49,11 @@ function errorHandler(err, req, res, next) {
 
     const field = Object.keys(err.keyPattern || {})[0] || null;
 
+    // keyValue и err.message содержат само продублированное значение (email,
+    // nickname), то есть PII. В лог уходит только имя поля: этого достаточно,
+    // чтобы понять, какой индекс сработал.
     console.warn('[WARN] E11000 duplicate key', {
       field,
-      keyValue: err.keyValue,
-      raw: err.message,
       path: req.path,
       method: req.method
     });
