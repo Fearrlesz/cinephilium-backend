@@ -283,6 +283,23 @@ test('TMDB image proxy accepts w200 — размер из поиска на фр
   assert.equal(response.body, 'search-poster');
 });
 
+test('TMDB image proxy accepts w1280 — широкий кадр для фона страницы фильма', async () => {
+  const response = await invokeImageHandler(
+    { path: '/backdrop.jpg', size: 'w1280' },
+    'GET',
+    async url => {
+      assert.equal(url, 'https://image.tmdb.org/t/p/w1280/backdrop.jpg');
+      return new Response(Buffer.from('wide-backdrop'), {
+        headers: { 'content-type': 'image/jpeg', 'content-length': '13' }
+      });
+    }
+  );
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers['content-type'], 'image/jpeg');
+  assert.equal(response.body, 'wide-backdrop');
+});
+
 test('алиас /api/poster/w200/... тоже отдаёт постер', async () => {
   const originalFetch = global.fetch;
   global.fetch = async url => {

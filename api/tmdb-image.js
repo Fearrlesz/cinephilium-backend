@@ -21,6 +21,10 @@ const ALLOWED_SIZES = new Set([
   'w342',
   'w500',
   'w780',
+  // w1280 — широкий кадр для фона hero на странице фильма
+  // (FilmPage.jsx: getPosterUrl(backdropPath, 'w1280')). Без него прокси
+  // отвечал 400 Invalid size, и фон не загружался даже при наличии данных.
+  'w1280',
   'original'
 ]);
 

@@ -140,6 +140,66 @@ test('fetchFilm делает два запроса: ru-RU с полным append
   assert.equal(en.has('append_to_response'), false, 'английский запрос — дешёвый fallback без вложений');
 });
 
+test('ru-запрос просит кадры на ru/en/null и получает больше одного backdrop', async () => {
+  fetchCalls = [];
+  global.fetch = async url => {
+    const href = url.toString();
+    const params = new URL(href).searchParams;
+    fetchCalls.push({ href, params });
+
+    if (params.get('language') !== 'ru-RU') {
+      return { ok: true, status: 200, json: async () => ({ id: 550, title: 'Fight Club' }) };
+    }
+
+    // Так ведёт себя TMDB: без include_image_language русский ответ отдаёт
+    // почти пустую галерею, с ним — кадры на нескольких языках.
+    const include = params.get('include_image_language');
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        id: 550,
+        title: 'Бойцовский клуб',
+        credits: { cast: [], crew: [] },
+        images: {
+          backdrops: include
+            ? [
+                { file_path: '/ru.jpg', width: 1920, height: 1080, iso_639_1: 'ru' },
+                { file_path: '/en.jpg', width: 1920, height: 1080, iso_639_1: 'en' },
+                { file_path: '/none.jpg', width: 1920, height: 1080, iso_639_1: null }
+              ]
+            : [
+                { file_path: '/ru.jpg', width: 1920, height: 1080, iso_639_1: 'ru' }
+              ]
+        }
+      })
+    };
+  };
+
+  const payload = await fetchFilm(550);
+
+  const ru = fetchCalls.find(call => call.params.get('language') === 'ru-RU');
+  assert.equal(ru.params.get('include_image_language'), 'ru,en,null');
+  assert.match(
+    ru.href,
+    /include_image_language=ru%2Cen%2Cnull/,
+    'параметр должен реально попасть в URL русского запроса'
+  );
+
+  const en = fetchCalls.find(call => call.params.get('language') === 'en-US');
+  assert.equal(
+    en.params.has('include_image_language'),
+    false,
+    'английский fallback не запрашивает images — параметр ему не нужен'
+  );
+
+  assert.equal(payload.media.backdrops.length, 3, 'маппинг сохраняет все кадры ответа');
+  assert.deepEqual(
+    payload.media.backdrops.map(item => item.filePath),
+    ['/ru.jpg', '/en.jpg', '/none.jpg']
+  );
+});
+
 test('ключ TMDB уходит заголовком Authorization, а не в query string', async () => {
   await fetchFilm(603);
 

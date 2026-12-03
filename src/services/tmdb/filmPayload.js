@@ -43,7 +43,12 @@ function tmdbAuth() {
  * версии в fetchFilm — её 404/429 не должны ломать импорт, если русская
  * версия уже получена.
  */
-async function tmdbGet(path, { language, appendToResponse, optional = false } = {}) {
+async function tmdbGet(path, {
+  language,
+  appendToResponse,
+  includeImageLanguage,
+  optional = false
+} = {}) {
   const auth = tmdbAuth();
   if (auth.mode === 'none') {
     console.error('❌ TMDB: не задан ни TMDB_READ_TOKEN (v4), ни TMDB_API_KEY (v3)');
@@ -53,6 +58,14 @@ async function tmdbGet(path, { language, appendToResponse, optional = false } = 
   const url = new URL(`${TMDB_API_BASE}${path}`);
   if (language) url.searchParams.set('language', language);
   if (appendToResponse) url.searchParams.set('append_to_response', appendToResponse);
+  // DECISION: language=ru-RU заставляет TMDB фильтровать images по языку и
+  // отдавать почти пустую галерею. include_image_language расширяет выборку
+  // до русских, английских и «нейтральных» кадров. Параметр имеет смысл
+  // только рядом с append_to_response=...images, поэтому английский
+  // fallback-запрос его не передаёт.
+  if (includeImageLanguage) {
+    url.searchParams.set('include_image_language', includeImageLanguage);
+  }
 
   const headers = { accept: 'application/json' };
   let mode = auth.mode;
@@ -367,7 +380,11 @@ async function fetchFilm(tmdbId) {
   // или 429 не должны ронять импорт, если русская версия уже получена,
   // поэтому для неё optional=true.
   const [ru, en] = await Promise.all([
-    tmdbGet(path, { language: 'ru-RU', appendToResponse: APPEND_TO_RESPONSE }),
+    tmdbGet(path, {
+      language: 'ru-RU',
+      appendToResponse: APPEND_TO_RESPONSE,
+      includeImageLanguage: 'ru,en,null'
+    }),
     tmdbGet(path, { language: 'en-US', optional: true })
   ]);
 
