@@ -1,6 +1,6 @@
 {
   "name": "cinephilium-backend",
-  "version": "1.0.0",
+  "version": "6.1.0",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",

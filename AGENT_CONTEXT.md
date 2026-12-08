@@ -1,8 +1,8 @@
 # Контекст проекта для следующего агента
 
-**Дата среза:** 03.11.2026  
-**Версия:** 6.0.2  
-**Ветка:** `feature/p1-vibe-ratings`  
+**Дата среза:** 08.12.2026  
+**Версия:** 6.1.0  
+**Ветка:** `main`  
 **Репозиторий:** https://github.com/Fearrlesz/cinephilium-backend  
 **Фронтенд:** https://github.com/Fearrlesz/cinephilium-frontend
 
@@ -21,7 +21,7 @@
 - Бэкенд: Node.js + Express 5 + MongoDB (Mongoose 9), JWT, bcrypt, TMDB.
 - Фронтенд: отдельный репозиторий, React 18 (CRA 5), Vercel.
 - Прод: Render (API), MongoDB Atlas, Vercel (фронт).
-- Документация версии: backend `README.md` / `CHANGELOG.md` (сейчас 6.0.2).
+- Документация версии: backend `README.md` / `CHANGELOG.md` (сейчас 6.1.0).
 
 ### Ключевые продуктовые правила
 

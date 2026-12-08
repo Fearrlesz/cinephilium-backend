@@ -314,7 +314,19 @@ router.post('/:id/like', writeLimiter, validateObjectId('id'), authenticate, asy
   );
 
   if (!updated) {
-    throw new ValidationError('Вы уже лайкнули этот комментарий');
+    // Повторный лайк идемпотентен, как у рецензий (B4) и фильмов (B7):
+    // двойной клик не должен показывать ошибку. Перечитываем документ, чтобы
+    // отличить «уже лайкнул» от исчезнувшего/чужого комментария.
+    const fresh = await Comment.findById(comment._id).select('userId likes');
+    if (!fresh) throw new NotFoundError('Комментарий не найден');
+    if (fresh.userId.equals(liker)) {
+      throw new ValidationError('Нельзя лайкать себя');
+    }
+    if (fresh.likes.some(id => id.equals(liker))) {
+      return res.json({ liked: true, likes: fresh.likes.length });
+    }
+    // Недостижимо: выше разобраны все причины, по которым фильтр не сработал.
+    throw new NotFoundError('Комментарий не найден');
   }
 
   const points = req.isAdmin ? 3 : 1;

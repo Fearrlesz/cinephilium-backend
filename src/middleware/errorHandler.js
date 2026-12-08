@@ -59,6 +59,10 @@ function errorHandler(err, req, res, next) {
     });
 
     message = 'Ресурс уже существует';
+    // Конкретное поле важнее общего текста: при гонке двух регистраций
+    // пользователь должен увидеть «никнейм занят», а не «ресурс существует».
+    if (field === 'nickname') message = 'Этот никнейм уже занят';
+    else if (field === 'email') message = 'Этот email уже используется';
   } else if (err.type === 'entity.too.large') {
     statusCode = 413;
     code = 'PAYLOAD_TOO_LARGE';

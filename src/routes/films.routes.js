@@ -5,6 +5,7 @@ const Film    = require('../models/Film');
 const User    = require('../models/User');
 const Rating  = require('../models/Rating');
 const Watch   = require('../models/Watch');
+const WatchlistItem = require('../models/WatchlistItem');
 const FilmLike = require('../models/FilmLike');
 const { authenticate }   = require('../middleware/auth');
 const { validateObjectId } = require('../middleware/validate');
@@ -171,13 +172,32 @@ router.get('/:id', validateObjectId('id'), asyncHandler(async (req, res, next) =
 
   let userRating = null;
   let liked = false;
+  let inWatchlist = false;
+  let watchlistItemId = null;
+  let watched = false;
   const token = extractBearer(req);
   if (token) {
     try {
       const decoded = verifyAccessToken(token);
-      userRating = await Rating.findOne({ filmId: film._id, userId: decoded.userId });
-      // B7: сердечко — отдельная ось, поэтому отдельный запрос, а не из агрегатов.
-      liked = Boolean(await FilmLike.exists({ filmId: film._id, userId: decoded.userId }));
+      // DECISION: состояние зрителя для кнопок страницы фильма отдаётся здесь же.
+      // Раньше фронт выяснял «в watchlist ли фильм» и «смотрел ли я его»
+      // отдельными проходами по /watchlist/user и /watches/me страницами по 100:
+      // на большом дневнике это десятки последовательных запросов и мигающая
+      // кнопка «Проверяем дневник». Карточка уже знает `liked` и `userRating`,
+      // поэтому четыре состояния читаются одним параллельным пакетом.
+      // B7: сердечко — отдельная ось, поэтому отдельный FilmLike.exists, а не из агрегатов.
+      const [rating, filmLike, watchlistItem, watch] = await Promise.all([
+        Rating.findOne({ filmId: film._id, userId: decoded.userId }),
+        FilmLike.exists({ filmId: film._id, userId: decoded.userId }),
+        WatchlistItem.findOne({ filmId: film._id, userId: decoded.userId }).select('_id'),
+        Watch.exists({ filmId: film._id, userId: decoded.userId })
+      ]);
+      userRating = rating;
+      liked = Boolean(filmLike);
+      inWatchlist = Boolean(watchlistItem);
+      // _id нужен фронту для DELETE /api/watchlist/:id без поиска записи по страницам.
+      watchlistItemId = watchlistItem?._id ?? null;
+      watched = Boolean(watch);
     } catch { /* игнор */ }
   }
 
@@ -195,6 +215,10 @@ router.get('/:id', validateObjectId('id'), asyncHandler(async (req, res, next) =
     // `|| 0` — потому что агрегат возвращает сырой документ, без Mongoose-дефолтов.
     likesCount: film.likesCount || 0,
     liked,
+    // Состояние кнопок «Хочу посмотреть» / «Просмотрено» — одним запросом.
+    inWatchlist,
+    watchlistItemId,
+    watched,
     // C-1: своя оценка — тоже белый список, ip/weight не отдаём даже владельцу.
     userRating: userRating ? toPublicRating(userRating) : null
   });

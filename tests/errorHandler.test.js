@@ -157,6 +157,38 @@ test('E11000 пишет имя поля, но не продублированн�
     assert.ok(text.includes('email'), 'имя поля должно остаться в логе');
     assert.equal(res.statusCode, 409);
     assert.equal(res.body.error.code, 'CONFLICT');
+    assert.equal(res.body.error.message, 'Этот email уже используется');
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test('E11000 по nickname объясняет, что занят никнейм, а не «ресурс»', () => {
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    const err = Object.assign(
+      new Error('E11000 duplicate key error collection: db.users index: nickname_1 dup key'),
+      { code: 11000, keyPattern: { nickname: 1 }, keyValue: { nickname: 'Nick' } }
+    );
+    const res = {
+      headersSent: false,
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      }
+    };
+
+    errorHandler(err, { path: '/api/auth/register', method: 'POST' }, res, () => {});
+
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.body.error.message, 'Этот никнейм уже занят');
   } finally {
     console.warn = originalWarn;
   }

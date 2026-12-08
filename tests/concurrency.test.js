@@ -398,7 +398,7 @@ test('параллельные лайки комментария не дубли
   );
 
   const statuses = results.map(result => result.status).sort();
-  assert.deepEqual(statuses, [200, 400, 400, 400, 400], 'лайк проходит ровно один раз');
+  assert.deepEqual(statuses, [200, 200, 200, 200, 200], 'повторные лайки идемпотентны');
 
   const stored = await Comment.findById(comment._id).lean();
   assert.equal(stored.likes.length, 1);

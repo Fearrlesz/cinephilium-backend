@@ -494,6 +494,32 @@ test('лайк комментария к рецензии работает и н
   assert.equal(json.liked, true);
 });
 
+test('повторный лайк комментария идемпотентен и не начисляет баллы дважды', async () => {
+  // Как у рецензий (B4) и фильмов (B7): двойной клик не наказывается.
+  const author = await createUser();
+  const liker = await createUser();
+  const film = await createFilm('Повторный лайк комментария');
+  const comment = await Comment.create({
+    userId: author._id, filmId: film._id, text: 'Текст', status: 'approved'
+  });
+  const token = signAccessToken(liker._id);
+
+  const first = await call(`/api/comments/${comment._id}/like`, { method: 'POST', token });
+  const second = await call(`/api/comments/${comment._id}/like`, { method: 'POST', token });
+
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200, 'повторный лайк не должен отдавать 400');
+  assert.equal(second.json.liked, true);
+  assert.equal(second.json.likes, 1);
+
+  const stored = await Comment.findById(comment._id).lean();
+  assert.equal(stored.likes.length, 1);
+
+  const fresh = await User.findById(author._id).select('totalPoints counters.likesReceived');
+  assert.equal(fresh.totalPoints, 1, 'баллы начисляются один раз');
+  assert.equal(fresh.counters.likesReceived, 1);
+});
+
 // ─────────────────────────── МОДЕРАЦИЯ ───────────────────────────
 
 test('одобрение комментария к рецензии: счётчик растёт, событие НЕ создаётся', async () => {

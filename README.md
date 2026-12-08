@@ -3,7 +3,7 @@
 API кино-каталога: фильмы из TMDB, оценки по 15 критериям в 5 блоках, рецензии,
 комментарии, модерация и геймификация (баллы, достижения, рейтинг пользователей).
 
-Версия 5.9. Подробный список изменений этой итерации — в [CHANGELOG.md](./CHANGELOG.md).
+Версия 6.1.0. Подробный список изменений этой итерации — в [CHANGELOG.md](./CHANGELOG.md).
 
 ---
 
@@ -370,7 +370,7 @@ Stats после пометки пересчитывается явным bulk-�
 | GET | `/api/films` | — | `page`, `limit` (<=100), `sort=technical\|combined\|vibe\|new`; все фильмы + средние и три счётчика |
 | GET | `/api/films/top` | — | `sort`, `limit` (<=20); только участники оси, плюс `total` и `fallback` |
 | GET | `/api/films/search-by-title` | — | `title`, регистронезависимый поиск |
-| GET | `/api/films/:id` | — | детали + средние + `watchesCount` + `userRating` (если есть токен) |
+| GET | `/api/films/:id` | — | детали + средние + `watchesCount` + `userRating`, `liked`, `inWatchlist`, `watchlistItemId`, `watched` (если есть токен) |
 | GET | `/api/films/:id/ratings` | — | оценки фильма с авторами |
 | GET | `/api/films/:id/users` | — | кто оценивал |
 | POST | `/api/films/import` | access | импорт из TMDB, +2 балла (+5 админу) |
@@ -411,7 +411,7 @@ credits/медиа, в списки не попадают. Белый списо
 | POST | `/api/comments` | access | `{ targetType, targetId, text, parentId? }`; без `targetType` считается `film`; для `film` нужна оценка фильма — `403 RATING_REQUIRED_FOR_COMMENT` |
 | GET | `/api/comments?targetType=film\|review&targetId=…` | — | `{ items, pagination }`, корни + ответы; без `targetType` → 400 |
 | GET | `/api/comments/:filmId` | — | старый формат (массив), **только** комментарии к фильму |
-| POST | `/api/comments/:id/like` | access | лайк, +1 автору (не гейтится) |
+| POST | `/api/comments/:id/like` | access | лайк, +1 автору (не гейтится); повторный — `200` без баллов |
 
 Ошибки `POST /api/ratings` для двухступенчатой оценки:
 
@@ -516,7 +516,7 @@ user+film (уникальный индекс), в отличие от дневн
 |---|---|---|---|
 | POST | `/api/watchlist` | access | `{ filmId }` → `201`; повторное добавление → `200`; ответ `{ inWatchlist: true }` |
 | DELETE | `/api/watchlist/:id` | access | своё; уже удалённое/несуществующее → `200 { inWatchlist: false }`; чужое → 404 |
-| GET | `/api/watchlist/check/:filmId` | access | `{ inWatchlist: bool }` для кнопки на странице фильма |
+| GET | `/api/watchlist/check/:filmId` | access | `{ inWatchlist, itemId }` для кнопки и удаления на странице фильма |
 | GET | `/api/watchlist/user` | access | свой список, `page`, `limit` (<=100) |
 | GET | `/api/users/:id/watchlist` | — | публичный список; скрытый профиль без прав → `404 PROFILE_HIDDEN` |
 

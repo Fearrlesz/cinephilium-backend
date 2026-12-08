@@ -71,11 +71,17 @@ router.get('/user', authenticate, asyncHandler(async (req, res, next) => {
 }));
 
 // GET /api/watchlist/check/:filmId — состояние кнопки на странице фильма.
+// itemId отдаём вместе с флагом: без него удаление из списка вынуждало фронт
+// листать /watchlist/user страницами, чтобы найти _id записи.
 router.get('/check/:filmId', authenticate, validateObjectId('filmId'), asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
 
-  const exists = await WatchlistItem.exists({ userId: req.userId, filmId: req.params.filmId });
-  res.json({ inWatchlist: Boolean(exists), filmId: req.params.filmId });
+  const item = await WatchlistItem.findOne({ userId: req.userId, filmId: req.params.filmId }).select('_id');
+  res.json({
+    inWatchlist: Boolean(item),
+    itemId: item?._id ?? null,
+    filmId: req.params.filmId
+  });
 }));
 
 // DELETE /api/watchlist/:id — убрать из списка.
