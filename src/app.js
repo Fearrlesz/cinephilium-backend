@@ -33,6 +33,9 @@ const personsRoutes  = require('./routes/persons.routes');
 const studiosRoutes  = require('./routes/studios.routes');
 const recommendationsRoutes = require('./routes/recommendations.routes');
 const adminRecommendationsRoutes = require('./routes/adminRecommendations.routes');
+const seoRoutes         = require('./routes/seo.routes');
+const shellRoutes       = require('./routes/shell.routes');
+const ogRoutes          = require('./routes/og.routes');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 const asyncHandler = require('./utils/asyncHandler');
 
@@ -81,6 +84,12 @@ app.get('/api/poster/:size/*path', imageLimiter, (req, res) => {
   return tmdbImageHandler(compatReq, res);
 });
 
+// ===== OG-КАРТИНКИ =====
+// Превью ссылок для мессенджеров. Рендер дороже JSON, поэтому ведро лимита —
+// как у постеров (imageLimiter), и монтируется до общего: один пост в канале
+// дёргает картинку десятки раз, общий лимит 200/мин на этом заканчивается.
+app.use('/api/og', imageLimiter, ogRoutes);
+
 app.use(globalLimiter);                       // 2. общий лимит запросов
 app.use(express.json({ limit: bodyLimit }));  // 3. парсинг тела с лимитом
 app.use(cookieParser());                       // 4. cookie для refresh-токенов
@@ -108,6 +117,12 @@ app.use('/api/contact',  contactRoutes);
 // денормализованных Film.credits / Film.studios, справочники заполнит P8.
 app.use('/api/persons',  personsRoutes);
 app.use('/api/studios',  studiosRoutes);
+// SEO: sitemap.xml и его части. Публичные URL строятся от CLIENT_URL, на домене
+// фронтенда файл доступен через rewrite (vercel.json).
+app.use('/api/seo',      seoRoutes);
+// SEO: HTML с готовыми метаданными для страниц с ID. Сюда попадают только боты
+// (rewrite в vercel.json по user-agent) — человеку нужен работающий SPA.
+app.use('/api/seo/shell', shellRoutes);
 
 // ===== HEALTHCHECK =====
 app.get('/api/health', (req, res) => {
