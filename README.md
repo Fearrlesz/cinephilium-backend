@@ -594,6 +594,26 @@ user+film (уникальный индекс), в отличие от дневн
   `GET /api/watches/:filmId/count` приватностью не гейтятся.
 - Лог изменений — коллекция `PrivacyChangeLog`, TTL 180 дней.
 
+### Лента событий: данные для карточек
+
+`GET /api/events` отдаёт последние 50 событий и обогащает их одним пакетным
+проходом, чтобы фронтенду не нужно было делать N запросов на каждый слайд:
+
+- `userAvatar` — текущий аватар автора (ник остаётся снимком события);
+- `film` — канонический `Film.title`, фолбэк — снимок `Event.film`;
+- `filmPosterPath` — TMDB-путь; для старого фильма берётся `posterPath`, затем
+  `poster`;
+- `filmYear` — `number | null`; отсутствующий год не превращается в `0`;
+- `reviewTitle`, `reviewIsSpoiler` — только у `review`;
+- `commentExcerpt` — только у `comment`, до 180 символов с «…».
+
+Рецензии и комментарии подтягиваются только со `status: 'approved'`: если текст
+отклонили после создания события, заголовок и фрагмент в ленту не попадут.
+`hideFromFeed` по-прежнему исключает все события автора. Поля аддитивные:
+старый ответ остаётся валидным, а карточка умеет показать событие и без них.
+Запросы — четыре `find(...).$in` по Film/User/Review/Comment, без запросов в
+цикле. Проверка — `tests/privacy.test.js` (33 теста).
+
 ### Вкладки профиля и закреплённое достижение (B9)
 
 Карточка профиля компактная. `GET /api/users/:id` отдаёт только
@@ -645,7 +665,7 @@ user+film (уникальный индекс), в отличие от дневн
 | GET | `/api/users/:id/achievements` | — |
 | GET | `/api/users/me/achievements` | access |
 | GET | `/api/top/users` | — (`{ items, pagination }`, без `flagged`) |
-| GET | `/api/events` | — (последние 50) |
+| GET | `/api/events` | — (последние 50; поля для карточек) |
 | POST | `/api/admin/make` | access + `secretKey` |
 | GET/POST | `/api/admin/invites` | admin — список (без кодов) и выдача новых |
 | DELETE | `/api/admin/invites/:id` | admin — отозвать неиспользованный код |
@@ -713,7 +733,7 @@ npm run test:auth-cookie     # только F-AUTH (атрибуты cookie), т
 | `tests/comment-gating.test.js` | 15 |
 | `tests/review-gating.test.js` | 15 |
 | `tests/watch-diary.test.js` | 23 |
-| `tests/privacy.test.js` | 25 |
+| `tests/privacy.test.js` | 33 |
 | `tests/watchlist.test.js` | 17 |
 | `tests/film-likes.test.js` | 19 |
 | `tests/comment-targets.test.js` | 23 |

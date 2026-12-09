@@ -792,6 +792,23 @@ mongosh "$MONGODB_URI" --quiet --eval 'db.users.countDocuments({ "counters.vibes
 `GET /api/watches/user/:id` при скрытом профиле отдают `404 PROFILE_HIDDEN`. Свои
 эндпоинты дневника и счётчик по фильму не гейтятся. Подробности — CHANGELOG 5.5.
 
+### Лента событий — обогащение для карточек (сделано)
+
+`GET /api/events` отдаёт последние 50 событий и обогащает их пакетно:
+`userAvatar` (текущий аватар; ник остаётся снимком события), `film`
+(канонический `Film.title`, фолбэк — снимок), `filmPosterPath` (TMDB-путь,
+фолбэк `posterPath` → `poster`), `filmYear` (`number | null`), а также
+`reviewTitle`/`reviewIsSpoiler` только у `review` и `commentExcerpt`
+(≤180 символов + «…») только у `comment`.
+
+Четыре запроса `find(...).$in` по Film/User/Review/Comment, без запросов в
+цикле. Рецензии и комментарии берутся только со `status: 'approved'` — если
+текст отклонили позже, он не протечёт в ленту. `hideFromFeed` по-прежнему
+исключает все события автора. Контракт аддитивный: старый ответ остаётся
+валидным, фронт умеет показать событие и без новых полей. `filmYear` при
+отсутствующем годе отдаётся `null`, а не `0`. Подробности — CHANGELOG,
+«Лента событий — данные для карточек»; тесты — `tests/privacy.test.js` (33).
+
 ### B6 — watchlist (сделано)
 
 Отдельная коллекция `watchlistitem`, одна запись на пару user+film. `POST` и `DELETE`
@@ -926,7 +943,7 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 | `src/routes/watches.routes.js` | B5: создание/удаление/списки, `DIARY_PRIVATE`, `/:filmId/count`, гейт скрытого профиля |
 | `src/routes/watchlist.routes.js` | B6: идемпотентные `POST`/`DELETE`, `check`, свой список; `watchlistLimiter` |
 | `src/routes/reviews.routes.js` | B4: гейт по full, `ratingId` серверный, `isSpoiler`; необязательный `watchId` |
-| `src/routes/events.routes.js` | B-PRIVACY: фильтр `hideFromFeed` по `userId` |
+| `src/routes/events.routes.js` | B-PRIVACY: фильтр `hideFromFeed` по `userId`; обогащение ленты (`userAvatar`, `film`, `filmPosterPath`, `filmYear`, `reviewTitle`, `reviewIsSpoiler`, `commentExcerpt`) |
 | `src/routes/top.routes.js` | B-PRIVACY: скрытые профили исключены |
 | `src/routes/admin.routes.js` | B4/5: спойлер в очереди не скрывается; B8: `targetType` в очереди, событие approve только для film |
 | `src/routes/comments.routes.js` | B8: нормализация цели, гейт B3 только для film, `GET /api/comments` с пагинацией, старый `/:filmId` только film, проверки `parentId` |
@@ -950,7 +967,7 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 | `tests/comment-gating.test.js` | 15 тестов B3 (in-memory MongoDB) |
 | `tests/review-gating.test.js` | 15 тестов B4 (in-memory MongoDB) |
 | `tests/watch-diary.test.js` | 23 теста B5 (in-memory MongoDB) |
-| `tests/privacy.test.js` | 25 тестов B-PRIVACY (in-memory MongoDB) |
+| `tests/privacy.test.js` | 33 теста B-PRIVACY (in-memory MongoDB), включая обогащение ленты |
 | `tests/watchlist.test.js` | 17 тестов B6 (in-memory MongoDB) |
 | `tests/film-likes.test.js` | 21 тест B7 (in-memory MongoDB), включая B3 dry-run/пагинацию |
 | `tests/comment-targets.test.js` | 23 теста B8 (in-memory MongoDB) |
