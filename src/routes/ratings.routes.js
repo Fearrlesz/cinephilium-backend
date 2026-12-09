@@ -25,6 +25,7 @@ const { withPosterUrl } = require('../utils/poster');
 const { toPublicRating } = require('../utils/ratingView');
 const { createEvent, updateAchievements } = require('../utils/helpers');
 const { findOwnWatch, setWatchLink } = require('../utils/watchLink');
+const { invalidateRecommendationCaches } = require('../services/recommendations/cache');
 
 const asyncHandler = require('../utils/asyncHandler');
 const { NotFoundError, ValidationError, AppError } = require('../utils/errors');
@@ -39,6 +40,31 @@ const FULL_PAYLOAD_FIELDS = ['scores', 'genrePreset', 'blockWeights', 'textRevie
 
 function hasFullPayload(body = {}) {
   return FULL_PAYLOAD_FIELDS.some(field => body[field] !== undefined);
+}
+
+/**
+ * Сброс кэшей рекомендаций после записи оценки.
+ *
+ * DECISION: инвалидация висит на `finish`, а не на коде обработчика. Ответ уже
+ * отправлен, поэтому (а) сбой инвалидации физически не может превратить
+ * успешное сохранение в 500, (б) клиент не ждёт пересчёта. filmId на POST есть
+ * в теле, на DELETE в URL стоит id оценки — обработчик кладёт его в res.locals.
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ * @param {Function} next
+ */
+function attachRecommendationInvalidation(req, res, next) {
+  res.once('finish', () => {
+    if (res.statusCode >= 400) return;
+    const filmId = res.locals?.ratingFilmId || (req.body && req.body.filmId);
+    if (!filmId) return;
+    try {
+      invalidateRecommendationCaches({ userId: String(req.userId || ''), filmId: String(filmId) });
+    } catch (error) {
+      console.warn(`[recs] инвалидация после оценки не удалась: ${error.message}`);
+    }
+  });
+  next();
 }
 
 /**
@@ -119,7 +145,7 @@ async function consumeVibeSlot(userId) {
 }
 
 // POST /api/ratings
-router.post('/', writeLimiter, ratingLimiter, authenticate, asyncHandler(async (req, res, next) => {
+router.post('/', attachRecommendationInvalidation, writeLimiter, ratingLimiter, authenticate, asyncHandler(async (req, res, next) => {
   try {
     const body = req.body || {};
     const { filmId, vibe } = body;
@@ -473,7 +499,7 @@ router.post('/', writeLimiter, ratingLimiter, authenticate, asyncHandler(async (
 // иначе пользователь теряет 15 критериев и текст одним кликом. Отмена
 // возвращает счётчик vibe, снимает 2 балла, удаляет событие ленты и отвязывает
 // запись дневника; комментарии и рецензии не трогаем — это отдельные сущности.
-router.delete('/:id', writeLimiter, authenticate, validateObjectId('id'), asyncHandler(async (req, res, next) => {
+router.delete('/:id', attachRecommendationInvalidation, writeLimiter, authenticate, validateObjectId('id'), asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
 
   const rating = await Rating.findOne({ _id: req.params.id, userId: req.userId });
@@ -481,6 +507,10 @@ router.delete('/:id', writeLimiter, authenticate, validateObjectId('id'), asyncH
   if (!rating) {
     throw new NotFoundError('Оценка не найдена');
   }
+
+  // В URL — id оценки, а рекомендациям нужен id фильма. Инвалидатор читает
+  // именно res.locals.ratingFilmId.
+  res.locals.ratingFilmId = String(rating.filmId);
 
   if ((rating.completeness || 'full') !== 'vibe') {
     throw new AppError(

@@ -11,6 +11,10 @@ const { predictCandidate } = require('./predict');
 const { selectTop, toPublicRecommendation } = require('./rank');
 const { buildExplanation, buildAnchors, buildDetail } = require('./explain');
 const { loadUserContext, FILM_FIELDS } = require('./data');
+const { invalidateRecommendationCaches, registerInvalidator } = require('./cache');
+const { findSimilarFilms } = require('./similar');
+const { getGuestRecommendations } = require('./guest');
+const { getTasteMap } = require('./tasteMap');
 const { ValidationError, NotFoundError } = require('../../utils/errors');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -18,6 +22,21 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 // Кэш весов: ключ включает число и дату последней оценки, поэтому новая
 // оценка инвалидирует его сразу, а не через TTL.
 const weightsCache = new Map();
+
+// Оценка уже отфильтровала ключ кэша весов, но после удаления/сохранения
+// фидбэка старые записи этого пользователя остаются мусором. Сбрасываем их
+// по префиксу userId — из общего инвалидатора, чтобы роуты не знали про
+// внутреннее устройство кэша весов.
+registerInvalidator('weights-cache', ({ userId }) => {
+  if (!userId) {
+    weightsCache.clear();
+    return;
+  }
+  const prefix = `${userId}:`;
+  for (const key of weightsCache.keys()) {
+    if (key.startsWith(prefix)) weightsCache.delete(key);
+  }
+});
 
 /**
  * Собирает движок: признаки, IDF, векторы, единые веса, профиль.
@@ -391,6 +410,10 @@ async function saveFeedback(userId, filmId, action, options = {}) {
     { returnDocument: 'after', upsert: true, setDefaultsOnInsert: true }
   ).lean();
 
+  // Фидбэк меняет выдачу сразу: сбрасываем кэши, которые от него зависят.
+  // Инвалидация идемпотентна и не бросает — сохранение реакции важнее кэша.
+  invalidateRecommendationCaches({ userId: String(userId), filmId: String(filmId) });
+
   return {
     filmId: String(filmId),
     action,
@@ -416,6 +439,8 @@ async function undoFeedback(userId, filmId, options = {}) {
     { $set: { undoneAt: now } },
     { returnDocument: 'after' }
   ).lean();
+
+  invalidateRecommendationCaches({ userId: String(userId), filmId: String(filmId) });
 
   return { undone: Boolean(result), filmId: String(filmId) };
 }
@@ -566,6 +591,11 @@ module.exports = {
   undoFeedback,
   listFeedback,
   debugRecommendations,
+  // «Рекомендации везде»: похожие на фильм, гостевая подборка, карта вкуса.
+  findSimilarFilms,
+  getGuestRecommendations,
+  getTasteMap,
+  invalidateRecommendationCaches,
   // для офлайн-оценки и тестов
   buildEngine,
   scoreAll,

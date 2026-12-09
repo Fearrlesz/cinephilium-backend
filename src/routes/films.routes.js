@@ -29,6 +29,7 @@ const { loadFilmCommentPage } = require('../utils/commentPage');
 const { loadFilmReviewPage } = require('../utils/reviewPage');
 const { loadFilmUsersPage } = require('../utils/filmUsersPage');
 const { resolveViewer } = require('../utils/viewer');
+const recommendations = require('../services/recommendations');
 
 const asyncHandler = require('../utils/asyncHandler');
 const { NotFoundError, ValidationError } = require('../utils/errors');
@@ -253,6 +254,33 @@ router.get('/:id/page', validateObjectId('id'), asyncHandler(async (req, res, ne
     reviews: { items: reviews.reviews, pagination: reviews.pagination },
     users: { items: users.users, pagination: users.pagination }
   });
+}));
+
+// GET /api/films/:id/similar?limit=12 — «Похожее» на странице фильма.
+//
+// Токен не обязателен: гость видит те же соседи, что и все остальные. Если
+// токен есть, из выдачи вычитаются уже оценённые и просмотренные фильмы
+// зрителя. Сам расчёт от пользователя не зависит (только признаки фильма и
+// агрегированные stats), поэтому кэшируется на час.
+//
+// DECISION: похожесть считается без профиля и без чужих оценок — «Похожее» на
+// публичной странице не должно зависеть от приватности чьих-то оценок.
+router.get('/:id/similar', validateObjectId('id'), asyncHandler(async (req, res, next) => {
+  if (checkValidation(req, next)) return;
+
+  const viewer = await resolveViewer(req);
+  const { items, meta } = await recommendations.findSimilarFilms({
+    filmId: req.params.id,
+    limit: req.query.limit,
+    viewerId: viewer.viewerId,
+    req,
+  });
+
+  // У гостя ответ одинаков для всех — его можно кэшировать на 5 минут.
+  // Авторизованному он персонализирован исключениями: public-кэш запрещён.
+  res.set('Cache-Control', viewer.viewerId ? 'private, no-store' : 'public, max-age=300');
+  res.set('X-Recommendation-Cache', meta.cached ? 'hit' : 'miss');
+  return res.json({ items, meta });
 }));
 
 // GET /api/films/:id

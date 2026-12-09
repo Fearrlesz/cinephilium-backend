@@ -151,7 +151,7 @@
      /api/users/me/pinned-achievement`; `400 ACHIEVEMENT_NOT_EARNED` для неполученного;
      потерянное достижение читается как `null` с `[WARN]`.
    - Миграция `scripts/add-pinned-achievement.js` — нужна до деплоя.
-   - **366 тестов, все зелёные** (см. §8).
+   - **585 тестов, все зелёные** (см. §8).
 
 13. **6.0 — серверные фильтры каталога — реализованы в этой ветке.**
     - `GET /api/films` принимает `q` (экранированный regex по `title`, до 100),
@@ -304,6 +304,45 @@
        удалить переменную. Если фронт проксирует `/api` на свой origin —
        поставить `COOKIE_SAMESITE=lax`: cookie станет first-party и переживёт
        любые блокировки сторонних cookie.
+
+ 22. **B10 — рекомендации везде: похожее, гость, карта вкуса — эта ветка.**
+     - `GET /api/films/:id/similar?limit=12` — item-to-item. Вектор фильма
+       (`features.extractFilmFeatures` + `buildVector`) считается против снимка
+       каталога: IDF по всем фильмам строится один раз и живёт 10 минут
+       (`config.similar.catalogTtlMs`). Score = `0.8 * косинус + 0.2 * популярность`,
+       где популярность — байесовская по `stats`, а не по лайкам. Фильмы без
+       голосов (`votesCount = 0 && vibesCount = 0`) в основную корзину не
+       попадают — только добором по популярности, иначе холодный каталог
+       «похожих» состоял бы из случайных пустышек. Авторизованному вычитаются
+       уже оценённые и просмотренные (`meta.excluded`). `reasons` — до 3 строк:
+       `тот же режиссёр` / `общий актёр` / `общий сценарист` / `общий композитор` /
+       `жанр: драма` / `1990-е`.
+     - `GET /api/recommendations/guest?limit=12` — публичный, без токена.
+       Байесовская популярность × жанровый MMR (`lambda = 0.7`, штраф за жанр
+       сверх 2 в выдаче). Ответ безличный: ни `userId`, ни профиля, ни
+       предсказаний — только `{ film, score, reasons }`. `Cache-Control:
+       public, max-age=600`.
+     - `GET /api/recommendations/profile-summary` — «карта вкуса» владельца:
+       топ-5 жанров, топ-5 людей (режиссёры/актёры), топ-3 десятилетия, средний
+       балл, `generousGenre` / `strictGenre` (жанр с ≥ 3 оценками). Порог
+       `minRatings = 10`; ниже — `remainingForPersonal` для прогресса в профиле.
+     - Кэши (`services/recommendations/cache.js`): пул «похожих» 1 ч / 500
+       ключей, гостевая выдача 10 мин / 8, карта вкуса 5 мин / 500, снимок
+       каталога 10 мин. Персональные ответы всегда `no-store`; гостевые —
+       публичный кэш; `/similar` для авторизованного — `private, no-store`.
+       `X-Recommendation-Cache: hit|miss` для отладки.
+     - Инвалидация не блокирует запись: `attachRecommendationInvalidation`
+       вешается на `res.once('finish')` в `POST /api/ratings` и
+       `DELETE /api/ratings/:id` и сбрасывает пул «похожих» по `filmId`,
+       гостевую выдачу и кэш весов; `saveFeedback`/`undoFeedback` делают то же.
+       Оценка нового фильма влияет на выдачу сразу, без ожидания TTL.
+     - Приватность: «похожее» считается по агрегированным `stats` фильма, не по
+       индивидуальным оценкам, поэтому скрытые профили на него не влияют.
+     - Тесты: `tests/similar-films.test.js` (7), `tests/profile-summary.test.js`
+       (5), `tests/guest-recommendations.test.js` (6) — включая рекурсивную
+       проверку отсутствия личных полей в гостевом ответе. Замер p95:
+       `node scripts/bench-recommendations.js` (не входит в `npm test`).
+     - Миграций нет: новых полей в схемах не появилось.
 
 > Важно: миграция уже прошла. Не запускай её на проде «на всякий случай». Для проверки
 > достаточно `countDocuments` из §7.
@@ -603,7 +642,7 @@ mongosh "$MONGODB_URI" --quiet --eval 'db.users.countDocuments({ "counters.vibes
 
 ## 8. Тесты
 
-- Всего **366**: 113 в старых файлах + 17 в `tests/vibe-rating.test.js` (B1)
+- Всего **585**: 113 в старых файлах + 17 в `tests/vibe-rating.test.js` (B1)
   + 14 в `tests/film-aggregates.test.js` (B2) + 15 в `tests/comment-gating.test.js` (B3)
   + 15 в `tests/review-gating.test.js` (B4) + 23 в `tests/watch-diary.test.js` (B5)
   + 25 в `tests/privacy.test.js` (B-PRIVACY) + 17 в `tests/watchlist.test.js` (B6)
@@ -612,7 +651,9 @@ mongosh "$MONGODB_URI" --quiet --eval 'db.users.countDocuments({ "counters.vibes
   + 5 в `tests/rating-privacy.test.js` (C-1) + 6 в `tests/poster-cors.test.js`
   (CORS постеров) + 15 в `tests/rate-limit-ip.test.js` (C-2)
   + 14 в `tests/concurrency.test.js` (C-3) + 10 в `tests/auth-bootstrap.test.js` (C-4)
-  + 4 в `tests/film-card-fields.test.js` + 3 в `tests/auth-cookie.test.js` (F-AUTH).
+  + 4 в `tests/film-card-fields.test.js` + 3 в `tests/auth-cookie.test.js` (F-AUTH)
+  + 7 в `tests/similar-films.test.js` + 5 в `tests/profile-summary.test.js`
+  + 6 в `tests/guest-recommendations.test.js` (B10).
 - Внешняя Mongo не нужна ни одному файлу ниже: тринадцать поднимают
   `mongodb-memory-server`, `poster-cors` и `rate-limit-ip` работают вообще без БД:
 
