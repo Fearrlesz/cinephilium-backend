@@ -31,6 +31,8 @@ const topRoutes      = require('./routes/top.routes');
 const contactRoutes  = require('./routes/contact.routes');
 const personsRoutes  = require('./routes/persons.routes');
 const studiosRoutes  = require('./routes/studios.routes');
+const recommendationsRoutes = require('./routes/recommendations.routes');
+const adminRecommendationsRoutes = require('./routes/adminRecommendations.routes');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 const asyncHandler = require('./utils/asyncHandler');
 
@@ -93,6 +95,10 @@ app.use('/api/ratings',  ratingsRoutes);
 app.use('/api/watches',  watchesRoutes);
 app.use('/api/watchlist', watchlistRoutes);
 app.use('/api/users',    usersRoutes);
+// Рекомендации v1: личные, только для авторизованных. Админский debug
+// монтируется ДО /api/admin, чтобы не попасть под его catch-all.
+app.use('/api/recommendations', recommendationsRoutes);
+app.use('/api/admin/recommendations', adminRecommendationsRoutes);
 app.use('/api/admin',    adminRoutes);
 app.use('/api/tmdb',     tmdbRoutes);
 app.use('/api/events',   eventsRoutes);
