@@ -11,7 +11,55 @@ const recommendations = require('../services/recommendations');
 
 const router = express.Router();
 
-// Рекомендации — всегда личные: без авторизации их не существует.
+/**
+ * Общий разбор ?limit= для рекомендаций. Потолок берётся из секции конфига:
+ * у гостевой подборки и у персональной выдачи он разный.
+ * @param {any} rawLimit
+ * @param {{ maxLimit: number }} section
+ * @returns {number|undefined}
+ */
+function parseLimit(rawLimit, section) {
+  if (rawLimit === undefined) return undefined;
+  const limit = Number.parseInt(rawLimit, 10);
+  if (!Number.isFinite(limit) || limit < 1) {
+    throw new ValidationError('limit должен быть целым положительным числом');
+  }
+  return Math.min(limit, section.maxLimit);
+}
+
+// PUBLIC: гостевая подборка. Авторизация не нужна и не проверяется — в ответе
+// нет ни одного пользовательского поля, только агрегаты фильмов.
+router.get(
+  '/guest',
+  asyncHandler(async (req, res) => {
+    const result = await recommendations.getGuestRecommendations({
+      limit: parseLimit(req.query.limit, config.guest),
+      req,
+    });
+    // Одинаковый ответ для всех: 10 минут публичного кэша (столько же живёт
+    // внутрипроцессный кэш сервиса).
+    res.set('Cache-Control', 'public, max-age=600');
+    return res.json(result);
+  })
+);
+
+// PRIVATE: «Карта вкуса». Заголовок ставится до authenticate, чтобы no-store
+// был и на 401/500: персональный роут не должен попадать в публичный кэш ни
+// при каком статусе.
+router.get(
+  '/profile-summary',
+  (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  },
+  authenticate,
+  asyncHandler(async (req, res) => {
+    const { cached, ...summary } = await recommendations.getTasteMap(req.userId);
+    return res.json(summary);
+  })
+);
+
+// Всё, что ниже, — личное: без токена не существует.
 router.use(authenticate);
 
 const CHANNELS = ['personal', 'explore', 'all'];
@@ -23,15 +71,7 @@ const CHANNELS = ['personal', 'explore', 'all'];
 router.get(
   '/',
   asyncHandler(async (req, res) => {
-    const rawLimit = req.query.limit;
-    let limit;
-    if (rawLimit !== undefined) {
-      limit = Number.parseInt(rawLimit, 10);
-      if (!Number.isFinite(limit) || limit < 1) {
-        throw new ValidationError('limit должен быть целым положительным числом');
-      }
-      if (limit > config.output.maxLimit) limit = config.output.maxLimit;
-    }
+    const limit = parseLimit(req.query.limit, config.output);
 
     const channel = req.query.channel === undefined ? 'personal' : String(req.query.channel);
     if (!CHANNELS.includes(channel)) {
