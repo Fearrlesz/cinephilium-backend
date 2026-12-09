@@ -11,9 +11,9 @@ const KIND_HUMAN = {
 };
 
 const CONFIDENCE_HUMAN = {
-  low: 'низкая',
-  medium: 'средняя',
-  high: 'высокая',
+  low: 'сомневается',
+  medium: 'почти уверен',
+  high: 'уверен',
 };
 
 /**
@@ -30,7 +30,7 @@ function buildExplanation(item, profile) {
   const neighbors = (item._raw && item._raw.neighbors) || [];
 
   if (!item.hasEvidence || neighbors.length === 0) {
-    return 'Мало данных: ни одна ваша оценка не связана с этим фильмом общими признаками. Позиция исследовательская — это не прогноз вкуса.';
+    return 'Мало данных: Кадрик пока не видит связи — ни одна ваша оценка не пересекается с этим фильмом общими признаками. Это исследовательская позиция, а не прогноз вкуса.';
   }
 
   const sorted = neighbors
@@ -46,16 +46,16 @@ function buildExplanation(item, profile) {
   // чем выдавать жанровое совпадение за «похожесть».
   if (strong.length > 0) {
     if (quoted.length === 1) {
-      parts.push(`Похоже на вашу оценку ${quoted[0]}`);
+      parts.push(`Кадрик опирается на вашу оценку ${quoted[0]}`);
     } else {
       const last = quoted.pop();
-      parts.push(`Похоже на ваши оценки ${quoted.join(', ')} и ${last}`);
+      parts.push(`Кадрик опирается на ваши оценки ${quoted.join(', ')} и ${last}`);
     }
   } else if (quoted.length === 1) {
-    parts.push(`Жанровое пересечение с вашей оценкой ${quoted[0]}`);
+    parts.push(`Кадрик видит только жанровое пересечение с вашей оценкой ${quoted[0]}`);
   } else {
     const last = quoted.pop();
-    parts.push(`Жанровое пересечение с вашими оценками ${quoted.join(', ')} и ${last}`);
+    parts.push(`Кадрик видит только жанровое пересечение с вашими оценками ${quoted.join(', ')} и ${last}`);
   }
 
   const intentNeighbor = chosen.find((neighbor) => neighbor.isIntent);
@@ -81,7 +81,7 @@ function buildExplanation(item, profile) {
     parts.push(`прогноз ${item.predictedVibe} против вашей средней ${evidence.userMeanVibe}`);
   }
 
-  parts.push(`уверенность ${CONFIDENCE_HUMAN[item.confidenceLabel] || 'низкая'}`);
+  parts.push(`Кадрик ${CONFIDENCE_HUMAN[item.confidenceLabel] || 'сомневается'}`);
   return `${parts.join('; ')}.`;
 }
 
