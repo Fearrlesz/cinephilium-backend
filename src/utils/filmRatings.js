@@ -14,8 +14,10 @@ const FILM_RATINGS_FILTER = { weight: { $ne: 0 } };
  * исключает скрытые профили) — и find, и countDocuments получают его вместе
  * с базовым фильтром, поэтому pagination.total остаётся честным.
  */
-async function listFilmRatings(filmId, req, { select, populate, extraFilter = {} }) {
-  const { page, limit, skip } = parsePaging(req.query);
+async function listFilmRatings(filmId, req, { select, populate, extraFilter = {}, paging } = {}) {
+  // paging задаётся вызывающим, когда страница приходит не из req.query:
+  // бандл страницы фильма берёт отдельные commentPage/reviewPage/usersPage.
+  const { page, limit, skip } = paging || parsePaging(req?.query);
   const filter = { filmId, ...FILM_RATINGS_FILTER, ...extraFilter };
 
   const [ratings, total] = await Promise.all([

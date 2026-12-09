@@ -17,6 +17,8 @@ const { toPublicReview } = require('../utils/reviewView');
 const { requireRatingForFilm } = require('../utils/ratingGate');
 const { findOwnWatch, setWatchLink } = require('../utils/watchLink');
 const { parsePaging, paginationMeta } = require('../utils/paging');
+// Страница рецензий фильма — общая с бандлом страницы фильма.
+const { loadFilmReviewPage } = require('../utils/reviewPage');
 
 const asyncHandler = require('../utils/asyncHandler');
 const { NotFoundError, ValidationError } = require('../utils/errors');
@@ -189,55 +191,16 @@ router.get('/details/:id', validateObjectId('id'), asyncHandler(async (req, res,
 router.get('/:filmId', validateObjectId('filmId'), asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
 
-  try {
-    let isAdmin = false;
-    let viewerId = null;
-    const token = extractBearer(req);
-    if (token) {
-      try {
-        const decoded = verifyAccessToken(token);
-        viewerId = decoded.userId;
-        const user = await User.findById(viewerId).select('isAdmin');
-        isAdmin = user?.isAdmin || false;
-      } catch { /* игнор */ }
-    }
+  // Выборка страницы — в utils/reviewPage: те же правила видимости черновиков
+  // нужны бандлу страницы фильма (GET /api/films/:id/page).
+  const { page, limit, skip } = parsePaging(req.query);
+  const { reviews, pagination } = await loadFilmReviewPage({
+    filmId: req.params.filmId,
+    req,
+    page, limit, skip
+  });
 
-    // Свой черновик автор должен видеть в карточке фильма сразу после отправки,
-    // иначе он «исчезает» до модерации. Чужие pending по-прежнему скрыты.
-    const visibility = isAdmin
-      ? {}
-      : viewerId
-        ? { $or: [{ status: 'approved' }, { status: 'pending', userId: viewerId }] }
-        : { status: 'approved' };
-
-    const { page, limit, skip } = parsePaging(req.query);
-
-    // DECISION: один и тот же filter идёт в find и countDocuments. Иначе
-    // count считал бы все рецензии фильма, включая чужие pending, и pages
-    // обещал бы страницы, которых зритель не увидит.
-    const filter = { filmId: req.params.filmId, ...visibility };
-
-    const [reviews, total] = await Promise.all([
-      Review.find(filter)
-        .populate('userId', 'nickname isAdmin')
-        .populate('filmId', 'title poster posterPath')
-        .populate('ratingId', REVIEW_RATING_SELECT)
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit),
-      Review.countDocuments(filter)
-    ]);
-
-    res.json({
-      reviews: reviews.map(review => ({
-        ...toPublicReview(review),
-        filmId: withPosterUrl(review.filmId, req)
-      })),
-      pagination: paginationMeta({ page, limit, total })
-    });
-  } catch (error) {
-    throw error;
-  }
+  res.json({ reviews, pagination });
 }));
 
 // POST /api/reviews/:id/like
