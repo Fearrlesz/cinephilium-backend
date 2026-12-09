@@ -435,6 +435,122 @@ test('hideFromFeed скрывает события автора, снятие ф
   assert.equal(restored.json.length, 2, 'снятие флага не вернуло события');
 });
 
+// ─────────────────── ЛЕНТА: ДАННЫЕ ДЛЯ КАРТОЧЕК ───────────────────
+
+test('GET /api/events отдаёт карточке постер, год и аватар', async () => {
+  const user = await createUser({ avatar: '/avatars/me.png' });
+  const film = await createFilm('Дюна: Часть вторая');
+  await Film.updateOne({ _id: film._id }, { $set: { year: 2024, posterPath: '/dune.jpg' } });
+
+  await call('/api/ratings', {
+    method: 'POST', token: signAccessToken(user._id),
+    body: { filmId: String(film._id), vibe: 8 }
+  });
+
+  const { status, json } = await call('/api/events');
+  assert.equal(status, 200);
+  assert.equal(json.length, 1);
+
+  const [event] = json;
+  assert.equal(event.type, 'vibe');
+  assert.equal(event.film, 'Дюна: Часть вторая');
+  assert.equal(event.filmPosterPath, '/dune.jpg');
+  assert.equal(event.filmYear, 2024);
+  assert.equal(event.userAvatar, '/avatars/me.png');
+});
+
+test('постер берётся из legacy-поля poster, если posterPath пуст', async () => {
+  const user = await createUser();
+  const film = await createFilm('Старый постер');
+  await Film.updateOne({ _id: film._id }, {
+    $set: { poster: 'https://image.tmdb.org/t/p/w500/legacy.jpg' }
+  });
+  await Event.create({
+    type: 'film_add', user: user.nickname, userId: user._id,
+    film: film.title, filmId: film._id
+  });
+
+  const { json } = await call('/api/events');
+  assert.equal(json[0].filmPosterPath, '/legacy.jpg');
+});
+
+test('фильм без года отдаёт filmYear: null, а не 0', async () => {
+  const user = await createUser();
+  const film = await createFilm('Без года');
+  await Event.create({
+    type: 'film_add', user: user.nickname, userId: user._id,
+    film: film.title, filmId: film._id
+  });
+
+  const { json } = await call('/api/events');
+  assert.equal(json[0].filmYear, null);
+});
+
+test('рецензия и комментарий приходят с текстом для карточки', async () => {
+  const author = await createUser();
+  const film = await createFilm('Текст');
+  const rating = await createRating({ userId: author._id, filmId: film._id });
+  const review = await Review.create({
+    userId: author._id, filmId: film._id, ratingId: rating._id,
+    title: 'Тихая мощь', text: 'Слово '.repeat(80), isSpoiler: true, status: 'approved'
+  });
+  const comment = await Comment.create({
+    userId: author._id, filmId: film._id,
+    text: 'Очень длинный комментарий '.repeat(20), status: 'approved'
+  });
+  await Event.create([
+    {
+      type: 'review', user: author.nickname, userId: author._id,
+      film: film.title, filmId: film._id, contentId: review._id
+    },
+    {
+      type: 'comment', user: author.nickname, userId: author._id,
+      film: film.title, filmId: film._id, contentId: comment._id
+    }
+  ]);
+
+  const { json } = await call('/api/events');
+  const reviewEvent = json.find(event => event.type === 'review');
+  const commentEvent = json.find(event => event.type === 'comment');
+
+  assert.equal(reviewEvent.reviewTitle, 'Тихая мощь');
+  assert.equal(reviewEvent.reviewIsSpoiler, true);
+  assert.ok(commentEvent.commentExcerpt.length <= 181, 'фрагмент комментария не обрезан');
+  assert.ok(commentEvent.commentExcerpt.endsWith('…'), 'фрагмент не помечен многоточием');
+  assert.equal('reviewTitle' in commentEvent, false);
+  assert.equal('commentExcerpt' in reviewEvent, false);
+});
+
+test('отклонённая рецензия не отдаёт заголовок в ленту', async () => {
+  const author = await createUser();
+  const film = await createFilm('Отклонённая');
+  const rating = await createRating({ userId: author._id, filmId: film._id });
+  const review = await Review.create({
+    userId: author._id, filmId: film._id, ratingId: rating._id,
+    title: 'Не выйдет', text: 'Слово '.repeat(80), status: 'rejected'
+  });
+  await Event.create({
+    type: 'review', user: author.nickname, userId: author._id,
+    film: film.title, filmId: film._id, contentId: review._id
+  });
+
+  const { json } = await call('/api/events');
+  assert.equal(json[0].reviewTitle, '');
+});
+
+test('достижение без фильма не ломает обогащение', async () => {
+  const user = await createUser();
+  await Event.create({
+    type: 'achievement', user: user.nickname, userId: user._id,
+    metadata: { achievements: ['Первый вайб'] }
+  });
+
+  const { json } = await call('/api/events');
+  assert.equal(json[0].film, '');
+  assert.equal(json[0].filmPosterPath, '');
+  assert.equal(json[0].filmYear, null);
+});
+
 test('миграция Event.userId матчит по нику и идемпотентна', async () => {
   const author = await createUser();
   const film = await createFilm('Миграция');
