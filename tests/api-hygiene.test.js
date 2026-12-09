@@ -1,9 +1,12 @@
-// Тесты гигиены публичных API: границы limit, типы query, закрытый поиск TMDB.
+// Тесты гигиены публичных API: границы limit, типы query, закрытый поиск TMDB,
+// курсорная пагинация ленты и кэш фасетов каталога.
 //
 // Проверяем именно то, что раньше падало в 500 или утекало наружу:
 //   • GET /api/films/top?limit=-1 уходил в $limit:-1;
 //   • GET /api/films/search-by-title?title[]=a давал CastError;
-//   • GET /api/tmdb/search был открыт и отдавал сырой ответ TMDB.
+//   • GET /api/tmdb/search был открыт и отдавал сырой ответ TMDB;
+//   • GET /api/events не умел листать ленту и всегда отдавал 50 событий;
+//   • GET /api/films/facets агрегировал всю коллекцию на каждый заход.
 process.env.NODE_ENV = 'test';
 process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/placeholder';
 process.env.JWT_ACCESS_SECRET = 'api-hygiene-test-access';
@@ -31,6 +34,7 @@ let baseUrl;
 let dbPath;
 let User;
 let Film;
+let Event;
 
 const originalFetch = global.fetch;
 let tmdbCalls;
@@ -51,6 +55,35 @@ async function createUser() {
     password: await bcrypt.hash('password123', 4),
     nickname: `hygiene${userSeq}`
   });
+}
+
+// Событие ленты. createdAt задаём явно: пагинация проверяется по времени,
+// а не по скорости записи в memory-сервер.
+async function createEvent({ user, createdAt, filmId } = {}) {
+  return Event.create({
+    type: 'rating',
+    user: user.nickname,
+    userId: user._id,
+    film: 'Снимок названия',
+    filmId: filmId || undefined,
+    score: 8,
+    createdAt
+  });
+}
+
+// Минимальный ответ TMDB для POST /api/films/import.
+function tmdbFilm(overrides = {}) {
+  return {
+    id: 550,
+    title: 'Бойцовский клуб',
+    release_date: '1999-10-15',
+    poster_path: '/poster.jpg',
+    overview: 'Описание',
+    genres: [{ name: 'Драма' }],
+    credits: { crew: [], cast: [] },
+    videos: { results: [] },
+    ...overrides
+  };
 }
 
 let ipSeq = 1;
@@ -99,8 +132,9 @@ before(async () => {
 
   User = require('../src/models/User');
   Film = require('../src/models/Film');
+  Event = require('../src/models/Event');
 
-  await Promise.all([User.init(), Film.init()]);
+  await Promise.all([User.init(), Film.init(), Event.init()]);
 
   server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
@@ -108,7 +142,7 @@ before(async () => {
 });
 
 beforeEach(async () => {
-  await Promise.all([User.deleteMany({}), Film.deleteMany({})]);
+  await Promise.all([User.deleteMany({}), Film.deleteMany({}), Event.deleteMany({})]);
 });
 
 afterEach(() => {
@@ -274,4 +308,199 @@ test('GET /api/tmdb/search повторяет запрос с v3-ключом, �
   assert.equal(tmdbCalls[0].options.headers.Authorization, `Bearer ${process.env.TMDB_READ_TOKEN}`);
   assert.equal(new URL(tmdbCalls[1].href).searchParams.get('api_key'), process.env.TMDB_API_KEY);
   assert.equal(tmdbCalls[1].options.headers.Authorization, undefined);
+});
+
+// ───────────────────────── курсорная пагинация ленты ─────────────────────────
+
+test('GET /api/events остаётся массивом: старый клиент не замечает пагинацию', async () => {
+  const user = await createUser();
+  await createEvent({ user, createdAt: new Date('2026-01-01T10:00:00Z') });
+
+  const { status, json } = await call('/api/events');
+
+  assert.equal(status, 200);
+  assert.ok(Array.isArray(json), 'ответ GET /api/events — массив событий');
+  assert.equal(json.length, 1);
+});
+
+test('GET /api/events: limit по умолчанию 30, а не прежние 50', async () => {
+  const user = await createUser();
+  const base = Date.UTC(2026, 0, 1, 10, 0, 0);
+  for (let index = 0; index < 35; index += 1) {
+    // Последовательные секунды: порядок в выдаче детерминирован.
+    await createEvent({ user, createdAt: new Date(base + index * 1000) });
+  }
+
+  const { status, json } = await call('/api/events');
+
+  assert.equal(status, 200);
+  assert.equal(json.length, 30);
+});
+
+test('GET /api/events/page листает ленту курсором без дублей и потерь', async () => {
+  const user = await createUser();
+  const film = await Film.create({ tmdbId: 550, title: 'Бойцовский клуб', year: 1999 });
+  const base = Date.UTC(2026, 0, 1, 12, 0, 0);
+
+  const created = [];
+  for (let index = 0; index < 5; index += 1) {
+    created.push(await createEvent({ user, filmId: film._id, createdAt: new Date(base + index * 1000) }));
+  }
+
+  const seen = [];
+  let query = '?limit=2';
+
+  for (let guard = 0; guard < 10; guard += 1) {
+    const { status, json } = await call(`/api/events/page${query}`);
+    assert.equal(status, 200);
+    assert.equal(json.limit, 2);
+    seen.push(...json.items.map(event => String(event._id)));
+
+    if (!json.nextBefore) {
+      assert.equal(json.nextBeforeId, null);
+      break;
+    }
+
+    // Курсор ведёт на следующую страницу: before + beforeId границы.
+    query = `?limit=2&before=${encodeURIComponent(json.nextBefore)}&beforeId=${json.nextBeforeId}`;
+  }
+
+  assert.equal(seen.length, 5, 'все события дошли до клиента');
+  assert.equal(new Set(seen).size, 5, 'ни одно событие не пришло дважды');
+  assert.deepEqual(seen, created.map(event => String(event._id)).reverse(), 'порядок — от новых к старым');
+
+  // Обогащение карточки не потерялось на второй странице.
+  const last = await call('/api/events?limit=2');
+  assert.equal(last.json[0].film, 'Бойцовский клуб');
+});
+
+test('GET /api/events/page: события с одинаковым createdAt не теряются', async () => {
+  const user = await createUser();
+  const sameMoment = new Date('2026-02-01T09:00:00.000Z');
+
+  const created = [];
+  for (let index = 0; index < 3; index += 1) {
+    created.push(await createEvent({ user, createdAt: sameMoment }));
+  }
+
+  const seen = [];
+  let query = '?limit=1';
+
+  for (let guard = 0; guard < 10; guard += 1) {
+    const { status, json } = await call(`/api/events/page${query}`);
+    assert.equal(status, 200);
+    seen.push(...json.items.map(event => String(event._id)));
+
+    if (!json.nextBefore) break;
+    query = `?limit=1&before=${encodeURIComponent(json.nextBefore)}&beforeId=${json.nextBeforeId}`;
+  }
+
+  assert.equal(seen.length, 3, 'beforeId отдаёт события той же миллисекунды');
+  assert.equal(new Set(seen).size, 3);
+});
+
+test('GET /api/events скрывает события авторов с privacy.hideFromFeed', async () => {
+  const visible = await createUser();
+  const hidden = await createUser();
+  await User.updateOne({ _id: hidden._id }, { $set: { 'privacy.hideFromFeed': true } });
+
+  const visibleEvent = await createEvent({ user: visible, createdAt: new Date('2026-03-01T10:00:00Z') });
+  await createEvent({ user: hidden, createdAt: new Date('2026-03-01T10:00:01Z') });
+
+  const list = await call('/api/events');
+  assert.equal(list.status, 200);
+  assert.deepEqual(list.json.map(event => String(event._id)), [String(visibleEvent._id)]);
+
+  const page = await call('/api/events/page');
+  assert.equal(page.status, 200);
+  assert.deepEqual(page.json.items.map(event => String(event._id)), [String(visibleEvent._id)]);
+});
+
+test('GET /api/events: невалидные limit и курсоры → 400, а не 500 и не тихий дефолт', async () => {
+  for (const query of ['?limit=0', '?limit=51', '?limit=-1', '?limit=abc', '?limit=2.5', '?limit=10&limit=20']) {
+    const { status, json } = await call(`/api/events${query}`);
+    assert.equal(status, 400, `${query} должен давать 400`);
+    assert.equal(json.error.code, 'VALIDATION_ERROR', `${query}: код ошибки контракта`);
+  }
+
+  const badDate = await call('/api/events?before=вчера');
+  assert.equal(badDate.status, 400);
+  assert.equal(badDate.json.error.code, 'VALIDATION_ERROR');
+
+  const badId = await call('/api/events/page?before=2026-01-01T00:00:00.000Z&beforeId=not-an-id');
+  assert.equal(badId.status, 400);
+  assert.equal(badId.json.error.code, 'VALIDATION_ERROR');
+
+  const badPageLimit = await call('/api/events/page?limit=51');
+  assert.equal(badPageLimit.status, 400);
+  assert.equal(badPageLimit.json.error.code, 'VALIDATION_ERROR');
+});
+
+test('GET /api/events принимает limit в допустимых границах', async () => {
+  const user = await createUser();
+  const base = Date.UTC(2026, 0, 1, 10, 0, 0);
+  for (let index = 0; index < 3; index += 1) {
+    await createEvent({ user, createdAt: new Date(base + index * 1000) });
+  }
+
+  const one = await call('/api/events?limit=1');
+  assert.equal(one.status, 200);
+  assert.equal(one.json.length, 1);
+
+  const fifty = await call('/api/events?limit=50');
+  assert.equal(fifty.status, 200);
+  assert.equal(fifty.json.length, 3);
+
+  const pageOne = await call('/api/events/page?limit=1');
+  assert.equal(pageOne.status, 200);
+  assert.equal(pageOne.json.items.length, 1);
+  assert.ok(pageOne.json.nextBefore);
+});
+
+// ───────────────────────── кэш фасетов каталога ─────────────────────────
+
+test('GET /api/films/facets кэшируется и не агрегирует повторно в течение TTL', async () => {
+  await Film.create({ tmdbId: 1, title: 'Драма', year: 2001, genres: ['Драма'] });
+  await Film.create({ tmdbId: 2, title: 'Комедия', year: 2010, genres: ['Комедия'] });
+
+  // Считаем обращения к модели, а не к HTTP: важно, что второй запрос не
+  // запускает aggregate, а не что он «быстрее».
+  const originalAggregate = Film.aggregate;
+  let aggregateCalls = 0;
+  Film.aggregate = function patchedAggregate(...args) {
+    aggregateCalls += 1;
+    return originalAggregate.apply(this, args);
+  };
+
+  try {
+    const first = await call('/api/films/facets');
+    assert.equal(first.status, 200);
+    assert.equal(aggregateCalls, 2, 'первый запрос считает жанры и годы');
+    assert.equal(first.json.genres.length, 2);
+
+    const second = await call('/api/films/facets');
+    assert.equal(second.status, 200);
+    assert.equal(aggregateCalls, 2, 'второй запрос отдан из кэша, агрегации нет');
+    assert.deepEqual(second.json, first.json);
+
+    // Импорт нового фильма — единственное, что меняет фасеты в этом контуре.
+    const user = await createUser();
+    const token = signAccessToken(user._id);
+    installTmdbMock(tmdbFilm({ id: 550, title: 'Нуар', genres: [{ name: 'Нуар' }] }));
+
+    const imported = await call('/api/films/import', {
+      method: 'POST',
+      token,
+      body: { tmdbId: 550 }
+    });
+    assert.equal(imported.status, 201);
+
+    const third = await call('/api/films/facets');
+    assert.equal(third.status, 200);
+    assert.equal(aggregateCalls, 4, 'после импорта кэш сброшен и фасеты пересчитаны');
+    assert.equal(third.json.genres.some(genre => genre.value === 'Нуар'), true);
+  } finally {
+    Film.aggregate = originalAggregate;
+    global.fetch = originalFetch;
+  }
 });

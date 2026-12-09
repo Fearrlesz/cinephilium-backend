@@ -1,4 +1,5 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const Event   = require('../models/Event');
 const User    = require('../models/User');
 const Film    = require('../models/Film');
@@ -7,12 +8,18 @@ const Comment = require('../models/Comment');
 
 const { posterPathFromUrl } = require('../utils/poster');
 const asyncHandler = require('../utils/asyncHandler');
+const { ValidationError } = require('../utils/errors');
 
 const router = express.Router();
 
 // Длина фрагмента комментария для карточки ленты. Карточка показывает две
 // строки, но запас нужен на десктопе и на случай длинного слова без пробелов.
 const COMMENT_EXCERPT_LIMIT = 180;
+
+// Курсорная пагинация ленты. Раньше роут всегда отдавал 50 событий: лента
+// листалась только «показать ещё» на клиенте, а старые события были недоступны.
+const DEFAULT_EVENT_LIMIT = 30;
+const MAX_EVENT_LIMIT = 50;
 
 function excerpt(value, limit = COMMENT_EXCERPT_LIMIT) {
   const text = String(value || '').replace(/\s+/g, ' ').trim();
@@ -119,13 +126,80 @@ async function enrichEvents(events) {
   });
 }
 
-// GET /api/events
-// DECISION: B-PRIVACY/I1 — hideFromFeed скрывает ВСЕ события автора
-// (vibe, rating, review, comment, achievement, film_add). Фильтрация на чтении:
-// снял флаг — события вернулись.
-// Фильтруем по userId, а не по нику: ник — отображаемое имя, а не связь
-// (DECISION B-PRIVACY/event-userid, вариант A).
-router.get('/', asyncHandler(async (req, res, next) => {
+/**
+ * Разбирает limit из query.
+ *
+ * DECISION: невалидный limit — это 400, а не тихое приведение к дефолту.
+ * Клиент, который прислал limit=-1 или limit=abc, должен узнать об ошибке в
+ * своём коде, а не получить 30 событий и решить, что так и задумано. Старые
+ * клиенты limit не передают вовсе — для них значение остаётся дефолтным.
+ */
+function parseEventLimit(raw) {
+  if (raw === undefined || raw === '') return DEFAULT_EVENT_LIMIT;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+    throw new ValidationError('limit должен быть целым числом от 1 до 50');
+  }
+  const limit = Number(raw);
+  if (limit < 1 || limit > MAX_EVENT_LIMIT) {
+    throw new ValidationError('limit должен быть целым числом от 1 до 50');
+  }
+  return limit;
+}
+
+function parseBefore(raw) {
+  if (raw === undefined || raw === '') return null;
+  if (typeof raw !== 'string') {
+    throw new ValidationError('Курсор before должен быть датой в формате ISO');
+  }
+  const before = new Date(raw);
+  if (Number.isNaN(before.getTime())) {
+    throw new ValidationError('Курсор before должен быть датой в формате ISO');
+  }
+  return before;
+}
+
+// Необязательный tie-breaker. Без него два события, созданные в одну
+// миллисекунду, на границе страницы можно потерять: before — строгий $lt.
+function parseBeforeId(raw) {
+  if (raw === undefined || raw === '') return null;
+  if (typeof raw !== 'string' || !/^[0-9a-fA-F]{24}$/.test(raw)) {
+    throw new ValidationError('Курсор beforeId должен быть идентификатором события');
+  }
+  return new mongoose.Types.ObjectId(raw);
+}
+
+/**
+ * Собирает фильтр страницы событий: приватность + курсор.
+ *
+ * DECISION: ответ GET /api/events остаётся массивом (обратная совместимость),
+ * а курсоры наружу отдаёт только /api/events/page. Поэтому в массиве нет
+ * nextBefore — клиент берёт createdAt и _id последнего элемента сам.
+ */
+function buildCursorFilter(before, beforeId) {
+  if (!before) return {};
+
+  // Курсор без tie-breaker — строгий $lt по createdAt: событие, созданное
+  // ровно в before, уже было на предыдущей странице.
+  if (!beforeId) return { createdAt: { $lt: before } };
+
+  return {
+    $or: [
+      { createdAt: { $lt: before } },
+      { createdAt: before, _id: { $lt: beforeId } }
+    ]
+  };
+}
+
+async function loadEventsPage(query) {
+  const limit = parseEventLimit(query.limit);
+  const before = parseBefore(query.before);
+  const beforeId = parseBeforeId(query.beforeId);
+
+  // DECISION: B-PRIVACY/I1 — hideFromFeed скрывает ВСЕ события автора
+  // (vibe, rating, review, comment, achievement, film_add). Фильтрация на чтении:
+  // снял флаг — события вернулись.
+  // Фильтруем по userId, а не по нику: ник — отображаемое имя, а не связь
+  // (DECISION B-PRIVACY/event-userid, вариант A).
   const hidden = await User.find({ 'privacy.hideFromFeed': true }).select('_id').lean();
 
   // DECISION: legacy-события без userId остаются видимыми осознанно: скрытость
@@ -133,12 +207,51 @@ router.get('/', asyncHandler(async (req, res, next) => {
   // Это долг данных, а не код: если scripts/check-legacy-events.js показывает
   // count > 0 на проде, записи нужно дотянуть add-event-userid.js, а не менять
   // выдачу. Миграция add-event-userid закрывает этот разрыв.
-  const filter = hidden.length > 0
+  const visibility = hidden.length > 0
     ? { userId: { $nin: hidden.map(user => user._id) } }
     : {};
 
-  const events = await Event.find(filter).sort({ createdAt: -1 }).limit(50);
-  res.json(await enrichEvents(events));
+  // limit + 1 — дешёвый признак «есть ли следующая страница»: отдельный
+  // countDocuments по ленте не нужен, а лишний документ не отдаём.
+  const events = await Event.find({ ...visibility, ...buildCursorFilter(before, beforeId) })
+    .sort({ createdAt: -1, _id: -1 })
+    .limit(limit + 1)
+    .lean();
+
+  const hasMore = events.length > limit;
+  const pageEvents = hasMore ? events.slice(0, limit) : events;
+  const last = pageEvents[pageEvents.length - 1] || null;
+
+  return {
+    items: await enrichEvents(pageEvents),
+    limit,
+    hasMore,
+    nextBefore: hasMore && last ? new Date(last.createdAt).toISOString() : null,
+    nextBeforeId: hasMore && last ? String(last._id) : null
+  };
+}
+
+// GET /api/events
+// Ответ — массив, как и раньше: старый фронтенд ничего не заметит.
+// Новые параметры (before, beforeId, limit) аддитивны.
+router.get('/', asyncHandler(async (req, res) => {
+  const page = await loadEventsPage(req.query);
+  res.json(page.items);
+}));
+
+// GET /api/events/page — тот же список плюс курсор следующей страницы.
+// Порядок объявления не важен (у / нет параметра), но /page стоит первым,
+// чтобы маршрут читался как основной API пагинации.
+router.get('/page', asyncHandler(async (req, res) => {
+  const page = await loadEventsPage(req.query);
+  res.json({
+    items: page.items,
+    nextBefore: page.nextBefore,
+    // Аддитивное поле: без него события с одинаковым createdAt теряются
+    // на границе страницы. Клиент, который его не знает, работает как раньше.
+    nextBeforeId: page.nextBeforeId,
+    limit: page.limit
+  });
 }));
 
 module.exports = router;

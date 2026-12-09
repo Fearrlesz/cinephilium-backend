@@ -131,7 +131,24 @@ router.get('/search-by-title', asyncHandler(async (req, res, next) => {
 
 // GET /api/films/facets
 // ДОЛЖЕН быть до /:id — иначе :id перехватит "facets".
-router.get('/facets', asyncHandler(async (req, res) => {
+//
+// DECISION: фасеты считаются по всей коллекции (два aggregate с $unwind/$group),
+// а меняются только при импорте фильма. Держим результат в памяти процесса на
+// 10 минут: это убирает повторную агрегацию на каждый заход в каталог, когда
+// пользователь ходит по страницам и возвращается.
+//
+// DECISION: in-process Map, а не Redis. Бэкенд — один инстанс на Render; ключ
+// общий на все запросы, потому что форма ответа от query не зависит. При
+// горизонтальном масштабировании кэш придётся вынести, но контракт роута при
+// этом не изменится.
+//
+// DECISION: в кэше лежит Promise, а не готовый объект. Два одновременных
+// запроса на холодном кэше не запускают две агрегации — второй ждёт первый.
+const FACETS_CACHE_TTL_MS = 10 * 60 * 1000;
+const FACETS_CACHE_KEY = 'all';
+const facetsCache = new Map();
+
+async function computeFacets() {
   const [genreRows, yearRows] = await Promise.all([
     Film.aggregate([
       { $unwind: '$genres' },
@@ -144,7 +161,7 @@ router.get('/facets', asyncHandler(async (req, res) => {
     ])
   ]);
 
-  res.json({
+  return {
     genres: genreRows
       .filter(row => row._id)
       .map(row => ({ value: row._id, count: row.count })),
@@ -152,7 +169,34 @@ router.get('/facets', asyncHandler(async (req, res) => {
       min: yearRows[0]?.min ?? null,
       max: yearRows[0]?.max ?? null
     }
+  };
+}
+
+function getFacets() {
+  const now = Date.now();
+  const cached = facetsCache.get(FACETS_CACHE_KEY);
+
+  if (cached && cached.expiresAt > now) return cached.promise;
+  // Просроченную запись удаляем сразу: иначе reject внутри промиса оставит
+  // в Map запись, которую никто не перезапишет до следующего запроса.
+  if (cached) facetsCache.delete(FACETS_CACHE_KEY);
+
+  const promise = computeFacets().catch(error => {
+    // Ошибку не кэшируем: следующий запрос должен попробовать снова.
+    facetsCache.delete(FACETS_CACHE_KEY);
+    throw error;
   });
+
+  facetsCache.set(FACETS_CACHE_KEY, { promise, expiresAt: now + FACETS_CACHE_TTL_MS });
+  return promise;
+}
+
+function clearFacetsCache() {
+  facetsCache.clear();
+}
+
+router.get('/facets', asyncHandler(async (req, res) => {
+  res.json(await getFacets());
 }));
 
 // GET /api/films/:id
@@ -514,6 +558,11 @@ router.post('/import', writeLimiter, authenticate, [
   body('tmdbId').isInt({ min: 1 }).withMessage('Некорректный ID фильма')
 ], asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
+
+  // Любой импорт может изменить набор жанров и границы годов (новый фильм или
+  // обогащение старого), поэтому кэш фасетов сбрасываем до записи. Сброс до
+  // ошибки безвреден: следующий запрос просто пересчитает фасеты.
+  clearFacetsCache();
 
   const filmData = await fetchFilm(req.body.tmdbId);
 
