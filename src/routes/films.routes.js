@@ -2,37 +2,38 @@ const express = require('express');
 const mongoose = require('mongoose');
 const { body } = require('express-validator');
 const Film    = require('../models/Film');
-const User    = require('../models/User');
 const Rating  = require('../models/Rating');
-const Watch   = require('../models/Watch');
-const WatchlistItem = require('../models/WatchlistItem');
 const FilmLike = require('../models/FilmLike');
 const { authenticate }   = require('../middleware/auth');
 const { validateObjectId } = require('../middleware/validate');
-const { writeLimiter, likeLimiter, extractBearer } = require('../middleware/security');
-const { verifyAccessToken } = require('../utils/jwt');
+const { writeLimiter, likeLimiter } = require('../middleware/security');
 const { incCounter } = require('../utils/counters');
 const {
   SORT_AXES,
   sortFieldFor,
   FILM_CARD_PROJECTION,
-  FILM_DETAIL_PROJECTION,
   thinSortProjection,
   participantFilter,
-  shapeFilmAggregates,
-  shapeFilmDetail
+  shapeFilmAggregates
 } = require('../utils/filmAggregates');
 const { addPoints }  = require('../utils/points');
 const { createEvent, updateAchievements } = require('../utils/helpers');
 const { fetchFilm, buildCreateFields, buildEnrichment } = require('../services/tmdb/filmPayload');
 const { withPosterUrl } = require('../utils/poster');
 const { toPublicFilm } = require('../utils/filmView');
-const { toPublicRating } = require('../utils/ratingView');
 const { listFilmRatings } = require('../utils/filmRatings');
+// Карточка фильма, тред комментариев, страница рецензий и «все оценки» —
+// общие с бандлом GET /api/films/:id/page. Роуты ниже только форматируют ответ.
+const { loadFilmDetail } = require('../services/filmDetailView');
+const { loadFilmCommentPage } = require('../utils/commentPage');
+const { loadFilmReviewPage } = require('../utils/reviewPage');
+const { loadFilmUsersPage } = require('../utils/filmUsersPage');
+const { resolveViewer } = require('../utils/viewer');
 
 const asyncHandler = require('../utils/asyncHandler');
 const { NotFoundError, ValidationError } = require('../utils/errors');
 const { checkValidation } = require('../utils/validate');
+const { parsePaging, pagingFromQuery } = require('../utils/paging');
 
 const router = express.Router();
 
@@ -199,6 +200,61 @@ router.get('/facets', asyncHandler(async (req, res) => {
   res.json(await getFacets());
 }));
 
+// GET /api/films/:id/page — вся страница фильма одним ответом.
+//
+// Зачем: экран делал пять параллельных запросов (карточка, люди, комментарии,
+// рецензии, /auth/me). Здесь те же данные собираются на сервере теми же
+// функциями, что и старые роуты: loadFilmDetail (карточка + состояние зрителя),
+// loadFilmCommentPage, loadFilmReviewPage, loadFilmUsersPage. Старые роуты
+// остаются как есть — новый не заменяет их контракт, а экономит раунд-трипы.
+//
+// Пагинация у трёх списков своя (commentPage/commentLimit и т.д.), потому что
+// «Загрузить ещё» двигает только один список, не перезагружая остальные.
+router.get('/:id/page', validateObjectId('id'), asyncHandler(async (req, res, next) => {
+  if (checkValidation(req, next)) return;
+
+  const commentPaging = pagingFromQuery(req.query, {
+    pageKey: 'commentPage', limitKey: 'commentLimit', defaultLimit: 10, maxLimit: 50
+  });
+  const reviewPaging = pagingFromQuery(req.query, {
+    pageKey: 'reviewPage', limitKey: 'reviewLimit', defaultLimit: 10, maxLimit: 50
+  });
+  const usersPaging = pagingFromQuery(req.query, {
+    pageKey: 'usersPage', limitKey: 'usersLimit', defaultLimit: 20, maxLimit: 100
+  });
+
+  // Зритель разрешается один раз: и комментарии, и рецензии смотрят на
+  // isAdmin/viewerId, второй запрос User.findById за тем же флагом не нужен.
+  const viewer = await resolveViewer(req);
+
+  const [film, comments, reviews, users] = await Promise.all([
+    loadFilmDetail({ filmId: req.params.id, req }),
+    loadFilmCommentPage({ filmId: req.params.id, viewer, ...commentPaging }),
+    loadFilmReviewPage({ filmId: req.params.id, req, viewer, ...reviewPaging }),
+    loadFilmUsersPage({ filmId: req.params.id, paging: usersPaging })
+  ]);
+
+  res.json({
+    film,
+    // Состояние зрителя продублировано отдельным объектом: карточка фильма —
+    // публичные данные, и фронту удобно держать `user` отдельным кэш-ключом,
+    // не инвалидируя публичную часть. Гость получает null/false.
+    user: {
+      liked: film.liked,
+      inWatchlist: film.inWatchlist,
+      watchlistItemId: film.watchlistItemId,
+      watched: film.watched,
+      userRating: film.userRating
+    },
+    // Три списка — один формат { items, pagination }: фронту не нужны разные
+    // имена полей у соседних секций одного ответа. Исходные ответы старых
+    // роутов ({ reviews }, { users }, { comments }) не меняются.
+    comments: { items: comments.items, pagination: comments.pagination },
+    reviews: { items: reviews.reviews, pagination: reviews.pagination },
+    users: { items: users.users, pagination: users.pagination }
+  });
+}));
+
 // GET /api/films/:id
 // DECISION: B2/6.1 — на странице фильма отсутствующее среднее отдаётся нулём
 // (язык B1: 0 = «не вычислено», DECISION 2A), а не null и не отсутствием поля:
@@ -208,64 +264,7 @@ router.get('/facets', asyncHandler(async (req, res) => {
 router.get('/:id', validateObjectId('id'), asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
 
-  const [film] = await Film.aggregate([
-    { $match: { _id: new mongoose.Types.ObjectId(String(req.params.id)) } },
-    { $project: FILM_DETAIL_PROJECTION }
-  ]);
-  if (!film) throw new NotFoundError('Фильм не найден');
-
-  let userRating = null;
-  let liked = false;
-  let inWatchlist = false;
-  let watchlistItemId = null;
-  let watched = false;
-  const token = extractBearer(req);
-  if (token) {
-    try {
-      const decoded = verifyAccessToken(token);
-      // DECISION: состояние зрителя для кнопок страницы фильма отдаётся здесь же.
-      // Раньше фронт выяснял «в watchlist ли фильм» и «смотрел ли я его»
-      // отдельными проходами по /watchlist/user и /watches/me страницами по 100:
-      // на большом дневнике это десятки последовательных запросов и мигающая
-      // кнопка «Проверяем дневник». Карточка уже знает `liked` и `userRating`,
-      // поэтому четыре состояния читаются одним параллельным пакетом.
-      // B7: сердечко — отдельная ось, поэтому отдельный FilmLike.exists, а не из агрегатов.
-      const [rating, filmLike, watchlistItem, watch] = await Promise.all([
-        Rating.findOne({ filmId: film._id, userId: decoded.userId }),
-        FilmLike.exists({ filmId: film._id, userId: decoded.userId }),
-        WatchlistItem.findOne({ filmId: film._id, userId: decoded.userId }).select('_id'),
-        Watch.exists({ filmId: film._id, userId: decoded.userId })
-      ]);
-      userRating = rating;
-      liked = Boolean(filmLike);
-      inWatchlist = Boolean(watchlistItem);
-      // _id нужен фронту для DELETE /api/watchlist/:id без поиска записи по страницам.
-      watchlistItemId = watchlistItem?._id ?? null;
-      watched = Boolean(watch);
-    } catch { /* игнор */ }
-  }
-
-  // DECISION: B5/6 — «N просмотров» публично и считает ВСЕ записи дневника,
-  // включая записи пользователей с weight: 0: дневник не гейтится и не взвешивается,
-  // анти-накрутка живёт в агрегатах оценок, а сортировки по просмотрам нет.
-  // Считаем отдельным запросом по индексу filmId, чтобы не трогать агрегаты B2.
-  const watchesCount = await Watch.countDocuments({ filmId: film._id });
-
-  res.json({
-    ...withPosterUrl(shapeFilmDetail(film), req),
-    watchesCount,
-    // DECISION: B7/2A — likesCount публичный агрегат и считает только лайки
-    // с weight > 0. Это НЕ counters.filmLikes (тот считает действия человека).
-    // `|| 0` — потому что агрегат возвращает сырой документ, без Mongoose-дефолтов.
-    likesCount: film.likesCount || 0,
-    liked,
-    // Состояние кнопок «Хочу посмотреть» / «Просмотрено» — одним запросом.
-    inWatchlist,
-    watchlistItemId,
-    watched,
-    // C-1: своя оценка — тоже белый список, ip/weight не отдаём даже владельцу.
-    userRating: userRating ? toPublicRating(userRating) : null
-  });
+  res.json(await loadFilmDetail({ filmId: req.params.id, req }));
 }));
 
 // POST /api/films/:id/like — поставить сердечко (идемпотентно).
@@ -415,44 +414,76 @@ router.get('/:id/ratings', validateObjectId('id'), asyncHandler(async (req, res,
 router.get('/:id/users', validateObjectId('id'), asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
 
-  try {
-    // DECISION: «Все оценки» — это список людей, а не вклад в среднее.
-    // Скрытый профиль в нём не показываем; исключаем его id на уровне запроса,
-    // чтобы countDocuments и find работали одним фильтром и pagination.total
-    // не обещал страниц, которых нет. Сами оценки при этом остаются в /ratings
-    // и в агрегате фильма.
-    const hiddenUsers = await User.find({ 'privacy.hideProfile': true }).select('_id').lean();
-    const extraFilter = hiddenUsers.length > 0
-      ? { userId: { $nin: hiddenUsers.map(user => user._id) } }
-      : {};
+  // DECISION: «Все оценки» — это список людей, а не вклад в среднее.
+  // Скрытый профиль в нём не показываем. Логика (и приватность) — в
+  // utils/filmUsersPage: тот же список отдаёт бандл страницы фильма.
+  const { users, pagination } = await loadFilmUsersPage({
+    filmId: req.params.id,
+    paging: parsePaging(req.query)
+  });
 
-    // Те же оценки, что и /ratings, но лёгкая проекция для модалки «Все оценки».
-    const { ratings, pagination } = await listFilmRatings(req.params.id, req, {
-      populate: { path: 'userId', select: 'nickname isAdmin' },
-      select: 'combinedScore technicalScore completeness',
-      extraFilter
-    });
-
-    const result = ratings.map(r => ({
-      user: {
-        _id:      r.userId?._id,
-        nickname: r.userId?.nickname || 'Пользователь',
-        isAdmin:  r.userId?.isAdmin || false
-      },
-      rating: {
-        _id:            r._id,
-        finalScore:     r.combinedScore ?? r.technicalScore ?? 0,
-        technicalScore: r.technicalScore,
-        combinedScore:  r.combinedScore,
-        completeness:   r.completeness || 'full'
-      }
-    }));
-
-    res.json({ users: result, pagination });
-  } catch (err) {
-    throw err;
-  }
+  res.json({ users, pagination });
 }));
+
+// GET /api/films?ids=<id,id,...> — батч-выборка карточек по списку id.
+//
+// Зачем: страница критика (и любой список «фильмы по id») знает только id и
+// делала N+1: по одному GET /films/:id на каждую рецензию — только ради постера.
+// Здесь тот же FILM_CARD_PROJECTION, что у каталога, и порядок запроса
+// сохраняется: фронт рисует список в порядке метаданных, а не ответа Mongo.
+const IDS_BATCH_LIMIT = 50;
+
+function parseIdsParam(raw) {
+  const parts = Array.isArray(raw) ? raw : [raw];
+  const ids = [];
+
+  for (const part of parts) {
+    if (typeof part !== 'string') throw new ValidationError('Параметр ids должен быть строкой');
+    for (const chunk of part.split(',')) {
+      const id = chunk.trim();
+      if (id) ids.push(id);
+    }
+  }
+
+  return [...new Set(ids)];
+}
+
+async function loadFilmCardsByIds({ ids, req }) {
+  const valid = [];
+  const invalid = [];
+
+  for (const id of ids) {
+    if (mongoose.Types.ObjectId.isValid(id)) valid.push(id);
+    else invalid.push(id);
+  }
+
+  // Лимит проверяется после отбрасывания мусора: 50 валидных id — предел
+  // одного ответа. Это защита от «пришли весь каталог одним запросом».
+  if (valid.length > IDS_BATCH_LIMIT) {
+    throw new ValidationError(`Не больше ${IDS_BATCH_LIMIT} id в одном запросе`);
+  }
+
+  if (valid.length === 0) return { films: [], missing: invalid };
+
+  const rows = await Film.aggregate([
+    { $match: { _id: { $in: valid.map(id => new mongoose.Types.ObjectId(id)) } } },
+    { $project: FILM_CARD_PROJECTION }
+  ]);
+
+  const byId = new Map(rows.map(row => [String(row._id), row]));
+  const films = [];
+  const missing = [...invalid];
+
+  // Порядок — ровно тот, что просил клиент. Ненайденные id попадают в missing,
+  // а не молча сдвигают список.
+  for (const id of valid) {
+    const row = byId.get(String(id));
+    if (row) films.push(withPosterUrl(shapeFilmAggregates(row), req));
+    else missing.push(id);
+  }
+
+  return { films, missing };
+}
 
 // GET /api/films
 // DECISION: B2/6A — каталог показывает ВСЕ фильмы, включая неоценённые: иначе
@@ -465,6 +496,14 @@ router.get('/:id/users', validateObjectId('id'), asyncHandler(async (req, res, n
 // F8/catalog: q/genre/yearFrom/yearTo/rated фильтруют реальную выдачу,
 // total считается после фильтров, а не по всей коллекции.
 router.get('/', asyncHandler(async (req, res, next) => {
+  // Ветка батча не пересекается с каталогом: либо ids, либо фильтры/пагинация.
+  if (req.query.ids !== undefined) {
+    const ids = parseIdsParam(req.query.ids);
+    if (ids.length === 0) throw new ValidationError('Параметр ids пуст');
+    const { films, missing } = await loadFilmCardsByIds({ ids, req });
+    return res.json({ films, missing, requested: ids.length });
+  }
+
   const sort  = req.query.sort || 'technical';
   const page  = Math.max(1, parseInt(req.query.page, 10) || 1);
   const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
