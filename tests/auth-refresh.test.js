@@ -1,4 +1,5 @@
 process.env.NODE_ENV = 'test';
+process.env.JWT_ACCESS_TTL = '12h';
 process.env.MONGODB_URI = 'mongodb://127.0.0.1/cinephilium-test-auth-refresh';
 process.env.JWT_ACCESS_SECRET = 'test-jwt-access-secret';
 process.env.JWT_REFRESH_SECRET = 'test-jwt-refresh-secret';
@@ -115,6 +116,7 @@ test('2. refresh rotates the stored hash and returns a new access token and cook
     expiresAt: new Date(Date.now() + 86400000)
   };
   const oldHash = session.tokenHash;
+  const oldExpiry = session.expiresAt;
   await withOverrides([
     [Session, 'findOne', async () => session],
     [Session, 'updateOne', async (filter, update) => {
@@ -132,6 +134,9 @@ test('2. refresh rotates the stored hash and returns a new access token and cook
     assert.notEqual(newToken, oldToken);
     assert.notEqual(session.tokenHash, oldHash);
     assert.equal(session.tokenHash, hashToken(newToken));
+    // Скользящая сессия: refresh продлевает expiresAt, а не только хеш.
+    assert.ok(session.expiresAt > oldExpiry, 'expiresAt должен продлеваться');
+    assert.ok(session.expiresAt.getTime() > Date.now() + 29 * 86400000);
   });
 });
 
@@ -206,9 +211,9 @@ test('7. refresh after logout-all rejects the old refresh token', async () => {
   });
 });
 
-test('8. access token expires in 15 minutes', () => {
+test('8. access token lives 12 hours by default', () => {
   const payload = jwt.decode(signAccessToken(new mongoose.Types.ObjectId()));
-  assert.equal(payload.exp - payload.iat, 15 * 60);
+  assert.equal(payload.exp - payload.iat, 12 * 60 * 60);
 });
 
 test('9. expired access token cannot access /me', async () => {

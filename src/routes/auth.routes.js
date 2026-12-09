@@ -11,7 +11,6 @@ const { authLimiter, registerLimiter } = require('../middleware/security');
 const { authenticate } = require('../middleware/auth');
 const {
   EXCLUSIVE_NICKNAME,
-  JWT_REFRESH_TTL_DAYS,
   REGISTRATION_MODE
 } = require('../config/env');
 const asyncHandler = require('../utils/asyncHandler');
@@ -25,7 +24,11 @@ const {
 const { checkValidation } = require('../utils/validate');
 const { hashToken, normalizeInviteCode } = require('../utils/tokens');
 const { signAccessToken, signRefreshToken, verifyRefreshToken } = require('../utils/jwt');
-const { setRefreshCookie, clearRefreshCookie } = require('../utils/cookies');
+const {
+  setRefreshCookie,
+  clearRefreshCookie,
+  REFRESH_TTL_MS
+} = require('../utils/cookies');
 const { toPublicSelf } = require('../utils/userView');
 
 const router = express.Router();
@@ -46,7 +49,7 @@ async function issueTokens(user, req, res) {
     userId: user._id,
     userAgent: req.get('user-agent'),
     ip: req.ip,
-    expiresAt: new Date(now.getTime() + JWT_REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000)
+    expiresAt: new Date(now.getTime() + REFRESH_TTL_MS)
   });
   const refreshToken = signRefreshToken(user._id, session._id);
   session.tokenHash = hashToken(refreshToken);
@@ -378,9 +381,20 @@ router.post('/refresh', asyncHandler(async (req, res) => {
   }
 
   const newRefreshToken = signRefreshToken(payload.userId, payload.sessionId);
+  // DECISION: сессия скользящая. Продлеваем и запись в базе, и cookie: пока
+  // человек заходит хотя бы раз в JWT_REFRESH_TTL_DAYS, вход не теряется.
+  // Раньше expiresAt ставился только при логине, поэтому «30 дней» на деле
+  // означали 30 дней от входа, а не от последней активности.
+  const sessionExpiresAt = new Date(now.getTime() + REFRESH_TTL_MS);
   const rotation = await Session.updateOne(
     { _id: session._id, tokenHash: hashToken(refreshToken), expiresAt: { $gt: now } },
-    { $set: { tokenHash: hashToken(newRefreshToken), lastUsedAt: now } }
+    {
+      $set: {
+        tokenHash: hashToken(newRefreshToken),
+        lastUsedAt: now,
+        expiresAt: sessionExpiresAt
+      }
+    }
   );
   if (rotation.modifiedCount !== 1) {
     clearRefreshCookie(res);

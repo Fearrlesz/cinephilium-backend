@@ -14,7 +14,7 @@ API кино-каталога: фильмы из TMDB, оценки по 15 кр
 | Runtime | Node.js >= 20.19 |
 | HTTP | Express 5 |
 | БД | MongoDB + Mongoose 9 |
-| Авторизация | JWT (access 15 мин + refresh 30 дней в HttpOnly cookie), bcrypt |
+| Авторизация | JWT (access 12 ч + refresh 30 дней скользящий в HttpOnly cookie), bcrypt |
 | Регистрация | никнейм + пароль по инвайт-коду, без почты и SMTP |
 | Валидация | express-validator + ручные проверки в роутах |
 | Безопасность | helmet, express-rate-limit, NoSQL-санитайзер, CORS по списку |
@@ -65,8 +65,9 @@ npm start                 # http://localhost:3000/api/health
 | `PORT` | 3000 | |
 | `CORS_ORIGIN` | `CLIENT_URL` или `http://localhost:3000` | список origin через запятую |
 | `CLIENT_URL` | — | база для ссылки сброса пароля, должна указывать на фронт |
-| `JWT_ACCESS_TTL` | `15m` | |
-| `JWT_REFRESH_TTL_DAYS` | `30` | |
+| `JWT_ACCESS_TTL` | `12h` | срок access-токена; 12 часов переживают F5 на браузерах, блокирующих сторонние cookie |
+| `JWT_REFRESH_TTL_DAYS` | `30` | срок refresh-сессии; продлевается при каждом `/auth/refresh` (скользящий) |
+| `COOKIE_SAMESITE` | `none` в проде (с `Secure`), иначе `lax` | `lax`/`strict` — когда `/api` отдаётся с того же origin, что и фронт (rewrite на Vercel): cookie становится first-party |
 | `COOKIE_DOMAIN` | не задан | host-only cookie; задавать только при необходимости |
 | `COOKIE_SECURE` | `NODE_ENV === 'production'` | в проде обязательно `true` (HTTPS) |
 | `IMAGE_PROXY_BASE_URL` | — | адрес **бэкенда** для ссылок на `/api/tmdb-image`; пусто — берётся origin входящего запроса. Домен фронтенда сюда попасть не должен (если попал и фронт на другом домене — сервер сам подставит origin запроса) |
@@ -200,7 +201,7 @@ Vibe и полная оценка — разные оси, и агрегаты �
 
 | | access | refresh |
 |---|---|---|
-| срок | `JWT_ACCESS_TTL` (15 мин) | `JWT_REFRESH_TTL_DAYS` (30 дней) |
+| срок | `JWT_ACCESS_TTL` (12 ч) | `JWT_REFRESH_TTL_DAYS` (30 дней, скользящий) |
 | где хранится | `localStorage` на фронте | HttpOnly cookie `refresh_token` |
 | что внутри | `{ userId, type: 'access' }` | `{ userId, sessionId, type: 'refresh', jti }` |
 | проверка | `verifyAccessToken` (HS256 + type) | `verifyRefreshToken` + сверка хеша с сессией |
@@ -210,12 +211,18 @@ Vibe и полная оценка — разные оси, и агрегаты �
 `Session` хранит `tokenHash` (SHA-256), `userAgent`, `ip`, `expiresAt` (TTL-индекс).
 Refresh — это **ротация**: при обновлении старый хеш атомарно заменяется новым.
 Повторное использование старой cookie даёт 401 (`SESSION_REVOKED`), потому что
-`updateOne` по старому `tokenHash` не находит документ.
+`updateOne` по старому `tokenHash` не находит документ. Та же атомарная операция
+продлевает `expiresAt` ещё на `JWT_REFRESH_TTL_DAYS`, поэтому сессия считается от
+последней активности: пока человек заходит хотя бы раз в 30 дней, логин не теряется.
 
 ### Cookie
 
-`httpOnly`, `secure` в проде, `sameSite: 'none'` при `secure` (иначе браузер не отправит
-cookie с vercel.app на onrender.com), `path: '/api/auth'`.
+`httpOnly`, `secure` в проде, `path: '/api/auth'`. По умолчанию в проде
+`sameSite: 'none' + partitioned` (CHIPS): cookie нужна сторонней (фронт на
+`vercel.app` → API на `onrender.com`), а без `Partitioned` Chrome её блокирует.
+Если `/api` проксируется с того же origin (rewrite `/api` на Vercel), поставьте
+`COOKIE_SAMESITE=lax` — cookie станет first-party и переживёт любые блокировки
+сторонних cookie. `none` без `Secure` понижается до `lax` с предупреждением в лог.
 `COOKIE_DOMAIN` по умолчанию не задан — host-only cookie работает и локально, и в проде.
 
 ### Регистрация по инвайту
@@ -676,15 +683,17 @@ npm run test:poster-cors     # только CORS постеров, Mongo не н
 npm run test:rate-limit-ip   # только C-2, Mongo не нужен
 npm run test:concurrency     # только C-3, со своей in-memory MongoDB
 npm run test:bootstrap       # только C-4 auth, тоже со своей in-memory MongoDB
+npm run test:auth-cookie     # только F-AUTH (атрибуты cookie), тоже со своей in-memory MongoDB
 ```
 
-363 теста на `node:test`: 113 в основных файлах (нужен MongoDB на `127.0.0.1:27017`),
+366 тестов на `node:test`: 113 в основных файлах (нужен MongoDB на `127.0.0.1:27017`),
 17 в `vibe-rating.test.js`, 14 в `film-aggregates.test.js`, 15 в `comment-gating.test.js`,
 15 в `review-gating.test.js`, 23 в `watch-diary.test.js`, 25 в `privacy.test.js`,
 17 в `watchlist.test.js`, 19 в `film-likes.test.js`, 23 в `comment-targets.test.js`,
 22 в `profile-tabs.test.js`, 6 в `catalog-filters.test.js`, 5 в `rating-privacy.test.js`,
-10 в `auth-bootstrap.test.js`, 4 в `film-card-fields.test.js` и 14 в `concurrency.test.js`
-— эти пятнадцать сами поднимают in-memory MongoDB; `poster-cors.test.js` (6) и
+10 в `auth-bootstrap.test.js`, 4 в `film-card-fields.test.js`, 3 в `auth-cookie.test.js`
+и 14 в `concurrency.test.js`
+— эти шестнадцать сами поднимают in-memory MongoDB; `poster-cors.test.js` (6) и
 `rate-limit-ip.test.js` (15) работают вообще без БД.
 У каждого файла своя БД, поэтому параллельный запуск безопасен.
 
@@ -693,6 +702,7 @@ npm run test:bootstrap       # только C-4 auth, тоже со своей i
 | `tests/auth-invite.test.js` | 14 |
 | `tests/auth-bootstrap.test.js` | 10 |
 | `tests/auth-refresh.test.js` | 13 |
+| `tests/auth-cookie.test.js` | 3 |
 | `tests/contact.test.js` | 12 |
 | `tests/counters.test.js` | 15 |
 | `tests/errorHandler.test.js` | 9 |
@@ -1022,8 +1032,12 @@ npm run reconcile:film-stats
    devDependency только для тестов, на проде его ставить не нужно.
 2. Env: все обязательные + `NODE_ENV=production`, `COOKIE_SECURE=true`,
    `CORS_ORIGIN=https://<фронт>`, `CLIENT_URL=https://<фронт>`, `COOKIE_DOMAIN` не задавать.
+   `JWT_ACCESS_TTL` оставить `12h` (если в панели остался `15m` — заменить).
    `IMAGE_PROXY_BASE_URL` можно не задавать вовсе — тогда постеры ссылаются на origin
    входящего запроса, то есть на этот же бэкенд.
+   Если фронт и API на разных доменах, refresh-cookie — сторонняя: работает в
+   Chrome/Edge (`SameSite=None + Secure + Partitioned`), но Safari/Firefox её режут.
+   Надёжнее отдавать `/api` с домена фронта через rewrite и поставить `COOKIE_SAMESITE=lax`.
 3. После первого деплоя прогнать миграции из §11.
 
 **Если постеры показывают заглушку:**

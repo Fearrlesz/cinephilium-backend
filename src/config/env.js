@@ -43,7 +43,13 @@ if (tmdbReadToken && tmdbApiKey) {
 const EXCLUSIVE_NICKNAME = 'Дмитрий';
 const PORT = process.env.PORT || 3000;
 const MONGODB_URI = process.env.MONGODB_URI;
-const JWT_ACCESS_TTL = process.env.JWT_ACCESS_TTL || '15m';
+// DECISION: 12h вместо 15m. Refresh-cookie восстанавливает сессию молча и в
+// штатном случае 15 минут хватило бы, но браузеры, которые режут сторонние
+// cookie (Safari, Firefox ETP), вообще не дают дожить до refresh — тогда
+// единственный запас прочности это TTL access-токена. 12h — компромисс:
+// «сутки за компьютером» переживаются без повторного входа, а токен всё ещё
+// не вечный. Меняется переменной JWT_ACCESS_TTL.
+const JWT_ACCESS_TTL = process.env.JWT_ACCESS_TTL || '12h';
 const JWT_REFRESH_TTL_DAYS = Number(process.env.JWT_REFRESH_TTL_DAYS || 30);
 // По умолчанию домен НЕ задаём: host-only cookie корректно работает и на
 // localhost, и на onrender.com. Захардкоженный 'localhost' в проде ломает
@@ -52,6 +58,14 @@ const COOKIE_DOMAIN = process.env.COOKIE_DOMAIN || undefined;
 const COOKIE_SECURE = process.env.COOKIE_SECURE === undefined
   ? process.env.NODE_ENV === 'production'
   : process.env.COOKIE_SECURE === 'true';
+// Пусто — SameSite выбирается от COOKIE_SECURE ('none' для cross-site прода,
+// 'lax' локально). COOKIE_SAMESITE=lax нужен, когда фронт и бэк отдаются с
+// одного сайта (например, через rewrite на Vercel): там сторонней cookie нет,
+// и Lax надёжнее None — его не трогает блокировка сторонних cookie.
+const COOKIE_SAMESITE = (() => {
+  const raw = String(process.env.COOKIE_SAMESITE || '').trim().toLowerCase();
+  return ['lax', 'strict', 'none'].includes(raw) ? raw : undefined;
+})();
 const CORS_ORIGIN = process.env.CORS_ORIGIN || process.env.CLIENT_URL || 'http://localhost:3000';
 
 // ===== РЕГИСТРАЦИЯ БЕЗ ПОЧТЫ =====
@@ -112,6 +126,7 @@ module.exports = {
   JWT_REFRESH_TTL_DAYS,
   COOKIE_DOMAIN,
   COOKIE_SECURE,
+  COOKIE_SAMESITE,
   CORS_ORIGIN,
   REGISTRATION_MODE,
   INVITE_TTL_DAYS,

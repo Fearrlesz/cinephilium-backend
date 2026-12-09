@@ -33,8 +33,11 @@ const TEST_DB_PREFIX = 'cinephilium-test-';
 
 function looksLikeMongod(fileName) {
   if (!/^mongod/i.test(fileName)) return false;
-  // Рядом с бинарником лежат .md5 и .mdmp — они не запускаются.
-  return !/\.(md5|mdmp|log|txt)$/i.test(fileName);
+  // Рядом с бинарником лежат .md5 и .mdmp — они не запускаются. Архивы и
+  // недокачанные файлы (*.zip, *.zip.downloading) тоже: раньше «mongod» из
+  // имени архива выбирался как MONGOMS_SYSTEM_BINARY, и монга падала с
+  // Couldnt find an version from system binary output.
+  return !/\.(md5|mdmp|log|txt|zip|tgz|tar|gz|msi|7z|downloading)$/i.test(fileName);
 }
 
 function findMongodIn(dir, depth = 3) {
@@ -66,6 +69,9 @@ function configureMongoBinary() {
   if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
 
   const knownDirs = [
+    // Кэш mongodb-memory-server по умолчанию (MMS 8+): там лежит уже
+    // скачанный mongod, не надо тянуть его повторно в репозиторий.
+    path.join(os.homedir(), '.cache', 'mongodb-binaries'),
     path.join(ROOT, 'node_modules', '.cache', 'mongodb-memory-server'),
     DOWNLOAD_DIR
   ];

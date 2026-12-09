@@ -21,6 +21,7 @@
     "test:rate-limit-ip": "node --test tests/rate-limit-ip.test.js",
     "test:concurrency": "node --test tests/concurrency.test.js",
     "test:bootstrap": "node --test tests/auth-bootstrap.test.js",
+    "test:auth-cookie": "node --test tests/auth-cookie.test.js",
     "test:recommendations": "node --test tests/recommendations.test.js",
     "eval:recommendations": "node scripts/evaluate-recommendations.js --out=docs/RECOMMENDATIONS_EVAL.md",
     "audit:recommendations": "node scripts/audit-recommendations.js",

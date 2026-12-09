@@ -151,7 +151,7 @@
      /api/users/me/pinned-achievement`; `400 ACHIEVEMENT_NOT_EARNED` для неполученного;
      потерянное достижение читается как `null` с `[WARN]`.
    - Миграция `scripts/add-pinned-achievement.js` — нужна до деплоя.
-   - **348 тестов, все зелёные** (см. §8).
+   - **366 тестов, все зелёные** (см. §8).
 
 13. **6.0 — серверные фильтры каталога — реализованы в этой ветке.**
     - `GET /api/films` принимает `q` (экранированный regex по `title`, до 100),
@@ -285,6 +285,26 @@
       — 6/6 (apply 002 не трогает испорченный stats; dry-run показывает
       `mismatched=1`, `fixed=0`).
 
+ 21. **F-AUTH — вход не блокирует сайт, сессия переживает F5 — эта ветка.**
+     - `utils/cookies.js`: refresh-cookie ставится с `Partitioned`, когда
+       `SameSite=None` (CHIPS). Без этого Chrome режет стороннюю cookie фронта
+       (vercel.app) к API (onrender.com): `/auth/refresh` не получает токен,
+       сессия «теряется» через 15 минут. Новая env `COOKIE_SAMESITE=lax|strict|none`
+       — для схемы «один origin» (rewrite `/api` на фронте). `None` без `Secure`
+       понижается до `Lax` с предупреждением в лог.
+     - `JWT_ACCESS_TTL` по умолчанию `12h` (было `15m`): запас для браузеров,
+       которые блокируют сторонние cookie полностью (Safari ITP, Firefox ETP).
+     - `/api/auth/refresh` стал скользящим: `expiresAt` сессии продлевается
+       вместе с `tokenHash`, cookie переставляется с новым `Max-Age` — срок
+       считается от последней активности, а не от логина.
+     - Тесты: `tests/auth-cookie.test.js` — 3/3 (прод-атрибуты cookie,
+       продление `expiresAt` и `Max-Age`, TTL 12 ч); `tests/auth-refresh.test.js`
+       обновлён — 13/13.
+     - Деплой: если в Render задан `JWT_ACCESS_TTL=15m`, заменить на `12h` или
+       удалить переменную. Если фронт проксирует `/api` на свой origin —
+       поставить `COOKIE_SAMESITE=lax`: cookie станет first-party и переживёт
+       любые блокировки сторонних cookie.
+
 > Важно: миграция уже прошла. Не запускай её на проде «на всякий случай». Для проверки
 > достаточно `countDocuments` из §7.
 
@@ -297,7 +317,7 @@
 | Runtime | Node.js >= 20.19 |
 | HTTP | Express 5.3 |
 | БД | MongoDB + Mongoose 9 |
-| Авторизация | JWT HS256: access 15 мин + refresh 30 дней в HttpOnly cookie |
+| Авторизация | JWT HS256: access 12 ч (JWT_ACCESS_TTL) + refresh 30 дней (скользящий) в HttpOnly cookie; в проде SameSite=None + Secure + Partitioned |
 | Пароли | bcryptjs |
 | Валидация | express-validator + ручные проверки |
 | Безопасность | helmet, express-rate-limit, NoSQL-санитайзер, CORS |
@@ -322,6 +342,11 @@ npm run test:vibe         # только B1, поднимает in-memory MongoD
 Деплой: Render, Build `npm ci --omit=dev` (иначе поставится dev-зависимость
 `mongodb-memory-server`), Start `npm start`. Env для прода: `NODE_ENV=production`,
 `COOKIE_SECURE=true`, `CORS_ORIGIN=https://<фронт>`, `CLIENT_URL=https://<фронт>`.
+`JWT_ACCESS_TTL` оставить `12h` (или не задавать). Если фронт и API на разных
+доменах, refresh-cookie — сторонняя: `SameSite=None + Secure + Partitioned`
+(CHIPS, поддерживают Chrome/Edge); Safari/Firefox её всё равно порежут, поэтому
+надёжнее отдавать `/api` с того же origin (rewrite на Vercel) и ставить
+`COOKIE_SAMESITE=lax`.
 
 ---
 
@@ -578,7 +603,7 @@ mongosh "$MONGODB_URI" --quiet --eval 'db.users.countDocuments({ "counters.vibes
 
 ## 8. Тесты
 
-- Всего **348**: 112 в старых файлах + 17 в `tests/vibe-rating.test.js` (B1)
+- Всего **366**: 113 в старых файлах + 17 в `tests/vibe-rating.test.js` (B1)
   + 14 в `tests/film-aggregates.test.js` (B2) + 15 в `tests/comment-gating.test.js` (B3)
   + 15 в `tests/review-gating.test.js` (B4) + 23 в `tests/watch-diary.test.js` (B5)
   + 25 в `tests/privacy.test.js` (B-PRIVACY) + 17 в `tests/watchlist.test.js` (B6)
@@ -586,7 +611,8 @@ mongosh "$MONGODB_URI" --quiet --eval 'db.users.countDocuments({ "counters.vibes
   + 22 в `tests/profile-tabs.test.js` (B9) + 6 в `tests/catalog-filters.test.js` (6.0)
   + 5 в `tests/rating-privacy.test.js` (C-1) + 6 в `tests/poster-cors.test.js`
   (CORS постеров) + 15 в `tests/rate-limit-ip.test.js` (C-2)
-  + 14 в `tests/concurrency.test.js` (C-3).
+  + 14 в `tests/concurrency.test.js` (C-3) + 10 в `tests/auth-bootstrap.test.js` (C-4)
+  + 4 в `tests/film-card-fields.test.js` + 3 в `tests/auth-cookie.test.js` (F-AUTH).
 - Внешняя Mongo не нужна ни одному файлу ниже: тринадцать поднимают
   `mongodb-memory-server`, `poster-cors` и `rate-limit-ip` работают вообще без БД:
 
@@ -895,6 +921,7 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 | `src/utils/filmLikesQuery.js` | B7: общая выдача «Понравившихся» (`/users/me/likes`, `/users/:id/likes`); `weight` наружу не отдаётся |
 | `src/utils/profileTabsQuery.js` | B9: выдача вкладок `/users/:id/{ratings,reviews,comments}`; `{ items, pagination }`, `completeness`, статус-фильтр снаружи, `target` для review-комментария |
 | `src/utils/paging.js` | общая пагинация списков (дневник, watchlist, лайки, вкладки B9) |
+| `src/utils/cookies.js` | F-AUTH: refresh-cookie `Path=/api/auth`, `Max-Age=REFRESH_TTL_MS`; в проде `SameSite=None + Secure + Partitioned`, `COOKIE_SAMESITE` — для схемы с одним origin |
 | `src/routes/films.routes.js` | B2: `/films`, `/films/top`, `/:id` (0 как маркер, `averageRating`, `watchesCount`); B7: `POST`/`DELETE /:id/like`, `liked` и `likesCount` в карточке |
 | `src/routes/watches.routes.js` | B5: создание/удаление/списки, `DIARY_PRIVATE`, `/:filmId/count`, гейт скрытого профиля |
 | `src/routes/watchlist.routes.js` | B6: идемпотентные `POST`/`DELETE`, `check`, свой список; `watchlistLimiter` |
@@ -932,6 +959,7 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 | `tests/poster.test.js` | заглушка `Watch.countDocuments`: файл работает без Mongo |
 | `tests/rate-limit-ip.test.js` | 15 тестов C-2: `clientIp()` без Mongo + интеграция с `express-rate-limit` |
 | `tests/concurrency.test.js` | 14 тестов C-3: гонки наград, счётчиков, событий и достижений (in-memory MongoDB) |
+| `tests/auth-cookie.test.js` | 3 теста F-AUTH: атрибуты прод-cookie (`Secure`, `SameSite=None`, `Partitioned`), скользящее продление `expiresAt` + `Max-Age`, TTL access-токена 12 ч |
 | `scripts/dedupe-actions.js` | C-3: чистка дублей `Action` перед включением уникального индекса |
 | `README.md`, `CHANGELOG.md` | документация 5.9 |
 
