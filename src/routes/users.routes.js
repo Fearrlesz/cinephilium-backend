@@ -1,6 +1,7 @@
 const express = require('express');
 const mongoose = require('mongoose');
 const User    = require('../models/User');
+const Follow  = require('../models/Follow');
 const PrivacyChangeLog = require('../models/PrivacyChangeLog');
 const { authenticate } = require('../middleware/auth');
 const { validateObjectId } = require('../middleware/validate');
@@ -8,7 +9,11 @@ const { writeLimiter, extractBearer } = require('../middleware/security');
 const { verifyAccessToken } = require('../utils/jwt');
 const { EXCLUSIVE_NICKNAME } = require('../config/env');
 const { getUserAchievements } = require('../utils/achievements');
-const { HIDDEN_FIELDS, privacyOf, canViewProfile, hiddenProfileStub } = require('../utils/privacy');
+const { HIDDEN_FIELDS, privacyOf, canViewProfile, canViewFollowLists, hiddenProfileStub } = require('../utils/privacy');
+const { incCounter } = require('../utils/counters');
+const { createNotification } = require('../utils/notifications');
+const { parsePaging, paginationMeta } = require('../utils/paging');
+const { NOTIFICATION_SETTING_FIELDS, notificationSettingsOf } = require('../utils/notificationSettings');
 const { listDiary } = require('../utils/diaryQuery');
 const { listWatchlist } = require('../utils/watchlistQuery');
 const { listLikes } = require('../utils/filmLikesQuery');
@@ -105,6 +110,95 @@ async function loadTabContext(req) {
   };
 }
 
+/**
+ * Контекст подписки: цель и зритель.
+ *
+ * DECISION: B-SOCIAL/follow-hidden — подписаться на скрытый профиль нельзя:
+ * посторонний получает 404 PROFILE_HIDDEN, как и на другие личные разделы.
+ * Проверка «уже подписан» идёт после неё, чтобы не существовало способа
+ * нащупать скрытый профиль через follow.
+ */
+async function loadFollowTarget(req) {
+  const target = await User.findById(req.params.id).select('privacy counters');
+  if (!target) throw new NotFoundError('Пользователь не найден');
+
+  const viewer = { userId: req.userId, isAdmin: Boolean(req.isAdmin) };
+  if (!canViewProfile(viewer, target)) {
+    throw new AppError('PROFILE_HIDDEN', 'Профиль скрыт', 404);
+  }
+
+  return { target, viewer };
+}
+
+/**
+ * Список подписчиков или подписок.
+ *
+ * DECISION: B-SOCIAL/follow-lists — отдельный роут на каждую сторону, потому
+ * что у них разный индекс и разный смысл. Пагинация — utils/paging.js.
+ */
+async function sendFollowList(req, res, kind) {
+  const target = await User.findById(req.params.id).select('privacy counters');
+  if (!target) throw new NotFoundError('Пользователь не найден');
+
+  const viewer = await resolveViewer(req);
+  const isFollower = Boolean(viewer?.userId)
+    && Boolean(await Follow.exists({ followerId: viewer.userId, followingId: target._id }));
+
+  if (!canViewFollowLists(viewer, target, isFollower)) {
+    throw new AppError('PROFILE_HIDDEN', 'Профиль скрыт', 404);
+  }
+
+  const { page, limit, skip } = parsePaging(req.query);
+  const isFollowers = kind === 'followers';
+  const edgesFilter = isFollowers
+    ? { followingId: target._id }
+    : { followerId: target._id };
+  const userField = isFollowers ? 'followerId' : 'followingId';
+
+  const [edges, total] = await Promise.all([
+    Follow.find(edgesFilter).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
+    Follow.countDocuments(edgesFilter)
+  ]);
+
+  const userIds = edges.map(edge => edge[userField]);
+  const users = userIds.length
+    ? await User.find({ _id: { $in: userIds } }).select('nickname avatar privacy').lean()
+    : [];
+  const userById = new Map(users.map(user => [String(user._id), user]));
+
+  // «Вы подписаны» относительно текущего зрителя: без этого список выглядит
+  // одинаково для всех и кнопка подписки в модалке врёт.
+  let viewerFollowing = new Set();
+  if (viewer?.userId && userIds.length) {
+    const rows = await Follow
+      .find({ followerId: viewer.userId, followingId: { $in: userIds } })
+      .select('followingId')
+      .lean();
+    viewerFollowing = new Set(rows.map(row => String(row.followingId)));
+  }
+
+  const items = edges.map(edge => {
+    const user = userById.get(String(edge[userField]));
+    if (!user) return null;
+    return {
+      id: user._id,
+      nickname: user.nickname,
+      avatar: user.avatar || '',
+      // Ник и аватар скрытого пользователя и так видны в рецензиях (E2).
+      // Флаг нужен фронтенду, чтобы не обещать ссылку на закрытый профиль.
+      isHidden: user.privacy?.hideProfile === true,
+      isFollowing: viewerFollowing.has(String(user._id))
+    };
+  }).filter(Boolean);
+
+  res.json({
+    items,
+    pagination: paginationMeta({ page, limit, total }),
+    followersCount: target.counters?.followers || 0,
+    followingCount: target.counters?.following || 0
+  });
+}
+
 async function sendProfile(req, res, userId) {
   const user = await User.findById(userId).select('-password');
   if (!user) throw new NotFoundError('Пользователь не найден');
@@ -121,6 +215,10 @@ async function sendProfile(req, res, userId) {
   }
 
   const isOwnProfile = Boolean(viewer) && String(viewer.userId) === String(user._id);
+  // Аддитивное поле для кнопки «Подписаться/Вы подписаны». Для своего профиля
+  // всегда false: подписка на себя запрещена.
+  const isFollowing = Boolean(viewer?.userId) && !isOwnProfile
+    && Boolean(await Follow.exists({ followerId: viewer.userId, followingId: user._id }));
 
   // DECISION: B9/1B — карточка профиля больше не отдаёт массивы ratings,
   // reviews, comments, watches, achievements. Это осознанно ломающее изменение:
@@ -137,6 +235,13 @@ async function sendProfile(req, res, userId) {
       isAdmin: user.isAdmin,
       totalPoints: user.totalPoints,
       counters: user.counters || {},
+      // DECISION: B-SOCIAL/profile-fields — аддитивные счётчики социального
+      // графа. Дублируют counters.followers/following на верхнем уровне, чтобы
+      // фронтенду не приходилось помнить, где они лежат. Для скрытого профиля
+      // (заглушка выше) поля не отдаются.
+      followersCount: user.counters?.followers || 0,
+      followingCount: user.counters?.following || 0,
+      isFollowing,
       // B5: фронт должен знать, что дневник закрыт, иначе покажет пустоту
       // вместо «дневник закрыт». Само значение не секрет — это настройка видимости.
       diaryPrivate: user.diaryPrivate === true,
@@ -231,6 +336,53 @@ router.put('/me/privacy', authenticate, writeLimiter, asyncHandler(async (req, r
   res.json(next);
 }));
 
+// GET /api/users/me/notifications — настройки уведомлений и признак,
+// привязан ли Telegram. Объявлен ДО /:id, иначе "me" попадёт в :id.
+router.get('/me/notifications', authenticate, asyncHandler(async (req, res) => {
+  const user = await User.findById(req.userId).select('settings telegram');
+  if (!user) throw new NotFoundError('Пользователь не найден');
+
+  res.json({
+    ...notificationSettingsOf(user),
+    // Фронтенд выключает тумблер дайджеста, если Telegram не указан: иначе
+    // пользователь включает настройку, которая никогда не сработает.
+    telegramLinked: Boolean(String(user.telegram || '').trim())
+  });
+}));
+
+// PUT /api/users/me/notifications — partial update { inApp?, telegram? }.
+// DECISION: B-SOCIAL/settings-update — непереданное поле остаётся как было;
+// меняем только фактически изменившиеся значения, чтобы не плодить запись в
+// $set и не сбрасывать дефолты старых документов.
+router.put('/me/notifications', authenticate, writeLimiter, asyncHandler(async (req, res) => {
+  const user = await User.findById(req.userId).select('settings telegram');
+  if (!user) throw new NotFoundError('Пользователь не найден');
+
+  const current = notificationSettingsOf(user);
+  const next = { ...current };
+
+  for (const field of NOTIFICATION_SETTING_FIELDS) {
+    const value = req.body?.[field];
+    if (value === undefined) continue;
+    if (typeof value !== 'boolean') {
+      throw new ValidationError(`${field} должен быть true или false`);
+    }
+    next[field] = value;
+  }
+
+  const changed = NOTIFICATION_SETTING_FIELDS.filter(field => current[field] !== next[field]);
+  if (changed.length > 0) {
+    const set = {};
+    for (const field of changed) set[`settings.notifications.${field}`] = next[field];
+    await User.updateOne({ _id: req.userId }, { $set: set });
+  }
+
+  res.json({
+    ...next,
+    telegramLinked: Boolean(String(user.telegram || '').trim())
+  });
+}));
+
 // GET /api/users/me/likes — свой список «Понравившихся».
 // DECISION: B7/not-gated — всегда доступен владельцу, приватность профиля его
 // не гейтит: скрывается чужой взгляд, а не свой список.
@@ -289,6 +441,113 @@ router.get('/nickname/:nickname', asyncHandler(async (req, res) => {
     nickname: found.nickname,
     avatar: found.avatar
   });
+}));
+
+// ─────────────────────────── ПОДПИСКИ (B-SOCIAL) ───────────────────────────
+//
+// DECISION: B-SOCIAL/follow-api — четыре роута: подписаться, отписаться и два
+// списка. Подписка идемпотентна (upsert + E11000 считается успехом), счётчики
+// двигаются только при фактической вставке/удалении ребра. Источник истины —
+// Follow, счётчики в User — денормализация для карточки профиля; сверяет
+// scripts/reconcile-follows.js.
+
+// POST /api/users/:id/follow — подписаться. Повторный вызов — 200, не 409.
+router.post('/:id/follow', authenticate, writeLimiter, validateObjectId('id'), asyncHandler(async (req, res, next) => {
+  if (checkValidation(req, next)) return;
+
+  if (String(req.params.id) === String(req.userId)) {
+    throw new ValidationError('Нельзя подписаться на себя');
+  }
+
+  // Идемпотентность уже существующей связи важнее приватности: если человек
+  // подписался до того, как профиль скрыли, повторный POST остаётся 200.
+  const existing = await Follow.exists({
+    followerId: req.userId,
+    followingId: req.params.id
+  });
+  if (existing) {
+    const existingTarget = await User.findById(req.params.id).select('counters.followers');
+    return res.json({
+      following: true,
+      followersCount: existingTarget?.counters?.followers || 0
+    });
+  }
+
+  const { target } = await loadFollowTarget(req);
+
+  let inserted = false;
+  try {
+    const result = await Follow.updateOne(
+      { followerId: req.userId, followingId: target._id },
+      { $setOnInsert: { createdAt: new Date() } },
+      { upsert: true }
+    );
+    inserted = result.upsertedCount === 1;
+  } catch (error) {
+    // Гонка двух одинаковых upsert: уникальный индекс уже доказал, что
+    // подписка существует, — для клиента это тот же успех.
+    if (error.code !== 11000) throw error;
+  }
+
+  if (inserted) {
+    await incCounter(req.userId, 'following', 1);
+    await incCounter(target._id, 'followers', 1);
+    await createNotification({
+      userId: target._id,
+      actorId: req.userId,
+      type: 'follow',
+      targetType: 'user',
+      targetId: req.userId
+    });
+  }
+
+  const fresh = await User.findById(target._id).select('counters.followers');
+  res.json({
+    following: true,
+    followersCount: fresh?.counters?.followers || 0
+  });
+}));
+
+// DELETE /api/users/:id/follow — отписаться. Повторный вызов — 200.
+// Приватность здесь не гейтит: если человек начал скрывать профиль уже после
+// подписки, подписчик должен иметь возможность уйти, а не застрять в 404.
+router.delete('/:id/follow', authenticate, writeLimiter, validateObjectId('id'), asyncHandler(async (req, res, next) => {
+  if (checkValidation(req, next)) return;
+
+  const target = await User.findById(req.params.id).select('privacy counters');
+  if (!target) throw new NotFoundError('Пользователь не найден');
+
+  if (String(target._id) === String(req.userId)) {
+    throw new ValidationError('Нельзя отписаться от себя');
+  }
+
+  const removed = await Follow.findOneAndDelete({
+    followerId: req.userId,
+    followingId: target._id
+  });
+
+  if (removed) {
+    await incCounter(req.userId, 'following', -1);
+    await incCounter(target._id, 'followers', -1);
+  }
+
+  const fresh = await User.findById(target._id).select('counters.followers');
+  res.json({
+    following: false,
+    followersCount: fresh?.counters?.followers || 0
+  });
+}));
+
+// GET /api/users/:id/followers — кто подписан на пользователя.
+router.get('/:id/followers', validateObjectId('id'), asyncHandler(async (req, res, next) => {
+  if (checkValidation(req, next)) return;
+  await sendFollowList(req, res, 'followers');
+}));
+
+// GET /api/users/:id/following — на кого подписан пользователь.
+router.get('/:id/following', validateObjectId('id'), asyncHandler(async (req, res, next) => {
+  if (checkValidation(req, next)) return;
+  await sendFollowList(req, res, 'following');
 }));
 
 // GET /api/users/:id/watches — публичный дневник пользователя (алиас B5-роута

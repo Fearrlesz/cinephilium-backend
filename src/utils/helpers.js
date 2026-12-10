@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const User     = require('../models/User');
 const Event    = require('../models/Event');
+const { createNotification } = require('./notifications');
 const { getUserAchievements } = require('./achievements');
 
 async function existsById(model, id) {
@@ -99,6 +100,16 @@ async function grantAchievements(userId) {
 
     if (newAchievements.length > 0) {
       console.log(`🎮 Пользователь ${before.nickname} получил новые достижения: ${newAchievements.join(', ')}`);
+
+      // DECISION: B-SOCIAL/hook-achievement — системное уведомление без актёра.
+      // В ленте событий достижение остаётся отдельной записью Event; это
+      // личное уведомление владельцу, а не ещё одно событие для всех.
+      await createNotification({
+        userId: before._id,
+        actorId: null,
+        type: 'achievement',
+        payload: { achievements: newAchievements }
+      });
 
       await createEvent('achievement', {
         userId: before._id,

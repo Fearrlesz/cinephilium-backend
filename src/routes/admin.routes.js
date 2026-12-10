@@ -12,6 +12,7 @@ const { adminSecretLimiter } = require('../middleware/security');
 const { addPoints, removePointsByAction } = require('../utils/points');
 const { incCounter } = require('../utils/counters');
 const { createEvent, updateAchievements } = require('../utils/helpers');
+const { createNotification } = require('../utils/notifications');
 const { generateInviteCode, hashToken, generateResetToken } = require('../utils/tokens');
 const { normalizeTelegram, isValidTelegram } = require('../utils/telegram');
 const ContactRequest = require('../models/ContactRequest');
@@ -25,6 +26,48 @@ const { NotFoundError, ForbiddenError, AppError, ValidationError } = require('..
 const { checkValidation } = require('../utils/validate');
 
 const router = express.Router();
+
+/**
+ * Уведомление автору после одобрения комментария.
+ *
+ * DECISION: B-SOCIAL/hook-comment-approve — комментарии создаются в pending,
+ * поэтому уведомлять при POST /comments нельзя: получатель увидел бы ссылку на
+ * невидимый текст. Событие происходит ровно на переходе в approved; повторное
+ * «одобрить» (before = null) уведомление не создаёт.
+ */
+async function notifyCommentApproved(comment) {
+  const actorId = comment.userId?._id || comment.userId;
+  if (!actorId) return;
+
+  const filmId = comment.filmId?._id || comment.filmId || null;
+
+  if (comment.parentId) {
+    const parent = await Comment.findById(comment.parentId).select('userId');
+    if (!parent) return;
+    await createNotification({
+      userId: parent.userId,
+      actorId,
+      type: 'reply',
+      filmId,
+      targetType: 'comment',
+      targetId: comment.parentId
+    });
+    return;
+  }
+
+  if ((comment.targetType || 'film') === 'review' && comment.targetId) {
+    const review = await Review.findById(comment.targetId).select('userId');
+    if (!review) return;
+    await createNotification({
+      userId: review.userId,
+      actorId,
+      type: 'comment',
+      filmId,
+      targetType: 'review',
+      targetId: review._id
+    });
+  }
+}
 
 // POST /api/admin/make — активация админа через секретный ключ
 // DECISION: секрет сравнивается timingSafeEqual по sha256-хешам: длины строк
@@ -147,6 +190,7 @@ router.put('/comments/:id/approve', authenticate, isAdmin, asyncHandler(async (r
     // доказан фильтром, осталось не начислить дважды сам Action.
     if (before) {
       const authorIsAdmin = comment.userId?.isAdmin || false;
+      await notifyCommentApproved(comment);
       const authorPoints = authorIsAdmin ? 10 : 2;
 
       const awarded = await addPoints(comment.userId._id, comment.userId._id, 'comment', authorPoints, comment._id);
@@ -235,6 +279,19 @@ router.put('/reviews/:id/approve', authenticate, isAdmin, asyncHandler(async (re
       const authorIsAdmin = review.userId?.isAdmin || false;
       const authorPoints = authorIsAdmin ? 50 : 30;
 
+      // DECISION: B-SOCIAL/hook-moderation — actorId не заполняется: уведомление
+      // системное, личность модератора не раскрывается. Событие привязано к
+      // рецензии и фильму, status лежит в payload.
+      await createNotification({
+        userId: review.userId._id,
+        actorId: null,
+        type: 'moderation',
+        filmId: review.filmId?._id || null,
+        targetType: 'review',
+        targetId: review._id,
+        payload: { status: 'approved' }
+      });
+
       const awarded = await addPoints(review.userId._id, review.userId._id, 'review', authorPoints, review._id);
 
       if (awarded) {
@@ -259,6 +316,21 @@ router.put('/reviews/:id/approve', authenticate, isAdmin, asyncHandler(async (re
 
 // PUT /api/admin/reviews/:id/reject
 router.put('/reviews/:id/reject', authenticate, isAdmin, asyncHandler(async (req, res, next) => {
+  // DECISION: B-SOCIAL/hook-reject — уведомляем до перехода статуса, потому
+  // что отклонение чаще всего идёт из pending и не попадает в ветку
+  // «было approved». Повторный reject уже отклонённой рецензии ничего не шлёт.
+  const rejecting = await Review.findById(req.params.id).select('status userId filmId');
+  if (rejecting && rejecting.status !== 'rejected') {
+    await createNotification({
+      userId: rejecting.userId,
+      actorId: null,
+      type: 'moderation',
+      filmId: rejecting.filmId,
+      targetType: 'review',
+      targetId: rejecting._id,
+      payload: { status: 'rejected' }
+    });
+  }
   try {
     const before = await Review.findOneAndUpdate(
       { _id: req.params.id, status: { $ne: 'rejected' } },

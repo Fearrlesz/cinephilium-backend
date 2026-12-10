@@ -11,6 +11,7 @@ const { writeLimiter } = require('../middleware/security');
 const { addPoints } = require('../utils/points');
 const { incCounter } = require('../utils/counters');
 const { updateAchievements } = require('../utils/helpers');
+const { createNotification } = require('../utils/notifications');
 const { requireRatingForFilm } = require('../utils/ratingGate');
 const { parsePaging } = require('../utils/paging');
 // Фильтры треда, видимость черновиков и подгрузка ответов — в utils/commentPage:
@@ -214,7 +215,7 @@ router.post('/:id/like', writeLimiter, validateObjectId('id'), authenticate, asy
 
   const liker = new mongoose.Types.ObjectId(String(req.userId));
 
-  const comment = await Comment.findById(req.params.id).select('userId likes');
+  const comment = await Comment.findById(req.params.id).select('userId likes filmId');
   if (!comment) throw new NotFoundError('Комментарий не найден');
 
   if (comment.userId.equals(liker)) {
@@ -257,6 +258,16 @@ router.post('/:id/like', writeLimiter, validateObjectId('id'), authenticate, asy
     await incCounter(comment.userId, 'likesReceived', 1);
     await updateAchievements(comment.userId);
   }
+
+  // Уведомление только на фактически новый лайк (см. reviews.routes.js).
+  await createNotification({
+    userId: comment.userId,
+    actorId: liker,
+    type: 'like_comment',
+    filmId: comment.filmId,
+    targetType: 'comment',
+    targetId: comment._id
+  });
 
   res.json({ liked: true, likes: updated.likes.length });
 }));

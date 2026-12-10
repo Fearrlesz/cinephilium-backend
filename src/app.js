@@ -27,6 +27,7 @@ const usersRoutes    = require('./routes/users.routes');
 const adminRoutes    = require('./routes/admin.routes');
 const tmdbRoutes     = require('./routes/tmdb.routes');
 const eventsRoutes   = require('./routes/events.routes');
+const notificationsRoutes = require('./routes/notifications.routes');
 const topRoutes      = require('./routes/top.routes');
 const contactRoutes  = require('./routes/contact.routes');
 const personsRoutes  = require('./routes/persons.routes');
@@ -111,6 +112,8 @@ app.use('/api/admin/recommendations', adminRecommendationsRoutes);
 app.use('/api/admin',    adminRoutes);
 app.use('/api/tmdb',     tmdbRoutes);
 app.use('/api/events',   eventsRoutes);
+// B-SOCIAL: личные уведомления. Не смешиваются с Event (общей лентой).
+app.use('/api/notifications', notificationsRoutes);
 app.use('/api/top',      topRoutes);
 app.use('/api/contact',  contactRoutes);
 // B-FILM/P4: справочные страницы персоны/студии. READ-ONLY, данные — из
