@@ -20,6 +20,7 @@ const FILM_FIELDS = Object.freeze({
     'year',
     'posterPath',
     'poster',      // legacy-поле, его читает старый фронтенд
+    'posterColor', // цвет плейсхолдера нужен уже в сетке каталога
     'genres',
     'likesCount'
   ]),
@@ -37,6 +38,7 @@ const FILM_FIELDS = Object.freeze({
     'year',
     'posterPath',
     'poster',      // legacy-поле, его читает старый фронтенд
+    'posterColor',
     'description',
     'genres',
     'director',

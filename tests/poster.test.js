@@ -118,13 +118,16 @@ test('POST /api/films/import persists posterPath and leaves poster empty', async
   Film.findOne = () => ({ select: () => ({ lean: async () => null }) });
   // Роут делает один upsert и читает результат из lastErrorObject (C-3):
   // updatedExisting === false — это вставка, поэтому ответ 201.
-  Film.findOneAndUpdate = async () => ({
+  // $set сливаем в value, чтобы ответ содержал posterColor, вычисленный
+  // импортом (роут пишет его именно в $set).
+  Film.findOneAndUpdate = async (filter, update) => ({
     value: {
       _id: '507f1f77bcf86cd799439013',
       tmdbId: 123,
       title: 'Test film',
       posterPath: '/abc.jpg',
       poster: '',
+      ...(update?.$set || {}),
       createdBy: userId,
       likesCount: 0
     },
@@ -150,20 +153,31 @@ test('POST /api/films/import persists posterPath and leaves poster empty', async
       countDocuments: async () => 0
     })
   };
-  global.fetch = async url => ({
-    ok: true,
-    json: async () => String(url).includes('language=ru-RU')
-      ? {
-          id: 123,
-          title: 'Test film',
-          poster_path: '/abc.jpg',
-          release_date: '2020-01-01',
-          genres: [],
-          credits: { crew: [], cast: [] },
-          videos: { results: [] }
-        }
-      : {}
-  });
+  // Настоящий JPEG для posterColor: sharp не умеет считать цвет по строке,
+  // а именно этот путь проверяем — импорт должен сохранить hex.
+  const posterJpeg = await require('sharp')({
+    create: { width: 24, height: 36, channels: 3, background: { r: 51, g: 102, b: 153 } }
+  }).jpeg().toBuffer();
+
+  global.fetch = async url => {
+    if (String(url).startsWith('https://image.tmdb.org/t/p/w92')) {
+      return new Response(posterJpeg, { headers: { 'content-type': 'image/jpeg' } });
+    }
+    return {
+      ok: true,
+      json: async () => String(url).includes('language=ru-RU')
+        ? {
+            id: 123,
+            title: 'Test film',
+            poster_path: '/abc.jpg',
+            release_date: '2020-01-01',
+            genres: [],
+            credits: { crew: [], cast: [] },
+            videos: { results: [] }
+          }
+        : {}
+    };
+  };
 
   try {
     const token = require('../src/utils/jwt').signAccessToken(userId);
@@ -180,6 +194,9 @@ test('POST /api/films/import persists posterPath and leaves poster empty', async
     assert.equal(body.film.posterPath, '/abc.jpg');
     // poster сохранён для обратной совместимости: старый фронтенд читает его как готовый URL
     assert.equal(body.film.poster, 'https://api.film.ru/api/tmdb-image?size=w500&path=%2Fabc.jpg');
+    // posterColor — доминирующий цвет постера для плейсхолдера; пустая строка
+    // допустима только если sharp/сеть недоступны, здесь картинка настоящая.
+    assert.match(body.film.posterColor, /^#[0-9a-f]{6}$/);
   } finally {
     Film.findOneAndUpdate = originalFindOneAndUpdate;
     Film.findOne = originalFilmFindOne;
@@ -338,7 +355,9 @@ test('TMDB image proxy streams image bytes and sets cache headers', async () => 
     response.headers['cache-control'],
     'public, max-age=31536000, immutable'
   );
-  assert.equal(response.headers.vary, 'Accept-Encoding');
+  // fmt по умолчанию auto, поэтому к Accept-Encoding добавляется Accept:
+  // без этого CDN склеил бы webp- и jpg-варианты одного URL.
+  assert.equal(response.headers.vary, 'Accept-Encoding, Accept');
 });
 
 test('buildPosterUrl нормализует базу прокси (слэш и случайный /api)', () => {

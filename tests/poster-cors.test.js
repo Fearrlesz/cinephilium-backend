@@ -39,12 +39,12 @@ const clientFetch = global.fetch;
 const FRONTEND_ORIGIN = 'https://cinephilium.ru';
 const IMAGE_BYTES = Buffer.from('cors-image-bytes');
 
-function imageUpstream() {
+function imageUpstream(bytes = IMAGE_BYTES, contentType = 'image/jpeg') {
   return async () =>
-    new Response(IMAGE_BYTES, {
+    new Response(bytes, {
       headers: {
-        'content-type': 'image/jpeg',
-        'content-length': String(IMAGE_BYTES.length)
+        'content-type': contentType,
+        'content-length': String(bytes.length)
       }
     });
 }
@@ -69,10 +69,9 @@ async function invokeDirect(query, options = {}) {
 
   Object.entries(presetHeaders).forEach(([name, value]) => response.setHeader(name, value));
 
-  let body = '';
-  response.setEncoding('utf8');
+  let chunks = [];
   response.on('data', chunk => {
-    body += chunk;
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   });
 
   const originalFetch = global.fetch;
@@ -83,7 +82,8 @@ async function invokeDirect(query, options = {}) {
     global.fetch = originalFetch;
   }
 
-  return { statusCode: response.statusCode, headers: response.headers, body };
+  const raw = Buffer.concat(chunks);
+  return { statusCode: response.statusCode, headers: response.headers, body: raw.toString('utf8'), raw };
 }
 
 function varyTokens(headers) {
@@ -135,7 +135,9 @@ test('без cors-мидлвара (Vercel) прокси сам ставит Acc
 
   assert.equal(response.statusCode, 200);
   assert.equal(response.headers['access-control-allow-origin'], '*');
-  assert.deepEqual(varyTokens(response.headers), ['accept-encoding']);
+  // fmt по умолчанию auto → Vary: Accept обязателен, иначе CDN отдаст webp
+  // браузеру, который его не просил.
+  assert.deepEqual(varyTokens(response.headers), ['accept-encoding', 'accept']);
 });
 
 test('ACAO и Vary от cors-мидлвара не перезаписываются', async () => {
@@ -151,7 +153,7 @@ test('ACAO и Vary от cors-мидлвара не перезаписывают�
   );
 
   assert.equal(response.headers['access-control-allow-origin'], FRONTEND_ORIGIN);
-  assert.deepEqual(varyTokens(response.headers), ['origin', 'accept-encoding']);
+  assert.deepEqual(varyTokens(response.headers), ['origin', 'accept-encoding', 'accept']);
 });
 
 test('Vary не дублирует Accept-Encoding', async () => {
@@ -160,7 +162,7 @@ test('Vary не дублирует Accept-Encoding', async () => {
     { presetHeaders: { Vary: 'Accept-Encoding, Origin' } }
   );
 
-  assert.deepEqual(varyTokens(response.headers), ['accept-encoding', 'origin']);
+  assert.deepEqual(varyTokens(response.headers), ['accept-encoding', 'origin', 'accept']);
 });
 
 test('304 сохраняет CORS-заголовки — иначе canvas отвалится после ревалидации', async () => {
@@ -181,7 +183,7 @@ test('304 сохраняет CORS-заголовки — иначе canvas от�
     assert.equal(notModified.statusCode, 304);
     assert.equal(notModified.body, '');
     assert.equal(notModified.headers['access-control-allow-origin'], FRONTEND_ORIGIN);
-    assert.deepEqual(varyTokens(notModified.headers), ['origin', 'accept-encoding']);
+    assert.deepEqual(varyTokens(notModified.headers), ['origin', 'accept-encoding', 'accept']);
   } finally {
     tmdbImageHandler.clearCache();
   }
@@ -194,4 +196,115 @@ test('ошибки прокси не кэшируются и видны фрон
   assert.equal(response.headers['cache-control'], 'no-store');
   assert.equal(response.headers['access-control-allow-origin'], '*');
   assert.deepEqual(JSON.parse(response.body), { error: 'Invalid path' });
+});
+
+// ── Форматы отдачи (fmt / Accept) ──────────────────────────────────────────
+// Фейковый апстрим из строки выше не декодируется sharp, поэтому для
+// перекодирования делаем настоящий JPEG (сплошная заливка — так webp/avif
+// ожидаемо легче исходника).
+let jpegFixture;
+async function jpegBytes() {
+  if (!jpegFixture) {
+    jpegFixture = await require('sharp')({
+      create: { width: 300, height: 450, channels: 3, background: { r: 51, g: 102, b: 153 } }
+    }).jpeg({ quality: 90 }).toBuffer();
+  }
+  return jpegFixture;
+}
+
+test('Accept: image/webp отдаёт webp и он легче JPEG', async () => {
+  tmdbImageHandler.clearCache();
+  const jpeg = await jpegBytes();
+  try {
+    const response = await invokeDirect(
+      { path: '/webp.jpg', size: 'w500' },
+      { headers: { accept: 'image/webp,*/*' }, upstream: imageUpstream(jpeg) }
+    );
+
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers['content-type'], 'image/webp');
+    assert.ok(response.raw.length < jpeg.length, `webp ${response.raw.length} >= jpeg ${jpeg.length}`);
+    assert.ok(varyTokens(response.headers).includes('accept'));
+  } finally {
+    tmdbImageHandler.clearCache();
+  }
+});
+
+test('Accept: image/avif отдаёт avif', async () => {
+  tmdbImageHandler.clearCache();
+  const jpeg = await jpegBytes();
+  try {
+    const response = await invokeDirect(
+      { path: '/avif.jpg', size: 'w500' },
+      { headers: { accept: 'image/avif,image/webp,*/*' }, upstream: imageUpstream(jpeg) }
+    );
+
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers['content-type'], 'image/avif');
+  } finally {
+    tmdbImageHandler.clearCache();
+  }
+});
+
+test('fmt=jpg остаётся jpg даже при Accept: image/webp', async () => {
+  tmdbImageHandler.clearCache();
+  const jpeg = await jpegBytes();
+  try {
+    const response = await invokeDirect(
+      { path: '/forced.jpg', size: 'w500', fmt: 'jpg' },
+      { headers: { accept: 'image/webp' }, upstream: imageUpstream(jpeg) }
+    );
+
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers['content-type'], 'image/jpeg');
+    // Ответ от Accept не зависит — Vary: Accept только дробил бы кэш.
+    assert.ok(!varyTokens(response.headers).includes('accept'));
+    assert.ok(varyTokens(response.headers).includes('accept-encoding'));
+  } finally {
+    tmdbImageHandler.clearCache();
+  }
+});
+
+test('неизвестный fmt — 400 Invalid format', async () => {
+  const response = await invokeDirect({ path: '/bad-format.jpg', size: 'w500', fmt: 'gif' });
+
+  assert.equal(response.statusCode, 400);
+  assert.equal(response.headers['cache-control'], 'no-store');
+  assert.deepEqual(JSON.parse(response.body), { error: 'Invalid format' });
+});
+
+test('старая ссылка без fmt и без Accept работает как раньше (jpeg)', async () => {
+  tmdbImageHandler.clearCache();
+  try {
+    const response = await invokeDirect({ path: '/legacy.jpg', size: 'w500' });
+
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers['content-type'], 'image/jpeg');
+    assert.equal(response.body, IMAGE_BYTES.toString('utf8'));
+  } finally {
+    tmdbImageHandler.clearCache();
+  }
+});
+
+test('кэш разделяет форматы: webp и jpg одного path не смешиваются', async () => {
+  tmdbImageHandler.clearCache();
+  const jpeg = await jpegBytes();
+  let upstreamCalls = 0;
+  const upstream = async (...args) => {
+    upstreamCalls += 1;
+    return imageUpstream(jpeg)(...args);
+  };
+  try {
+    const [webp, jpg] = await Promise.all([
+      invokeDirect({ path: '/both.jpg', size: 'w342' }, { headers: { accept: 'image/webp' }, upstream }),
+      invokeDirect({ path: '/both.jpg', size: 'w342' }, { headers: { accept: 'image/jpeg' }, upstream })
+    ]);
+
+    assert.equal(webp.headers['content-type'], 'image/webp');
+    assert.equal(jpg.headers['content-type'], 'image/jpeg');
+    // Параллельные запросы разных форматов делят одну загрузку исходника.
+    assert.equal(upstreamCalls, 1);
+  } finally {
+    tmdbImageHandler.clearCache();
+  }
 });
