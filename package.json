@@ -27,6 +27,9 @@
     "audit:recommendations": "node scripts/audit-recommendations.js",
     "migrate": "node scripts/migrate.js",
     "reconcile:film-stats": "node scripts/reconcile-film-stats.js",
+    "reconcile:follows": "node scripts/reconcile-follows.js",
+    "digest:weekly": "node scripts/send-weekly-digest.js",
+    "test:social": "node --test tests/social-graph.test.js",
     "hooks:install": "git config core.hooksPath .githooks",
     "invite:new": "node scripts/new-invite.js",
     "create-admin": "node scripts/create-admin.js"

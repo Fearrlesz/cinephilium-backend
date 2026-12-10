@@ -44,6 +44,22 @@ const privacySchema = new mongoose.Schema({
   hideFromFeed: { type: Boolean, default: false }
 }, { _id: false });
 
+// DECISION: B-SOCIAL/settings — две булевы настройки уведомлений и отметка
+// последнего дайджеста. Отдельная коллекция не нужна: поля читаются только
+// вместе с пользователем и не имеют собственных индексов. Старые документы
+// получают дефолты из utils/notificationSettings.js.
+const notificationSettingsSchema = new mongoose.Schema({
+  inApp:    { type: Boolean, default: true },
+  telegram: { type: Boolean, default: true }
+}, { _id: false });
+
+const settingsSchema = new mongoose.Schema({
+  notifications: { type: notificationSettingsSchema, default: () => ({}) },
+  // Ставит scripts/send-weekly-digest.js после успешной отправки — по нему
+  // скрипт не отправит второй дайджест на той же неделе.
+  lastDigestAt: { type: Date, default: null }
+}, { _id: false });
+
 const userSchema = new mongoose.Schema({
   // Вход идёт по никнейму: почта больше не нужна и не подтверждается.
   // Поле оставлено необязательным для старых аккаунтов и для связи с админом.
@@ -69,6 +85,7 @@ const userSchema = new mongoose.Schema({
   totalPoints:    { type: Number, default: 0 },
   counters:       { type: countersSchema, default: () => ({}) },
   privacy:        { type: privacySchema, default: () => ({}) },
+  settings:       { type: settingsSchema, default: () => ({}) },
   // DECISION: B5/3 — дневник по умолчанию открыт, но пользователь может его
   // закрыть. Закрытый дневник не отдаётся другим; счётчик «N просмотров» фильма
   // при этом остаётся агрегатным и продолжает считать все записи (см. роут фильма).

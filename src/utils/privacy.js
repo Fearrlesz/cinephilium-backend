@@ -32,9 +32,32 @@ function canViewProfile(viewer, target) {
   if (viewer.userId && String(viewer.userId) === String(target._id)) return true;
   if (viewer.isAdmin) return true;
 
-  // TODO: B-SOCIAL — здесь будет проверка «зритель и target — друзья/подписки».
-  // Пока follow нет, скрытый профиль посторонним закрыт.
+  // DECISION: B-SOCIAL/privacy — подписка НЕ открывает скрытый профиль целиком.
+  // hideProfile по-прежнему скрывает личные разделы (A2) от всех, кроме владельца
+  // и админа. Единственное исключение — списки подписчиков/подписок: см.
+  // canViewFollowLists ниже. Так «ник скрытого не утекает» и не появляется
+  // второй, более слабый режим видимости профиля.
+
   return false;
+}
+
+/**
+ * Видимость списков подписчиков/подписок.
+ *
+ * DECISION: B-SOCIAL/follow-lists — скрытый профиль не показывает списки
+ * не-подписчику (404 в роуте), но подписчику показывает: он уже знает о связи,
+ * а список — это оглавление графа, не личные разделы (дневник/оценки). Владелец
+ * и админ видят всегда. Проверка «подписан ли зритель» делается в роуте и
+ * передаётся сюда флагом: privacy.js не должен зависеть от модели Follow.
+
+ */
+function canViewFollowLists(viewer, target, isFollower = false) {
+  if (!target) return false;
+  if (!privacyOf(target).hideProfile) return true;
+  if (!viewer) return false;
+  if (viewer.userId && String(viewer.userId) === String(target._id)) return true;
+  if (viewer.isAdmin) return true;
+  return isFollower === true;
 }
 
 /**
@@ -50,4 +73,10 @@ function hiddenProfileStub(user) {
   };
 }
 
-module.exports = { HIDDEN_FIELDS, privacyOf, canViewProfile, hiddenProfileStub };
+module.exports = {
+  HIDDEN_FIELDS,
+  privacyOf,
+  canViewProfile,
+  canViewFollowLists,
+  hiddenProfileStub
+};

@@ -15,6 +15,7 @@ const AUTH_USER_FIELDS = [
   'totalPoints',
   'counters',
   'privacy',
+  'settings',
   'diaryPrivate',
   'pinnedAchievement',
   'achievements',

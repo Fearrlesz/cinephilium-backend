@@ -11,6 +11,7 @@ const { verifyAccessToken } = require('../utils/jwt');
 const { addPoints } = require('../utils/points');
 const { incCounter } = require('../utils/counters');
 const { updateAchievements } = require('../utils/helpers');
+const { createNotification } = require('../utils/notifications');
 const { withPosterUrl } = require('../utils/poster');
 const { REVIEW_RATING_SELECT } = require('../utils/ratingView');
 const { toPublicReview } = require('../utils/reviewView');
@@ -256,6 +257,18 @@ router.post('/:id/like', writeLimiter, validateObjectId('id'), authenticate, asy
     await incCounter(updated.userId, 'likesReceived', 1);
     await updateAchievements(updated.userId);
   }
+
+  // DECISION: B-SOCIAL/hook-like-review — уведомление создаётся только когда
+  // лайк действительно добавлен (атомарный $addToSet выше вернул документ),
+  // поэтому повторный идемпотентный лайк второго уведомления не делает.
+  await createNotification({
+    userId: updated.userId,
+    actorId: liker,
+    type: 'like_review',
+    filmId: updated.filmId,
+    targetType: 'review',
+    targetId: updated._id
+  });
 
   res.json({ liked: true, likes: updated.likes.length });
 }));

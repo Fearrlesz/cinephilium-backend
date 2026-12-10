@@ -5,10 +5,12 @@ const User    = require('../models/User');
 const Film    = require('../models/Film');
 const Review  = require('../models/Review');
 const Comment = require('../models/Comment');
+const Follow  = require('../models/Follow');
 
 const { posterPathFromUrl } = require('../utils/poster');
 const asyncHandler = require('../utils/asyncHandler');
-const { ValidationError } = require('../utils/errors');
+const { ValidationError, UnauthorizedError } = require('../utils/errors');
+const { resolveViewer } = require('../utils/viewer');
 
 const router = express.Router();
 
@@ -169,6 +171,22 @@ function parseBeforeId(raw) {
 }
 
 /**
+ * Разбирает ?filter.
+ *
+ * DECISION: B-SOCIAL/feed-filter — неизвестное значение — 400, а не тихий
+ * «все события»: клиент, опечатавшийся в following, иначе получал бы общую
+ * ленту и не понял, почему подписки не работают. Гость с filter=following
+ * получает 401 из loadEventsPage, а не пустой список.
+ */
+function parseFeedFilter(raw) {
+  if (raw === undefined || raw === '') return 'all';
+  if (typeof raw !== 'string' || !['all', 'following'].includes(raw)) {
+    throw new ValidationError('filter должен быть all или following');
+  }
+  return raw;
+}
+
+/**
  * Собирает фильтр страницы событий: приватность + курсор.
  *
  * DECISION: ответ GET /api/events остаётся массивом (обратная совместимость),
@@ -190,10 +208,39 @@ function buildCursorFilter(before, beforeId) {
   };
 }
 
-async function loadEventsPage(query) {
+async function loadEventsPage(query, viewer = null) {
   const limit = parseEventLimit(query.limit);
   const before = parseBefore(query.before);
   const beforeId = parseBeforeId(query.beforeId);
+  const filter = parseFeedFilter(query.filter);
+
+  // DECISION: B-SOCIAL/feed-following — «только мои подписки» — это userId
+  // событий из Follow.followerId=viewerId. Автор, скрывший ленту, исключается
+  // ниже тем же $nin, что и в общей ленте: подписка не отменяет приватность.
+  let followingIds = null;
+  if (filter === 'following') {
+    if (!viewer?.viewerId) {
+      throw new UnauthorizedError('Лента подписок доступна только авторизованным');
+    }
+
+    const edges = await Follow
+      .find({ followerId: viewer.viewerId })
+      .select('followingId')
+      .lean();
+    followingIds = edges.map(edge => String(edge.followingId));
+
+    // Ни на кого не подписан — пустая страница без запроса к Event.
+    if (followingIds.length === 0) {
+      return {
+        items: [],
+        limit,
+        hasMore: false,
+        nextBefore: null,
+        nextBeforeId: null,
+        filter
+      };
+    }
+  }
 
   // DECISION: B-PRIVACY/I1 — hideFromFeed скрывает ВСЕ события автора
   // (vibe, rating, review, comment, achievement, film_add). Фильтрация на чтении:
@@ -207,8 +254,12 @@ async function loadEventsPage(query) {
   // Это долг данных, а не код: если scripts/check-legacy-events.js показывает
   // count > 0 на проде, записи нужно дотянуть add-event-userid.js, а не менять
   // выдачу. Миграция add-event-userid закрывает этот разрыв.
-  const visibility = hidden.length > 0
-    ? { userId: { $nin: hidden.map(user => user._id) } }
+  const userIdFilter = {};
+  if (followingIds) userIdFilter.$in = followingIds;
+  if (hidden.length > 0) userIdFilter.$nin = hidden.map(user => user._id);
+
+  const visibility = Object.keys(userIdFilter).length > 0
+    ? { userId: userIdFilter }
     : {};
 
   // limit + 1 — дешёвый признак «есть ли следующая страница»: отдельный
@@ -227,7 +278,8 @@ async function loadEventsPage(query) {
     limit,
     hasMore,
     nextBefore: hasMore && last ? new Date(last.createdAt).toISOString() : null,
-    nextBeforeId: hasMore && last ? String(last._id) : null
+    nextBeforeId: hasMore && last ? String(last._id) : null,
+    filter
   };
 }
 
@@ -235,7 +287,8 @@ async function loadEventsPage(query) {
 // Ответ — массив, как и раньше: старый фронтенд ничего не заметит.
 // Новые параметры (before, beforeId, limit) аддитивны.
 router.get('/', asyncHandler(async (req, res) => {
-  const page = await loadEventsPage(req.query);
+  const viewer = await resolveViewer(req);
+  const page = await loadEventsPage(req.query, viewer);
   res.json(page.items);
 }));
 
@@ -243,14 +296,16 @@ router.get('/', asyncHandler(async (req, res) => {
 // Порядок объявления не важен (у / нет параметра), но /page стоит первым,
 // чтобы маршрут читался как основной API пагинации.
 router.get('/page', asyncHandler(async (req, res) => {
-  const page = await loadEventsPage(req.query);
+  const viewer = await resolveViewer(req);
+  const page = await loadEventsPage(req.query, viewer);
   res.json({
     items: page.items,
     nextBefore: page.nextBefore,
     // Аддитивное поле: без него события с одинаковым createdAt теряются
     // на границе страницы. Клиент, который его не знает, работает как раньше.
     nextBeforeId: page.nextBeforeId,
-    limit: page.limit
+    limit: page.limit,
+    filter: page.filter
   });
 }));
 

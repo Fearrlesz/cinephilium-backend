@@ -15,6 +15,7 @@ const PUBLIC_USER_SELF_FIELDS = [
   'totalPoints',
   'counters',
   'privacy',
+  'settings',
   'diaryPrivate',
   'pinnedAchievement',
   'achievements',
