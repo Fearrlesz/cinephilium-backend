@@ -32,6 +32,7 @@ const topRoutes      = require('./routes/top.routes');
 const contactRoutes  = require('./routes/contact.routes');
 const personsRoutes  = require('./routes/persons.routes');
 const studiosRoutes  = require('./routes/studios.routes');
+const searchRoutes   = require('./routes/search.routes');
 const recommendationsRoutes = require('./routes/recommendations.routes');
 const adminRecommendationsRoutes = require('./routes/adminRecommendations.routes');
 const seoRoutes         = require('./routes/seo.routes');
@@ -120,6 +121,8 @@ app.use('/api/contact',  contactRoutes);
 // денормализованных Film.credits / Film.studios, справочники заполнит P8.
 app.use('/api/persons',  personsRoutes);
 app.use('/api/studios',  studiosRoutes);
+// Единый поиск: одна выдача для шапки, палитры и каталога.
+app.use('/api/search',   searchRoutes);
 // SEO: sitemap.xml и его части. Публичные URL строятся от CLIENT_URL, на домене
 // фронтенда файл доступен через rewrite (vercel.json).
 app.use('/api/seo',      seoRoutes);
