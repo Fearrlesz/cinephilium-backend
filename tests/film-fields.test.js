@@ -27,7 +27,7 @@ const filmView = require('../src/utils/filmView');
 // _id сюда не входит: он объявлен в FILM_FIELDS и должен там оставаться.
 // manualFields (B-FILM/3) — внутренняя метка ручных правок: импорт читает её
 // отдельным запросом, а в публичный detail она не входит.
-const SERVICE_SCHEMA_FIELDS = new Set(['createdBy', 'stats', '__v', 'manualFields', 'titleLower']);
+const SERVICE_SCHEMA_FIELDS = new Set(['createdBy', 'stats', '__v', 'manualFields', 'titleLower', 'originalTitleLower']);
 
 // Служебные поля stats: revision нужен CAS при пересчёте, updatedAt — метка
 // времени. Оба внутренние и в ответ не проецируются.
