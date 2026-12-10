@@ -225,6 +225,7 @@ test('pickFields отдаёт только поля набора и не спр�
     year: 2020,
     posterPath: '/p.jpg',
     poster: 'https://legacy.example/p.jpg',
+    posterColor: '#336699',
     genres: ['Drama'],
     likesCount: 3,
     description: 'Только страница',

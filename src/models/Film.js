@@ -116,6 +116,18 @@ const filmSchema = new mongoose.Schema({
   year:        Number,
   posterPath:  { type: String, default: '' },
   poster:      String, // Deprecated; retained for migration compatibility.
+  // Доминирующий цвет постера (#rrggbb) для плейсхолдера на фронтенде.
+  // Пустая строка — цвета ещё нет (старые фильмы до бэкфилла, постер без
+  // картинки). Валидация жёсткая: фронтенд подставляет значение в CSS,
+  // поэтому всё, что не hex, должно отсекаться на записи, а не в браузере.
+  posterColor: {
+    type: String,
+    default: '',
+    validate: {
+      validator: value => value === '' || /^#[0-9a-f]{6}$/.test(value),
+      message: 'posterColor должен быть пустым или в формате #rrggbb'
+    }
+  },
   description: { type: String, maxlength: 1000 },
   genres:      [String],
   director:    { type: String, maxlength: 100 },

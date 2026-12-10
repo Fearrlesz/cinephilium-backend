@@ -8,6 +8,42 @@
 
 const crypto = require('node:crypto');
 
+// Форматы отдачи. `auto` выбирается по Accept и не хранится в кэше как
+// отдельный формат — он разрешается в конкретный (avif/webp/jpg) до ключа.
+const ALLOWED_FORMATS = new Set(['jpg', 'webp', 'avif', 'auto']);
+const FORMAT_CONTENT_TYPES = {
+  jpg: 'image/jpeg',
+  webp: 'image/webp',
+  avif: 'image/avif'
+};
+// Качество подобрано так, чтобы вес был заметно ниже исходного JPEG, но на
+// постерах с мелким шрифтом не появлялась «каша»: webp мягче, avif экономнее.
+const ENCODE_OPTIONS = {
+  webp: { quality: 78 },
+  avif: { quality: 55, effort: 4 }
+};
+
+// sharp грузим лениво: старые запросы `?size=w500&path=...` без Accept,
+// которым нужен только jpg, не должны платить за инициализацию libvips.
+// concurrency(1) и cache(false) — осознанное ограничение памяти на Render:
+// один поток кодирования и никакого скрытого кэша libvips поверх нашего LRU.
+let sharpModule;
+function loadSharp() {
+  if (sharpModule !== undefined) return sharpModule;
+  try {
+    const sharp = require('sharp');
+    sharp.concurrency(1);
+    sharp.cache(false);
+    sharpModule = sharp;
+  } catch (error) {
+    // Без sharp прокси обязан продолжать отдавать jpg: картинки важнее
+    // экономии байтов, а падать из-за отсутствующего бинаря нельзя.
+    console.error('[tmdb-image] sharp недоступен, отдаём только jpg:', error.message);
+    sharpModule = null;
+  }
+  return sharpModule;
+}
+
 const ALLOWED_SIZES = new Set([
   'w45',
   'w92',
@@ -35,12 +71,20 @@ const MAX_IMAGE_BYTES = 5_000_000;
 // в TMDB из процесса Render. Держим небольшой LRU в памяти инстанса: он
 // экономит и трафик, и время ответа (TTFB падает с ~1 с до единиц мс).
 const CACHE_MAX_BYTES = 48 * 1024 * 1024;
+// Независимый потолок на каждый формат: один «тяжёлый» avif не должен
+// вытеснить все jpg. Общий лимит 48 МБ при этом остаётся главным — сумма
+// четырёх форматов намеренно не выделяется, иначе инстанс Render 512 МБ
+// уйдёт в swap.
+const CACHE_MAX_BYTES_PER_FORMAT = 48 * 1024 * 1024;
 const cache = new Map();
 let cacheBytes = 0;
+const formatBytes = new Map();
 
 // Одну и ту же картинку могут запросить параллельно (сетка постеров):
 // не гоняем N одинаковых запросов в TMDB, а ждём один.
 const inflight = new Map();
+// Отдельно от inflight: исходник общий для всех форматов, кодирование — нет.
+const downloads = new Map();
 
 // Постеры кэшируются как `immutable` на год, поэтому ошибку прокси нельзя
 // отдавать с тем же кэшированием: иначе 502 из-за временного сбоя TMDB
@@ -96,7 +140,15 @@ function imageError(code) {
   return error;
 }
 
-function cacheKey(size, path) {
+// Ключ включает формат: один и тот же path в webp и jpg — две разные записи,
+// иначе браузер без поддержки webp получил бы чужие байты.
+function cacheKey(size, path, format) {
+  return `${size}${path}:${format}`;
+}
+
+// Ключ загрузки от формата не зависит: исходник с TMDB качаем один раз и
+// перекодируем под каждый запрошенный формат.
+function sourceKey(size, path) {
   return `${size}${path}`;
 }
 
@@ -127,18 +179,29 @@ function cacheSet(key, entry) {
   const existing = cache.get(key);
   if (existing) {
     cacheBytes -= existing.buffer.length;
+    formatBytes.set(existing.format, (formatBytes.get(existing.format) || 0) - existing.buffer.length);
     cache.delete(key);
   }
   cache.set(key, entry);
   cacheBytes += entry.buffer.length;
+  formatBytes.set(entry.format, (formatBytes.get(entry.format) || 0) + entry.buffer.length);
+
   while (cacheBytes > CACHE_MAX_BYTES && cache.size > 1) {
     const [oldestKey, oldestEntry] = cache.entries().next().value;
     cache.delete(oldestKey);
     cacheBytes -= oldestEntry.buffer.length;
+    formatBytes.set(oldestEntry.format, (formatBytes.get(oldestEntry.format) || 0) - oldestEntry.buffer.length);
+  }
+  while ((formatBytes.get(entry.format) || 0) > CACHE_MAX_BYTES_PER_FORMAT && cache.size > 1) {
+    const oldest = [...cache.entries()].find(([, item]) => item.format === entry.format);
+    if (!oldest) break;
+    cache.delete(oldest[0]);
+    cacheBytes -= oldest[1].buffer.length;
+    formatBytes.set(oldest[1].format, (formatBytes.get(oldest[1].format) || 0) - oldest[1].buffer.length);
   }
 }
 
-function sendImage(res, entry) {
+function sendImage(res, entry, varyAccept) {
   res.statusCode = 200;
   res.setHeader('Content-Type', entry.contentType);
   res.setHeader('Content-Length', entry.buffer.length);
@@ -146,10 +209,13 @@ function sendImage(res, entry) {
   res.setHeader('ETag', entry.etag);
   ensureCors(res);
   appendVary(res, 'Accept-Encoding');
+  // Vary: Accept только при auto: при явном fmt=jpg ответ от Accept не
+  // зависит, и лишний Vary дробил бы кэш CDN на пустом месте.
+  if (varyAccept) appendVary(res, 'Accept');
   res.end(entry.buffer);
 }
 
-function sendNotModified(res, entry) {
+function sendNotModified(res, entry, varyAccept) {
   res.statusCode = 304;
   res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
   res.setHeader('ETag', entry.etag);
@@ -157,6 +223,7 @@ function sendNotModified(res, entry) {
   // и на него: без этих заголовков canvas-запрос после ревалидации отвалится.
   ensureCors(res);
   appendVary(res, 'Accept-Encoding');
+  if (varyAccept) appendVary(res, 'Accept');
   res.end();
 }
 
@@ -188,7 +255,7 @@ async function downloadImage(size, path) {
     if (buffer.length === 0) throw imageError('UPSTREAM');
     if (buffer.length > MAX_IMAGE_BYTES) throw imageError('TOO_LARGE');
 
-    return { buffer, contentType, etag: etagFor(buffer) };
+    return { buffer, contentType, etag: etagFor(buffer), format: 'jpg' };
   } catch (error) {
     if (error.code) throw error;
     if (controller.signal.aborted || error.name === 'AbortError') {
@@ -197,6 +264,46 @@ async function downloadImage(size, path) {
     throw imageError('UPSTREAM');
   } finally {
     clearTimeout(timeout);
+  }
+}
+
+// `auto` разрешается по Accept один раз до кэша. Если sharp не установился,
+// auto честно деградирует до jpg, а не отдаёт 500.
+function negotiateFormat(req, requested) {
+  if (requested !== 'auto') return requested;
+  if (!loadSharp()) return 'jpg';
+  const accept = typeof req.headers?.accept === 'string' ? req.headers.accept.toLowerCase() : '';
+  if (accept.includes('image/avif')) return 'avif';
+  if (accept.includes('image/webp')) return 'webp';
+  return 'jpg';
+}
+
+// Перекодирование без resize: TMDB уже отдал нужный размер, нам важны только
+// байты формата. Исходный JPEG при fmt=jpg отдаём как есть — это сохраняет
+// байт-в-байт поведение старых ссылок и не тратит CPU на повторное сжатие.
+async function encodeEntry(source, format) {
+  if (format === 'jpg' && source.contentType === 'image/jpeg') {
+    return { ...source, format: 'jpg' };
+  }
+
+  const sharp = loadSharp();
+  if (!sharp) throw imageError('CONVERT');
+
+  try {
+    const pipeline = sharp(source.buffer, { failOn: 'none' });
+    const buffer = format === 'jpg'
+      ? await pipeline.jpeg({ quality: 82 }).toBuffer()
+      : await pipeline.toFormat(format, ENCODE_OPTIONS[format]).toBuffer();
+
+    return {
+      buffer,
+      contentType: FORMAT_CONTENT_TYPES[format],
+      etag: etagFor(buffer),
+      format
+    };
+  } catch (error) {
+    if (error.code) throw error;
+    throw imageError('CONVERT');
   }
 }
 
@@ -210,6 +317,8 @@ function errorResponseFor(code) {
       return [502, 'Image is too large'];
     case 'INVALID_CONTENT':
       return [502, 'Invalid image response'];
+    case 'CONVERT':
+      return [502, 'Image conversion failed'];
     default:
       return [502, 'Image upstream error'];
   }
@@ -241,26 +350,43 @@ module.exports = async function handler(req, res) {
     return;
   }
 
-  const key = cacheKey(size, path);
+  const requested = req.query.fmt === undefined ? 'auto' : req.query.fmt;
+  if (typeof requested !== 'string' || !ALLOWED_FORMATS.has(requested)) {
+    sendError(res, 400, 'Invalid format');
+    return;
+  }
+  const format = negotiateFormat(req, requested);
+  const varyAccept = requested === 'auto';
+
+  const key = cacheKey(size, path, format);
 
   const cached = cacheGet(key);
   if (cached) {
-    if (isNotModified(req, cached.etag)) sendNotModified(res, cached);
-    else sendImage(res, cached);
+    if (isNotModified(req, cached.etag)) sendNotModified(res, cached, varyAccept);
+    else sendImage(res, cached, varyAccept);
     return;
+  }
+
+  const baseKey = sourceKey(size, path);
+  let source = downloads.get(baseKey);
+  if (!source) {
+    source = downloadImage(size, path).finally(() => downloads.delete(baseKey));
+    downloads.set(baseKey, source);
   }
 
   let pending = inflight.get(key);
   if (!pending) {
-    pending = downloadImage(size, path).finally(() => inflight.delete(key));
+    pending = source
+      .then(src => encodeEntry(src, format))
+      .finally(() => inflight.delete(key));
     inflight.set(key, pending);
   }
 
   try {
     const entry = await pending;
     cacheSet(key, entry);
-    if (isNotModified(req, entry.etag)) sendNotModified(res, entry);
-    else sendImage(res, entry);
+    if (isNotModified(req, entry.etag)) sendNotModified(res, entry, varyAccept);
+    else sendImage(res, entry, varyAccept);
   } catch (error) {
     if (res.headersSent || res.destroyed) {
       if (!res.destroyed) res.destroy(error);
@@ -275,5 +401,7 @@ module.exports = async function handler(req, res) {
 module.exports.clearCache = function clearCache() {
   cache.clear();
   inflight.clear();
+  downloads.clear();
   cacheBytes = 0;
+  formatBytes.clear();
 };

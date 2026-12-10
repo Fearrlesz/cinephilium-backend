@@ -558,7 +558,7 @@ test('reconcileFilmStats печатает прогресс каждые progress
 // shapeFilmAggregates → withPosterUrl (posterUrl и poster добавляются в конце).
 // Object.keys проверяет и состав, и порядок, поэтому список задан явно.
 const CARD_KEYS = [
-  '_id', 'tmdbId', 'title', 'year', 'posterPath', 'genres', 'likesCount',
+  '_id', 'tmdbId', 'title', 'year', 'posterPath', 'posterColor', 'genres', 'likesCount',
   'averageTechnical', 'averageRating', 'averageVibe', 'averageCombined',
   'votesCount', 'vibesCount', 'fullCount', 'posterUrl', 'poster'
 ];

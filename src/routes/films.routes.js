@@ -19,6 +19,7 @@ const {
 const { addPoints }  = require('../utils/points');
 const { createEvent, updateAchievements } = require('../utils/helpers');
 const { fetchFilm, buildCreateFields, buildEnrichment } = require('../services/tmdb/filmPayload');
+const { computePosterColor } = require('../services/tmdb/posterColor');
 const { withPosterUrl } = require('../utils/poster');
 const { toPublicFilm } = require('../utils/filmView');
 const { listFilmRatings } = require('../utils/filmRatings');
@@ -655,10 +656,20 @@ router.post('/import', writeLimiter, authenticate, [
   // Цена: импорт делает два обращения к Mongo вместо одного — для P7 (backfill
   // 200+ фильмов) это удвоение запросов, учесть в оценке времени.
   const existing = await Film.findOne({ tmdbId: filmData.tmdbId })
-    .select('manualFields')
+    .select('manualFields posterColor')
     .lean();
   const createFields = buildCreateFields(filmData, req.userId);
   const enrichment = buildEnrichment(filmData, existing?.manualFields);
+
+  // DECISION: posterColor считается только когда его ещё нет. Повторный
+  // импорт не должен делать лишний запрос в TMDB, а ручной цвет (если он
+  // когда-нибудь появится) — затираться усреднённым. Пишем через $set, а не
+  // $setOnInsert: на вставке $set тоже создаёт поле, а два оператора с одним
+  // путём дали бы конфликт.
+  if (filmData.posterPath && !existing?.posterColor) {
+    const posterColor = await computePosterColor(filmData.posterPath);
+    if (posterColor) enrichment.posterColor = posterColor;
+  }
 
   let write;
   try {
