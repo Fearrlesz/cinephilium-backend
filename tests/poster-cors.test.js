@@ -230,7 +230,7 @@ test('Accept: image/webp отдаёт webp и он легче JPEG', async () =>
   }
 });
 
-test('Accept: image/avif отдаёт avif', async () => {
+test('Accept: image/avif отдаёт webp: AVIF на 0.1 vCPU не кодируем', async () => {
   tmdbImageHandler.clearCache();
   const jpeg = await jpegBytes();
   try {
@@ -240,7 +240,45 @@ test('Accept: image/avif отдаёт avif', async () => {
     );
 
     assert.equal(response.statusCode, 200);
-    assert.equal(response.headers['content-type'], 'image/avif');
+    // Холодный AVIF на Render — ~13.7 с на постер; webp дешевле на порядок,
+    // а браузер с image/avif его всё равно понимает.
+    assert.equal(response.headers['content-type'], 'image/webp');
+  } finally {
+    tmdbImageHandler.clearCache();
+  }
+});
+
+test('fmt=avif (устаревшая ссылка) тоже отдаётся как webp', async () => {
+  tmdbImageHandler.clearCache();
+  const jpeg = await jpegBytes();
+  try {
+    const response = await invokeDirect(
+      { path: '/alias-avif.jpg', size: 'w500', fmt: 'avif' },
+      { headers: { accept: 'image/avif,image/webp,*/*' }, upstream: imageUpstream(jpeg) }
+    );
+
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers['content-type'], 'image/webp');
+  } finally {
+    tmdbImageHandler.clearCache();
+  }
+});
+
+test('исчерпан лимит кодирования — отдаём исходный JPEG, а не копим очередь', async () => {
+  tmdbImageHandler.clearCache();
+  tmdbImageHandler.setEncodeConcurrency(0);
+  const jpeg = await jpegBytes();
+  try {
+    const response = await invokeDirect(
+      { path: '/degraded.jpg', size: 'w500' },
+      { headers: { accept: 'image/webp' }, upstream: imageUpstream(jpeg) }
+    );
+
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers['content-type'], 'image/jpeg');
+    // Короткий кэш: через несколько минут URL снова попробует webp.
+    assert.equal(response.headers['cache-control'], 'public, max-age=180');
+    assert.equal(response.raw.length, jpeg.length);
   } finally {
     tmdbImageHandler.clearCache();
   }

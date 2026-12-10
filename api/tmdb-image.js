@@ -9,19 +9,36 @@
 const crypto = require('node:crypto');
 
 // Форматы отдачи. `auto` выбирается по Accept и не хранится в кэше как
-// отдельный формат — он разрешается в конкретный (avif/webp/jpg) до ключа.
+// отдельный формат — он разрешается в конкретный (webp/jpg) до ключа.
+//
+// DECISION: AVIF отключён. На инстансе Render 0.1 vCPU холодное кодирование
+// AVIF (effort 4) для одного постера w500 занимает ~13.7 с против ~0.37 с на
+// обычной машине, а sharp.concurrency(1) сериализует кодирование. Одна
+// страница фильма = 20–30 постеров = минуты 100% CPU: остальные запросы
+// встают в очередь, TMDB-таймауты (8 с) срабатывают, инстанс уходит в
+// перезапуск. WebP дешевле на порядок и поддерживается всеми целевыми
+// браузерами, поэтому он и остаётся единственным сжимающим форматом.
 const ALLOWED_FORMATS = new Set(['jpg', 'webp', 'avif', 'auto']);
+// `avif` принимаем как псевдоним: у пользователей могли остаться закэшированные
+// ссылки со старым `fmt=avif`. Им отдаём webp — картинка важнее формата,
+// а 400 сломал бы постеры.
+const FORMAT_ALIASES = { avif: 'webp' };
 const FORMAT_CONTENT_TYPES = {
   jpg: 'image/jpeg',
-  webp: 'image/webp',
-  avif: 'image/avif'
+  webp: 'image/webp'
 };
 // Качество подобрано так, чтобы вес был заметно ниже исходного JPEG, но на
-// постерах с мелким шрифтом не появлялась «каша»: webp мягче, avif экономнее.
+// постерах с мелким шрифтом не появлялась «каша».
 const ENCODE_OPTIONS = {
-  webp: { quality: 78 },
-  avif: { quality: 55, effort: 4 }
+  webp: { quality: 78 }
 };
+// Сколько кодирований sharp может идти одновременно. На 0.1 vCPU два
+// параллельных webp-энкода — уже потолок; всё, что сверх, отдаётся исходным
+// JPEG без перекодирования (см. `tryAcquireEncodeSlot`). Очередь намеренно
+// не растёт: ждать 10 с за картинкой хуже, чем получить jpeg на 30 мс раньше.
+const MAX_CONCURRENT_ENCODES = 2;
+let maxConcurrentEncodes = MAX_CONCURRENT_ENCODES;
+let activeEncodes = 0;
 
 // sharp грузим лениво: старые запросы `?size=w500&path=...` без Accept,
 // которым нужен только jpg, не должны платить за инициализацию libvips.
@@ -227,6 +244,34 @@ function sendNotModified(res, entry, varyAccept) {
   res.end();
 }
 
+/**
+ * Отдаёт исходник TMDB без перекодирования.
+ *
+ * Так выглядит деградация под нагрузкой: кодирование webp не влезло в лимит
+ * параллелизма, но картинка нужна сейчас. Короткий max-age, а не immutable:
+ * через несколько минут тот же URL снова попробует получить webp.
+ */
+function sendDegradedImage(req, res, entry, varyAccept) {
+  ensureCors(res);
+  appendVary(res, 'Accept-Encoding');
+  if (varyAccept) appendVary(res, 'Accept');
+
+  if (isNotModified(req, entry.etag)) {
+    res.statusCode = 304;
+    res.setHeader('Cache-Control', 'public, max-age=180');
+    res.setHeader('ETag', entry.etag);
+    res.end();
+    return;
+  }
+
+  res.statusCode = 200;
+  res.setHeader('Content-Type', entry.contentType);
+  res.setHeader('Content-Length', entry.buffer.length);
+  res.setHeader('Cache-Control', 'public, max-age=180');
+  res.setHeader('ETag', entry.etag);
+  res.end(entry.buffer);
+}
+
 async function downloadImage(size, path) {
   const url = `https://image.tmdb.org/t/p/${size}${path}`;
   const controller = new AbortController();
@@ -270,12 +315,31 @@ async function downloadImage(size, path) {
 // `auto` разрешается по Accept один раз до кэша. Если sharp не установился,
 // auto честно деградирует до jpg, а не отдаёт 500.
 function negotiateFormat(req, requested) {
-  if (requested !== 'auto') return requested;
+  if (requested !== 'auto') return FORMAT_ALIASES[requested] || requested;
   if (!loadSharp()) return 'jpg';
   const accept = typeof req.headers?.accept === 'string' ? req.headers.accept.toLowerCase() : '';
-  if (accept.includes('image/avif')) return 'avif';
-  if (accept.includes('image/webp')) return 'webp';
+  // AVIF-клиент (все актуальные браузеры) умеет и webp, поэтому дорогое
+  // avif-кодирование не запускаем даже при явном `image/avif` в Accept.
+  if (accept.includes('image/webp') || accept.includes('image/avif')) return 'webp';
   return 'jpg';
+}
+
+/* ── Гейт кодирования ───────────────────────────────────────────────────────
+ *
+ * На Render 0.1 vCPU одно webp-кодирование w500 — это ~0.4 с процессорного
+ * времени. Без ограничения пачка постеров (страница фильма = 20–30 картинок)
+ * ставит их в очередь и выжигает всю квоту: JSON-запросы и TMDB-фетчи ждут.
+ * Поэтому одновременно кодируем не больше MAX_CONCURRENT_ENCODES штук, а
+ * остальным сразу отдаём исходный JPEG. Постер важнее формата.
+ */
+function tryAcquireEncodeSlot() {
+  if (activeEncodes >= maxConcurrentEncodes) return false;
+  activeEncodes += 1;
+  return true;
+}
+
+function releaseEncodeSlot() {
+  if (activeEncodes > 0) activeEncodes -= 1;
 }
 
 // Перекодирование без resize: TMDB уже отдал нужный размер, нам важны только
@@ -375,21 +439,49 @@ module.exports = async function handler(req, res) {
   }
 
   let pending = inflight.get(key);
+  let degraded = false;
+
   if (!pending) {
-    pending = source
-      .then(src => encodeEntry(src, format))
-      .finally(() => inflight.delete(key));
-    inflight.set(key, pending);
+    // fmt=jpg и jpeg-исходник: кодировать нечего, слот не нужен.
+    if (format === 'jpg') {
+      pending = source
+        .then(src => encodeEntry(src, 'jpg'))
+        .finally(() => inflight.delete(key));
+      inflight.set(key, pending);
+    } else if (tryAcquireEncodeSlot()) {
+      pending = source
+        .then(src => encodeEntry(src, format))
+        .finally(() => {
+          inflight.delete(key);
+          releaseEncodeSlot();
+        });
+      inflight.set(key, pending);
+    } else {
+      // Лимит занят: отдаём исходник, не вставая в очередь за процессором.
+      degraded = true;
+    }
   }
 
   try {
+    if (degraded) {
+      const entry = await source;
+      sendDegradedImage(req, res, entry, varyAccept);
+      return;
+    }
+
     const entry = await pending;
     cacheSet(key, entry);
     if (isNotModified(req, entry.etag)) sendNotModified(res, entry, varyAccept);
     else sendImage(res, entry, varyAccept);
   } catch (error) {
     if (res.headersSent || res.destroyed) {
-      if (!res.destroyed) res.destroy(error);
+      // Сокет мог умереть между проверкой и destroy — исключение из destroy
+      // не должно всплывать как unhandled rejection.
+      if (!res.destroyed) {
+        try {
+          res.destroy(error);
+        } catch { /* соединение уже закрыто */ }
+      }
       return;
     }
     const [status, message] = errorResponseFor(error.code);
@@ -404,4 +496,11 @@ module.exports.clearCache = function clearCache() {
   downloads.clear();
   cacheBytes = 0;
   formatBytes.clear();
+  activeEncodes = 0;
+  maxConcurrentEncodes = MAX_CONCURRENT_ENCODES;
+};
+
+// Для тестов: детерминированно проверить деградацию (0 = кодирование запрещено).
+module.exports.setEncodeConcurrency = function setEncodeConcurrency(value) {
+  maxConcurrentEncodes = Math.max(0, Number(value) || 0);
 };

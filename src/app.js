@@ -75,11 +75,17 @@ const tmdbImageHandler = require('../api/tmdb-image');
 app.get('/api/tmdb-image', imageLimiter, tmdbImageHandler);
 
 // Совместимость с фронтендом, который строит ссылки вида /api/poster/w500/<path>.
+// fmt пробрасываем как есть: без него прокси снова уйдёт в `auto` и может
+// выбрать более дорогой формат, чем просил клиент.
 app.get('/api/poster/:size/*path', imageLimiter, (req, res) => {
   const rawPath = Array.isArray(req.params.path) ? req.params.path.join('/') : req.params.path;
   const compatReq = Object.create(req);
   Object.defineProperty(compatReq, 'query', {
-    value: { size: req.params.size, path: '/' + String(rawPath || '').replace(/^\/+/, '') },
+    value: {
+      size: req.params.size,
+      path: '/' + String(rawPath || '').replace(/^\/+/, ''),
+      ...(req.query.fmt === undefined ? {} : { fmt: req.query.fmt })
+    },
     enumerable: true,
     configurable: true
   });
