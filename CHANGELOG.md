@@ -1,6 +1,71 @@
 # Changelog — Cinephilium 6.1.0
 
-**Дата и время среза: 08.12.2026 (Europe/Moscow, UTC+03:00)**
+**Дата и время среза: 10.12.2026 (Europe/Moscow, UTC+03:00)**
+
+## Релизная цепочка — поиск, соцграф, SEO и изображения
+
+**Дата: 10.12.2026.**
+
+Восемь веток собраны в одну линейную цепочку и выкачены одним релизом: от
+гигиены baseline до единого поиска и соцграфа. Ниже — что появилось в API и
+какие данные/индексы для этого понадобились.
+
+### Единый поиск
+
+- `GET /api/search?q=&limit=8` — фильмы, люди и студии в одном ответе
+  (`items` с `type`, `id`, `label`, `meta`; `took`).
+- `GET /api/search/suggest?q=` — до 6 подсказок для палитры ⌘K/Ctrl+K.
+- Нормализация (регистр, диакритика, транслитерация), ранжирование и кэш живут
+  в `services/search.js`; каталог и палитра получают одинаковый контракт.
+- Миграция `008-search-indexes`: `Film.titleLower`, `Film.originalTitleLower`,
+  `Person.nameLower` и индексы по ним. Lower-case считается в JS, поэтому
+  кириллица не расходится с pre-validate хуком моделей.
+
+### Социальный граф и уведомления
+
+- `POST/DELETE /api/users/:id/follow` — идемпотентные подписка/отписка,
+  `counters.followers`/`counters.following` синхронизируются; сверка —
+  `scripts/reconcile-follows.js`.
+- `GET /api/users/:id/followers|following` — списки с учётом приватности
+  (`hideProfile`, `hideFromFeed`) и `isFollowing` для зрителя.
+- `GET /api/events?filter=following` и `GET /api/events/page` — лента подписок
+  с курсором (`before`, `beforeId`, `limit` ≤ 50).
+- `GET /api/notifications`, `/notifications/count`, `POST /notifications/read`
+  — уведомления о лайках, комментариях, ответах, подписках, модерации и
+  достижениях. Ник скрытого актора не отдаётся, `href` на скрытый профиль не
+  ведёт. Настройки — `GET/PUT /api/users/me/notifications`.
+
+### Рекомендации и страница фильма
+
+- `GET /api/films/:id/similar?limit=12` — похожие фильмы с причинами и `meta`
+  (кэш, версия модели).
+- `GET /api/films/:id/page` — один бандл для страницы фильма: `film`, `user`,
+  `comments`, `reviews`, `users` с отдельными пагинациями.
+- `GET /api/films?ids=<id,id,...>` — батч карточек: `{ films, missing,
+  requested }`.
+- `GET /api/recommendations/guest` — гостевая подборка; `GET
+  /api/recommendations/profile-summary` — карта вкуса.
+- `GET /api/films/facets` — жанры и диапазон годов с кэшем 10 минут.
+
+### SEO, OG и изображения
+
+- `GET /api/seo/sitemap.xml`, `/api/seo/sitemap-:n.xml`, `/api/seo/robots.txt`;
+  на домене фронтенда — через rewrite в `vercel.json`.
+- `GET /api/seo/shell/film|person|studio/:id` — HTML-шелл с метаданными для
+  ботов, которые не выполняют JS.
+- `GET /api/og/film/:id.png`, `/api/og/review/:id.png` — OG-картинки
+  (satori + resvg, кэш `immutable`).
+- Прокси постеров снова умеет `webp`/`avif`: `?fmt=auto|webp|avif|jpg`,
+  формат выбирается по `Accept`, при отсутствии `sharp` — фолбэк на jpg.
+- `Film.posterColor` считается при импорте; для старых фильмов —
+  `node scripts/backfill-poster-color.js --dry-run --limit 5`.
+
+### Проверка
+
+- `npm test` — 621/621, включая поиск, соцграф, SEO, OG и постеры.
+- `npm ci --dry-run` — lock синхронизирован.
+- Миграции: `npm run migrate -- --dry-run` → `npm run migrate`; все 8
+  применены, `008-search-indexes` — 10.12.2026.
 
 ## 6.1.0 — персоны, студии и контракты страницы фильма
 

@@ -1,7 +1,8 @@
 # Cinephilium Backend
 
 API кино-каталога: фильмы из TMDB, оценки по 15 критериям в 5 блоках, рецензии,
-комментарии, модерация и геймификация (баллы, достижения, рейтинг пользователей).
+комментарии, модерация, геймификация (баллы, достижения, рейтинг пользователей),
+а также единый поиск, подписки с уведомлениями, SEO-шеллы и OG-картинки.
 
 Версия 6.1.0. Подробный список изменений этой итерации — в [CHANGELOG.md](./CHANGELOG.md).
 
@@ -19,6 +20,7 @@ API кино-каталога: фильмы из TMDB, оценки по 15 кр
 | Валидация | express-validator + ручные проверки в роутах |
 | Безопасность | helmet, express-rate-limit, NoSQL-санитайзер, CORS по списку |
 | Сжатие | `compression` (gzip) для JSON-ответов |
+| Изображения | прокси TMDB с webp/avif (`sharp`, фолбэк jpg), OG-картинки на satori + resvg |
 
 Локально нужен запущенный MongoDB (`mongodb://127.0.0.1:27017`).
 
@@ -258,7 +260,7 @@ Refresh — это **ротация**: при обновлении старый 
 | `invites` | codeHash*, codePrefix, note, createdBy, usedBy, usedAt, revokedAt, expiresAt | `codeHash` unique, `{usedAt, revokedAt, expiresAt}` |
 | `bootstraplocks` | `_id` (`admin-bootstrap`), usedAt, usedBy, ip | `_id` unique (замок одноразового бутстрапа) |
 | `contactrequests` | nickname, contact, message, status (`new`/`approved`/`rejected`), ip, inviteId, reviewedBy, reviewedAt | `{status, createdAt}`, `{ip, createdAt}` |
-| `films` | tmdbId*, title, year, posterPath, poster (legacy), description, genres, director, actors, trailer, createdBy, likesCount (публичный агрегат, weight > 0) | `tmdbId` unique |
+| `films` | tmdbId*, title, titleLower, originalTitle, originalTitleLower, year, posterPath, poster (legacy), posterColor, description, genres, director, actors, credits, studios, trailer, createdBy, likesCount (публичный агрегат, weight > 0), stats (средние и счётчики) | `tmdbId` unique, `titleLower`, `originalTitleLower`, `stats.averageTechnical`, `stats.averageCombined` |
 | `ratings` | userId, filmId, completeness (`vibe`/`full`), genrePreset, blockWeights, scores (15 полей), vibe, technicalScore, combinedScore (0 = не вычислено), textReview, likes, weight, ip, vibeCreatedAt | `{userId, filmId}` unique, `filmId`, `userId`, `{userId, vibeCreatedAt}` |
 | `reviews` | userId, filmId, ratingId, title, text (350..15000), isSpoiler, likes, status | `{filmId, createdAt}`, `{userId, filmId}` unique |
 | `watches` | userId, filmId, watchedAt, isRewatch, tags (1–30 символов, до 10), ratingId, reviewId | `{userId, watchedAt}`, `{filmId}`, `{userId, filmId}` |
@@ -269,6 +271,8 @@ Refresh — это **ротация**: при обновлении старый 
 | `privacychangelogs` | userId, field (hideProfile/hideFromFeed), oldValue, newValue, changedAt, ip | TTL 180 дней, `{userId, changedAt}` |
 | `actions` | userId, actorId, type, points, refId | `{userId, actorId, refId, type}` |
 | `sessions` | userId, tokenHash*, userAgent, ip, expiresAt (TTL) | `tokenHash` unique, `userId` |
+| `follows` | followerId, followingId, createdAt | `{followerId, followingId}` unique, `{followerId, createdAt}`, `{followingId, createdAt}` |
+| `notifications` | userId, actorId, type, filmId, targetType, targetId, count, readAt, payload | `{userId, createdAt, _id}`, `{userId, readAt, createdAt}`, TTL 90 дней по `createdAt` |
 
 Все пользовательские тексты (рецензии, комментарии) уходят на модерацию (`pending`)
 и видны публично только после `approved`.
@@ -374,10 +378,14 @@ Stats после пометки пересчитывается явным bulk-�
 
 | Метод | Путь | Доступ | Описание |
 |---|---|---|---|
-| GET | `/api/films` | — | `page`, `limit` (<=100), `sort=technical\|combined\|vibe\|new`; все фильмы + средние и три счётчика |
+| GET | `/api/films` | — | `page`, `limit` (<=100), `sort=technical\|combined\|vibe\|new\|title`, фильтры каталога; все фильмы + средние и счётчики |
+| GET | `/api/films?ids=<id,id,…>` | — | батч карточек без пагинации: `{ films, missing, requested }` |
 | GET | `/api/films/top` | — | `sort`, `limit` (<=20); только участники оси, плюс `total` и `fallback` |
 | GET | `/api/films/search-by-title` | — | `title`, регистронезависимый поиск |
+| GET | `/api/films/facets` | — | `{ genres: [{ value, count }], years: { min, max } }`; кэш 10 минут |
 | GET | `/api/films/:id` | — | детали + средние + `watchesCount` + `userRating`, `liked`, `inWatchlist`, `watchlistItemId`, `watched` (если есть токен) |
+| GET | `/api/films/:id/page` | — | бандл страницы: `film`, `user`, `comments`, `reviews`, `users`; пагинация `commentPage/commentLimit`, `reviewPage/reviewLimit`, `usersPage/usersLimit` |
+| GET | `/api/films/:id/similar` | — | `limit` (1..24, по умолчанию 12) → `{ items, meta }`; у элемента `reasons` и `score` |
 | GET | `/api/films/:id/ratings` | — | оценки фильма с авторами |
 | GET | `/api/films/:id/users` | — | кто оценивал |
 | POST | `/api/films/import` | access | импорт из TMDB, +2 балла (+5 админу) |
@@ -402,6 +410,22 @@ credits/медиа, в списки не попадают. Белый списо
 `trailer`, `createdAt`. `createdBy` не входит и здесь: это служебная ссылка,
 фронтенду она не нужна. Новые поля B-FILM (credits/медиа/studios) нужно добавлять
 в список явно — сами они в ответ не попадут.
+
+### Поиск
+
+| Метод | Путь | Доступ | Описание |
+|---|---|---|---|
+| GET | `/api/search` | — | `q` (обязателен, ≤100 символов), `limit` (1..20, по умолчанию 8) → `{ items, took }`; элемент — `{ type: film\|person\|studio, id, label, meta }` |
+| GET | `/api/search/suggest` | — | `q` → `{ items, took }`; до 6 подсказок для палитры ⌘K/Ctrl+K |
+
+Поиск нормализует регистр, диакритику и раскладку, ранжирует совпадения по полю
+и популярности, кэширует результаты в процессе. Каталог и палитра используют
+один сервис (`services/search.js`), поэтому подсказки и полная выдача не
+расходятся. Регистронезависимые выборки опираются на `titleLower`,
+`originalTitleLower` и `Person.nameLower` из миграции `008-search-indexes`:
+lower-case считается в JS, потому что `$toLower` в MongoDB гарантирован только
+для ASCII. Atlas Search не требуется; переход на него не меняет контракт
+`/api/search`.
 
 ### Контент
 
@@ -614,6 +638,33 @@ user+film (уникальный индекс), в отличие от дневн
 Запросы — четыре `find(...).$in` по Film/User/Review/Comment, без запросов в
 цикле. Проверка — `tests/privacy.test.js` (33 теста).
 
+Для «бесконечной» ленты есть `GET /api/events/page?before=&beforeId=&limit=&filter=`
+(`filter=following` — только подписки): ответ `{ items, nextBefore,
+nextBeforeId, limit, filter }`, `limit` — до 50. `GET /api/events` остаётся
+совместимым и отдаёт массив последних 50.
+
+### Подписки и уведомления
+
+| Метод | Путь | Доступ | Описание |
+|---|---|---|---|
+| POST | `/api/users/:id/follow` | access | подписаться; повтор идемпотентен — `200`, а не `409` |
+| DELETE | `/api/users/:id/follow` | access | отписаться; идемпотентно |
+| GET | `/api/users/:id/followers` | — | `{ items, pagination }`; `isFollowing` для зрителя |
+| GET | `/api/users/:id/following` | — | то же для подписок |
+| GET | `/api/users/me/notifications` | access | настройки уведомлений |
+| PUT | `/api/users/me/notifications` | access | partial update настроек |
+| GET | `/api/notifications` | access | `unread`, `page`, `limit` → `{ items, pagination, unreadCount }` |
+| GET | `/api/notifications/count` | access | `{ unread }` |
+| POST | `/api/notifications/read` | access | `{ ids: [...≤100] }` или `{ all: true }` → `{ updated, unread }` |
+
+Источник истины подписок — коллекция `Follow`, а `counters.followers` /
+`counters.following` в `User` остаются денормализацией для карточки профиля;
+сверка — `npm run reconcile:follows` (с `--dry-run`). Списки подписчиков
+учитывают приватность: скрытый профиль отдаёт заглушку, а ник скрытого актора
+не попадает ни в текст уведомления, ни в `href`. Типы уведомлений: лайки
+рецензии/комментария, комментарий, ответ, подписка, достижение и модерация;
+серия одинаковых событий склеивается в `count` за 15 минут, TTL — 90 дней.
+
 ### Вкладки профиля и закреплённое достижение (B9)
 
 Карточка профиля компактная. `GET /api/users/:id` отдаёт только
@@ -666,6 +717,10 @@ user+film (уникальный индекс), в отличие от дневн
 | GET | `/api/users/me/achievements` | access |
 | GET | `/api/top/users` | — (`{ items, pagination }`, без `flagged`) |
 | GET | `/api/events` | — (последние 50; поля для карточек) |
+| GET | `/api/events/page` | — (курсорная лента; `filter=following` — access) |
+| POST/DELETE | `/api/users/:id/follow` | access — подписка/отписка |
+| GET | `/api/users/:id/followers` / `following` | — (`{ items, pagination }`) |
+| GET | `/api/notifications` / `count`, `POST /api/notifications/read` | access |
 | POST | `/api/admin/make` | access + `secretKey` |
 | GET/POST | `/api/admin/invites` | admin — список (без кодов) и выдача новых |
 | DELETE | `/api/admin/invites/:id` | admin — отозвать неиспользованный код |
@@ -681,6 +736,28 @@ user+film (уникальный индекс), в отличие от дневн
 | PUT | `/api/admin/reviews/:id/approve` / `reject` | admin |
 | GET | `/api/tmdb/search` | access |
 | GET | `/api/tmdb-image` | — (алиас `/api/poster/:size/*`) |
+
+### SEO, OG и изображения
+
+| Метод | Путь | Доступ | Описание |
+|---|---|---|---|
+| GET | `/api/seo/sitemap.xml` | — | индекс sitemap или сразу urlset при ≤45 000 URL; `Cache-Control: public, max-age=3600` |
+| GET | `/api/seo/sitemap-:n.xml` | — | часть индекса, нумерация с 1 |
+| GET | `/api/seo/robots.txt` | — | `Disallow: /admin`, `/profile`, `/reset-password` + `Sitemap` из `CLIENT_URL` |
+| GET | `/api/seo/shell/film/:id` | — (боты) | HTML-шелл с title/description/OG/JSON-LD для UA без JS |
+| GET | `/api/seo/shell/person/:id` | — (боты) | то же для персоны |
+| GET | `/api/seo/shell/studio/:id` | — (боты) | то же для студии |
+| GET | `/api/og/film/:id.png` | — | OG-картинка фильма (satori + resvg, `immutable`) |
+| GET | `/api/og/review/:id.png` | — | OG-картинка рецензии |
+| GET | `/api/tmdb-image?size=&path=&fmt=` | — | прокси постеров; `fmt=auto\|webp\|avif\|jpg`, `auto` выбирает формат по `Accept`; без `sharp` — jpg |
+| GET | `/api/poster/:size/*` | — | алиас прокси для старого фронта |
+
+`/api/seo/*` живёт на бэкенде, а на домене фронтенда доступен через rewrite в
+`vercel.json` — так `sitemap.xml` и `robots.txt` оказываются на основном хосте,
+чего требует протокол sitemap. `/api/tmdb-image` и OG-картинки подключены до
+`globalLimiter`: одна страница тянет десятки постеров, и общий лимит 200/мин
+выжигался бы за пару экранов. У прокси свой `imageLimiter` и LRU-кэш по
+размеру/пути/формату.
 
 ---
 
@@ -706,44 +783,72 @@ npm run test:bootstrap       # только C-4 auth, тоже со своей i
 npm run test:auth-cookie     # только F-AUTH (атрибуты cookie), тоже со своей in-memory MongoDB
 ```
 
-366 тестов на `node:test`: 113 в основных файлах (нужен MongoDB на `127.0.0.1:27017`),
-17 в `vibe-rating.test.js`, 14 в `film-aggregates.test.js`, 15 в `comment-gating.test.js`,
-15 в `review-gating.test.js`, 23 в `watch-diary.test.js`, 25 в `privacy.test.js`,
-17 в `watchlist.test.js`, 19 в `film-likes.test.js`, 23 в `comment-targets.test.js`,
-22 в `profile-tabs.test.js`, 6 в `catalog-filters.test.js`, 5 в `rating-privacy.test.js`,
-10 в `auth-bootstrap.test.js`, 4 в `film-card-fields.test.js`, 3 в `auth-cookie.test.js`
-и 14 в `concurrency.test.js`
-— эти шестнадцать сами поднимают in-memory MongoDB; `poster-cors.test.js` (6) и
-`rate-limit-ip.test.js` (15) работают вообще без БД.
+621 тест на `node:test` в 50 файлах. Часть файлов сама поднимает in-memory
+MongoDB; `poster-cors.test.js` и `rate-limit-ip.test.js` работают без БД.
 У каждого файла своя БД, поэтому параллельный запуск безопасен.
 
 | Файл | Тестов |
 |---|---|
-| `tests/auth-invite.test.js` | 14 |
+| `tests/admin-film-fields.test.js` | 6 |
+| `tests/admin-secret.test.js` | 2 |
+| `tests/api-hygiene.test.js` | 14 |
 | `tests/auth-bootstrap.test.js` | 10 |
-| `tests/auth-refresh.test.js` | 13 |
 | `tests/auth-cookie.test.js` | 3 |
-| `tests/contact.test.js` | 12 |
-| `tests/counters.test.js` | 15 |
-| `tests/errorHandler.test.js` | 9 |
-| `tests/poster.test.js` | 17 |
-| `tests/regression.test.js` | 33 |
-| `tests/vibe-rating.test.js` | 17 |
-| `tests/film-aggregates.test.js` | 14 |
-| `tests/comment-gating.test.js` | 15 |
-| `tests/review-gating.test.js` | 15 |
-| `tests/watch-diary.test.js` | 23 |
-| `tests/privacy.test.js` | 33 |
-| `tests/watchlist.test.js` | 17 |
-| `tests/film-likes.test.js` | 19 |
-| `tests/comment-targets.test.js` | 23 |
-| `tests/profile-tabs.test.js` | 22 |
+| `tests/auth-invite.test.js` | 14 |
+| `tests/auth-refresh.test.js` | 13 |
+| `tests/backfill-film-credits.test.js` | 2 |
 | `tests/catalog-filters.test.js` | 6 |
-| `tests/film-card-fields.test.js` | 4 |
-| `tests/rating-privacy.test.js` | 5 |
-| `tests/poster-cors.test.js` | 6 |
-| `tests/rate-limit-ip.test.js` | 15 |
+| `tests/comment-gating.test.js` | 15 |
+| `tests/comment-targets.test.js` | 28 |
 | `tests/concurrency.test.js` | 14 |
+| `tests/contact.test.js` | 13 |
+| `tests/counters.test.js` | 15 |
+| `tests/errorHandler.test.js` | 11 |
+| `tests/film-aggregates.test.js` | 16 |
+| `tests/film-card-fields.test.js` | 4 |
+| `tests/film-credits.test.js` | 4 |
+| `tests/film-fields.test.js` | 10 |
+| `tests/film-import.test.js` | 8 |
+| `tests/film-indexes-migration.test.js` | 12 |
+| `tests/film-likes.test.js` | 21 |
+| `tests/film-page-bundle.test.js` | 10 |
+| `tests/film-payload-mapping.test.js` | 21 |
+| `tests/film-stats.test.js` | 16 |
+| `tests/film-viewer-state.test.js` | 5 |
+| `tests/guest-recommendations.test.js` | 6 |
+| `tests/og-images.test.js` | 8 |
+| `tests/pagination.test.js` | 8 |
+| `tests/persons-studios.test.js` | 16 |
+| `tests/poster.test.js` | 18 |
+| `tests/poster-color.test.js` | 5 |
+| `tests/poster-cors.test.js` | 12 |
+| `tests/privacy.test.js` | 33 |
+| `tests/profile-summary.test.js` | 5 |
+| `tests/profile-tabs.test.js` | 24 |
+| `tests/rate-limit-ip.test.js` | 15 |
+| `tests/rating-privacy.test.js` | 5 |
+| `tests/recommendations.test.js` | 8 |
+| `tests/regression.test.js` | 33 |
+| `tests/review-gating.test.js` | 19 |
+| `tests/search.test.js` | 13 |
+| `tests/seo.test.js` | 10 |
+| `tests/seo-shell.test.js` | 11 |
+| `tests/similar-films.test.js` | 7 |
+| `tests/social-graph.test.js` | 11 |
+| `tests/user-view.test.js` | 2 |
+| `tests/vibe-rating.test.js` | 17 |
+| `tests/watch-diary.test.js` | 25 |
+| `tests/watchlist.test.js` | 17 |
+
+Новые файлы цепочки: `search.test.js` — нормализация, ранжирование, подсказки и
+индексы; `social-graph.test.js` — подписки, приватность списков, уведомления и
+склейка серий; `similar-films.test.js` — похожие фильмы и причины;
+`guest-recommendations.test.js` и `profile-summary.test.js` — гостевая подборка и
+карта вкуса; `seo.test.js` / `seo-shell.test.js` — sitemap, robots и шелл для
+ботов; `og-images.test.js` — рендер OG-картинок; `poster-color.test.js` — цвет
+постера; `api-hygiene.test.js` — контракты и лимиты новых ручек;
+`film-page-bundle.test.js` и `pagination.test.js` — бандл страницы фильма и
+курсорная лента.
 
 `vibe-rating.test.js` не требует внешней Mongo: `npm run test:vibe`.
 `film-aggregates.test.js` тоже: `npm run test:aggregates` — смешанные оценки, только
@@ -1118,6 +1223,12 @@ node scripts/flag-sybil-accounts.js --unflag    # снять пометки
 node scripts/flag-sybil-accounts.js --unflag --progress-every=200  # прогресс
 node scripts/check-secrets.js                   # проверка индекса git на секреты
 node scripts/demo-registration.js               # демо-прогон регистрации (локальная база)
+npm run migrate -- --dry-run                    # план миграций (008-search-indexes и др.)
+npm run migrate                                 # применить недостающие миграции
+node scripts/backfill-poster-color.js --dry-run --limit 5  # план бэкфилла posterColor
+node scripts/backfill-poster-color.js           # записать posterColor старым фильмам
+npm run reconcile:follows -- --dry-run          # сверка Follow и counters подписок
+npm run digest:weekly -- --dry-run              # недельный дайджест в Telegram без отправки
 ```
 
 ---
