@@ -18,10 +18,16 @@ const { listDiary } = require('../utils/diaryQuery');
 const { listWatchlist } = require('../utils/watchlistQuery');
 const { listLikes } = require('../utils/filmLikesQuery');
 const { listRatings, listReviews, listComments } = require('../utils/profileTabsQuery');
+const {
+  loadFavorites,
+  parseFavoriteSlots,
+  saveFavorites,
+  loadFavoritesContext
+} = require('../utils/favorites');
 
 const asyncHandler = require('../utils/asyncHandler');
 const {
-  NotFoundError, ValidationError, AppError, UnauthorizedError
+  NotFoundError, ValidationError, AppError, UnauthorizedError, ForbiddenError
 } = require('../utils/errors');
 const { checkValidation } = require('../utils/validate');
 
@@ -604,6 +610,47 @@ router.get('/:id/likes', validateObjectId('id'), asyncHandler(async (req, res, n
   }
 
   res.json(await listLikes(target._id, req.query, req));
+}));
+
+// ─────────────────────────── ЛЮБИМЫЕ ФИЛЬМЫ ───────────────────────────
+//
+// 5 слотов в карточке профиля. GET публичный (как остальные разделы профиля —
+// с учётом canViewProfile), PUT — только владелец или админ. Перестановка и
+// замена слота идут одним PUT со всем массивом из 5 элементов.
+
+// GET /api/users/:id/favorites (и /me/favorites)
+router.get('/:id/favorites', asyncHandler(async (req, res) => {
+  const viewer = await resolveViewer(req);
+  const { target, userId: targetId } = await loadFavoritesContext(req, viewer);
+
+  if (!canViewProfile(viewer, target)) {
+    throw new AppError('PROFILE_HIDDEN', 'Профиль скрыт', 404);
+  }
+
+  const isOwnProfile = Boolean(viewer?.userId) && String(viewer.userId) === String(targetId);
+  res.json({
+    ...(await loadFavorites(targetId, req)),
+    canEdit: isOwnProfile || Boolean(viewer?.isAdmin)
+  });
+}));
+
+// PUT /api/users/:id/favorites — { slots: [filmId|null, ...ровно 5] }.
+router.put('/:id/favorites', writeLimiter, authenticate, asyncHandler(async (req, res) => {
+  const viewer = { userId: req.userId, isAdmin: Boolean(req.isAdmin) };
+  const { target, userId: targetId } = await loadFavoritesContext(req, viewer);
+
+  const isOwnProfile = String(req.userId) === String(targetId);
+  if (!isOwnProfile && !req.isAdmin) {
+    throw new ForbiddenError('Менять любимые фильмы может только владелец профиля или админ');
+  }
+
+  const slots = parseFavoriteSlots(req.body);
+  await saveFavorites(targetId, slots);
+
+  res.json({
+    ...(await loadFavorites(targetId, req)),
+    canEdit: true
+  });
 }));
 
 // ─────────────────────────── ВКЛАДКИ ПРОФИЛЯ (B9) ───────────────────────────

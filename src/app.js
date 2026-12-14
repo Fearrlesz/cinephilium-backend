@@ -23,6 +23,7 @@ const reviewsRoutes  = require('./routes/reviews.routes');
 const ratingsRoutes  = require('./routes/ratings.routes');
 const watchesRoutes  = require('./routes/watches.routes');
 const watchlistRoutes = require('./routes/watchlist.routes');
+const listsRoutes    = require('./routes/lists.routes');
 const usersRoutes    = require('./routes/users.routes');
 const adminRoutes    = require('./routes/admin.routes');
 const tmdbRoutes     = require('./routes/tmdb.routes');
@@ -111,6 +112,7 @@ app.use('/api/reviews',  reviewsRoutes);
 app.use('/api/ratings',  ratingsRoutes);
 app.use('/api/watches',  watchesRoutes);
 app.use('/api/watchlist', watchlistRoutes);
+app.use('/api/lists',    listsRoutes);
 app.use('/api/users',    usersRoutes);
 // Рекомендации v1: личные, только для авторизованных. Админский debug
 // монтируется ДО /api/admin, чтобы не попасть под его catch-all.

@@ -30,6 +30,9 @@ let Comment;
 let Review;
 let User;
 let Person;
+let List;
+let ListItem;
+let Favorite;
 let runMigrations;
 
 const silent = { log() {} };
@@ -111,11 +114,14 @@ before(async () => {
   Review = require('../src/models/Review');
   User = require('../src/models/User');
   Person = require('../src/models/Person');
+  List = require('../src/models/List');
+  ListItem = require('../src/models/ListItem');
+  Favorite = require('../src/models/Favorite');
   ({ runMigrations } = require('../scripts/migrate'));
 });
 
 beforeEach(async () => {
-  for (const Model of [Film, Comment, Review, User, Person]) {
+  for (const Model of [Film, Comment, Review, User, Person, List, ListItem, Favorite]) {
     await Model.collection.drop().catch(error => {
       if (error?.codeName !== 'NamespaceNotFound') throw error;
     });
@@ -133,7 +139,7 @@ after(async () => {
 
 test('миграция дважды подряд не падает и пишет манифест один раз', async () => {
   const first = await runMigrations({ logger: silent });
-  assert.equal(first.length, 8);
+  assert.equal(first.length, 9);
   assert.deepEqual(
     first.map(item => item.name),
     [
@@ -144,7 +150,8 @@ test('миграция дважды подряд не падает и пишет
       '005-bfilm-credit-indexes',
       '006-film-title-lower',
       '007-user-read-indexes',
-      '008-search-indexes'
+      '008-search-indexes',
+      '009-lists-favorites-indexes'
     ]
   );
   assert.equal(first[0].status, 'applied');
@@ -157,6 +164,7 @@ test('миграция дважды подряд не падает и пишет
   assert.equal(first[5].status, 'applied');
   assert.equal(first[6].status, 'applied');
   assert.equal(first[7].status, 'applied');
+  assert.equal(first[8].status, 'applied');
 
   const second = await runMigrations({ logger: silent });
   assert.ok(
@@ -260,7 +268,7 @@ test('004 не удаляет индексы, которых нет в схем�
 
 test('dry-run не создаёт индексы и не пишет манифест', async () => {
   const results = await runMigrations({ dryRun: true, logger: silent });
-  assert.equal(results.length, 8);
+  assert.equal(results.length, 9);
   assert.ok(results.every(item => item.status === 'dry-run'));
   assert.equal(results[0].status, 'dry-run');
   assert.equal(results[1].status, 'dry-run');
@@ -466,4 +474,36 @@ test('007 создаёт partial-индекс hideFromFeed и totalPoints; по�
   const again = await migration.up({ logger: silent });
   assert.deepEqual(again.toCreate, []);
   assert.deepEqual(again.created, []);
+});
+
+// 009: уникальность элемента списка и слота favorites — контракт, а не
+// оптимизация. Проверяем именно unique-флаги, иначе дубли пройдут молча.
+test('009 создаёт индексы списков и favorites; повторный apply — no-op', async () => {
+  const migration = require('../migrations/009-lists-favorites-indexes');
+
+  const dry = await migration.up({ dryRun: true, logger: silent });
+  assert.equal(dry.lists.toCreate.length, 4);
+  assert.equal(dry.listitems.toCreate.length, 3);
+  assert.equal(dry.favorites.toCreate.length, 3);
+  assert.deepEqual(await listIndexes(Favorite), [], 'dry-run не должен создавать индексы');
+
+  const applied = await migration.up({ logger: silent });
+  assert.equal(applied.listitems.created.length, 3);
+  assert.equal(applied.favorites.created.length, 3);
+
+  const itemKeys = new Map((await listIndexes(ListItem)).map(index => [keyOf(index), index]));
+  assert.equal(itemKeys.get('listId:1,filmId:1').unique, true);
+  assert.equal(itemKeys.has('listId:1,position:1'), true);
+
+  const favoriteKeys = new Map((await listIndexes(Favorite)).map(index => [keyOf(index), index]));
+  assert.equal(favoriteKeys.get('userId:1,slot:1').unique, true);
+  assert.equal(favoriteKeys.get('userId:1,filmId:1').unique, true);
+
+  const again = await migration.up({ logger: silent });
+  assert.deepEqual(again.lists.toCreate, []);
+  assert.deepEqual(again.listitems.toCreate, []);
+  assert.deepEqual(again.favorites.toCreate, []);
+  assert.deepEqual(again.lists.created, []);
+  assert.deepEqual(again.listitems.created, []);
+  assert.deepEqual(again.favorites.created, []);
 });

@@ -69,6 +69,24 @@ async function notifyCommentApproved(comment) {
   }
 }
 
+// POST /api/admin/lists/import — импорт CSV в список от имени ownerUserId.
+//
+// DECISION: в этом прогоне импорт возвращает 501 намеренно. Матчинг строк по
+// tmdbId и автосоздание фильмов через TMDB — отдельная задача: без TMDB нельзя
+// честно импортировать фильм, которого нет в каталоге, а молча создавать
+// «фильм с названием и годом» запрещено продуктовыми правилами.
+router.post('/lists/import', authenticate, isAdmin, asyncHandler(async (_req, _res, next) => {
+  next(new AppError('NOT_IMPLEMENTED', 'Импорт CSV списка пока не реализован', 501, {
+    plan: [
+      'Принять multipart CSV и ownerUserId; проверить права админа.',
+      'Разобрать колонки Letterboxd: tmdbID, Title, Year, Review (опционально imdbID, Directors, Rating, Rating10, WatchedDate, Rewatch, Tags).',
+      'Сматчить каждую строку с Film по tmdbId; при отсутствии — отдельной задачей создать фильм через TMDB.',
+      'Создать List (ownerId = ownerUserId, createdBy = админ) и ListItem в порядке строк; note = Review.',
+      'Вернуть отчёт: created / matched / skipped / errors по строкам.'
+    ]
+  }));
+}));
+
 // POST /api/admin/make — активация админа через секретный ключ
 // DECISION: секрет сравнивается timingSafeEqual по sha256-хешам: длины строк
 // могут отличаться, а timingSafeEqual требует одинаковой длины буферов.

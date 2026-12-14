@@ -1,0 +1,615 @@
+// Тесты «Списки фильмов» и любимых фильмов профиля.
+// Запуск: node --test tests/lists.test.js
+process.env.NODE_ENV = 'test';
+process.env.MONGODB_URI = 'mongodb://127.0.0.1:27017/placeholder';
+process.env.JWT_ACCESS_SECRET = 'lists-test-access';
+process.env.JWT_REFRESH_SECRET = 'lists-test-refresh';
+process.env.TMDB_API_KEY = 'lists-test-tmdb';
+process.env.ADMIN_SECRET_KEY = 'lists-test-admin';
+process.env.CORS_ORIGIN = 'https://film.ru';
+process.env.COOKIE_DOMAIN = 'localhost';
+process.env.COOKIE_SECURE = 'false';
+
+const { after, before, beforeEach, test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
+const { MongoMemoryServer } = require('mongodb-memory-server');
+
+let mongod;
+let server;
+let baseUrl;
+let dbPath;
+let User;
+let Film;
+let List;
+let ListItem;
+let Favorite;
+
+function signAccessToken(userId) {
+  return jwt.sign(
+    { userId: String(userId), type: 'access' },
+    process.env.JWT_ACCESS_SECRET,
+    { expiresIn: '15m', algorithm: 'HS256' }
+  );
+}
+
+let userSeq = 0;
+async function createUser(overrides = {}) {
+  userSeq += 1;
+  return User.create({
+    email: `lists${userSeq}@example.com`,
+    password: await bcrypt.hash('password123', 4),
+    nickname: `lists${userSeq}`,
+    ...overrides
+  });
+}
+
+let filmSeq = 0;
+async function createFilm(title = 'Фильм', overrides = {}) {
+  filmSeq += 1;
+  return Film.create({
+    tmdbId: 700000 + filmSeq,
+    title,
+    year: 2000 + (filmSeq % 20),
+    ...overrides
+  });
+}
+
+let ipSeq = 1;
+async function call(endpoint, { method = 'GET', body, token, headers = {} } = {}) {
+  const requestHeaders = {
+    'x-forwarded-for': `198.51.101.${(ipSeq++ % 250) + 1}`,
+    ...headers
+  };
+  if (body !== undefined) requestHeaders['content-type'] = 'application/json';
+  if (token) requestHeaders.authorization = `Bearer ${token}`;
+
+  const response = await fetch(baseUrl + endpoint, {
+    method,
+    headers: requestHeaders,
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const text = await response.text();
+  let json;
+  try { json = JSON.parse(text); } catch { json = undefined; }
+  return { status: response.status, json, text, headers: response.headers };
+}
+
+async function createList(owner, overrides = {}) {
+  const { status, json } = await call('/api/lists', {
+    method: 'POST',
+    token: signAccessToken(owner._id),
+    body: { title: 'Мой список', ...overrides }
+  });
+  assert.equal(status, 201);
+  return json.list;
+}
+
+async function addItem(listId, token, filmId, extra = {}) {
+  return call(`/api/lists/${listId}/items`, {
+    method: 'POST', token, body: { filmId: String(filmId), ...extra }
+  });
+}
+
+before(async () => {
+  dbPath = path.join(process.cwd(), '.mongo-test', `lists-${process.pid}-${Date.now()}`);
+  fs.mkdirSync(dbPath, { recursive: true });
+
+  mongod = await MongoMemoryServer.create({
+    instance: { dbPath, launchTimeout: 180000 }
+  });
+  process.env.MONGODB_URI = mongod.getUri('cinephilium-test-lists');
+
+  await mongoose.connect(process.env.MONGODB_URI);
+  const app = require('../src/app');
+
+  User = require('../src/models/User');
+  Film = require('../src/models/Film');
+  List = require('../src/models/List');
+  ListItem = require('../src/models/ListItem');
+  Favorite = require('../src/models/Favorite');
+
+  await Promise.all([
+    User.init(), Film.init(), List.init(), ListItem.init(), Favorite.init()
+  ]);
+
+  server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+});
+
+beforeEach(async () => {
+  await Promise.all([User, Film, List, ListItem, Favorite].map(Model => Model.deleteMany({})));
+});
+
+after(async () => {
+  if (server) await new Promise(resolve => server.close(resolve));
+  await mongoose.disconnect();
+  if (mongod) {
+    try { await mongod.stop(); } catch { /* mongod на Windows иногда шумит при остановке */ }
+  }
+  try { fs.rmSync(dbPath, { recursive: true, force: true }); } catch { /* ignore */ }
+});
+
+// ─────────────────────────── СОЗДАНИЕ И ПРАВА ───────────────────────────
+
+test('создание списка: гость 401, владелец 201, featured — только админ', async () => {
+  const owner = await createUser();
+  const token = signAccessToken(owner._id);
+
+  const guest = await call('/api/lists', { method: 'POST', body: { title: 'Без токена' } });
+  assert.equal(guest.status, 401);
+
+  const emptyTitle = await call('/api/lists', { method: 'POST', token, body: { title: '   ' } });
+  assert.equal(emptyTitle.status, 400);
+
+  const featured = await call('/api/lists', {
+    method: 'POST', token, body: { title: 'Хит', isFeatured: true }
+  });
+  assert.equal(featured.status, 403);
+  assert.equal(featured.json.error.code, 'FORBIDDEN');
+
+  const list = await createList(owner, { description: 'Описание', isPublic: true });
+  assert.equal(list.title, 'Мой список');
+  assert.equal(list.isPublic, true);
+  assert.equal(list.isFeatured, false);
+  assert.equal(list.owner.nickname, owner.nickname);
+  assert.equal(list.displayCurator.id, String(owner._id));
+  assert.equal(list.canEdit, true);
+  assert.deepEqual(list.items, []);
+
+  const admin = await createUser({ isAdmin: true });
+  const adminFeatured = await createList(admin, { title: 'Выбор редакции', isFeatured: true, isPublic: true });
+  assert.equal(adminFeatured.isFeatured, true);
+});
+
+test('видимость: приватный список видит только владелец и админ (404 остальным)', async () => {
+  const owner = await createUser();
+  const stranger = await createUser();
+  const admin = await createUser({ isAdmin: true });
+
+  const privateList = await createList(owner, { title: 'Секретный', isPublic: false });
+  const publicList = await createList(owner, { title: 'Публичный', isPublic: true });
+
+  const ownerToken = signAccessToken(owner._id);
+  const strangerToken = signAccessToken(stranger._id);
+  const adminToken = signAccessToken(admin._id);
+
+  assert.equal((await call(`/api/lists/${privateList._id}`)).status, 404);
+  assert.equal((await call(`/api/lists/${privateList._id}`, { token: strangerToken })).status, 404);
+  assert.equal((await call(`/api/lists/${privateList._id}`, { token: ownerToken })).status, 200);
+  assert.equal((await call(`/api/lists/${privateList._id}`, { token: adminToken })).status, 200);
+  assert.equal((await call(`/api/lists/${publicList._id}`)).status, 200);
+
+  const guestCatalog = await call('/api/lists');
+  assert.equal(guestCatalog.status, 200);
+  assert.deepEqual(
+    guestCatalog.json.lists.map(item => item.title),
+    ['Публичный']
+  );
+
+  const strangerCatalog = await call('/api/lists', { token: strangerToken });
+  assert.deepEqual(strangerCatalog.json.lists.map(item => item.title), ['Публичный']);
+
+  const ownerCatalog = await call('/api/lists', { token: ownerToken });
+  assert.equal(ownerCatalog.json.lists.length, 2);
+});
+
+test('редактирование: владелец/админ; ownerId неизменен; curatorId меняет владелец', async () => {
+  const owner = await createUser();
+  const stranger = await createUser();
+  const curator = await createUser({ nickname: 'Куратор', avatar: 'https://example.com/a.png' });
+  const admin = await createUser({ isAdmin: true });
+
+  const list = await createList(owner, { title: 'Базовый', isPublic: true });
+  const ownerToken = signAccessToken(owner._id);
+  const strangerToken = signAccessToken(stranger._id);
+  const adminToken = signAccessToken(admin._id);
+
+  const denied = await call(`/api/lists/${list._id}`, {
+    method: 'PATCH', token: strangerToken, body: { title: 'Захват' }
+  });
+  assert.equal(denied.status, 403);
+
+  const deniedFeatured = await call(`/api/lists/${list._id}`, {
+    method: 'PATCH', token: ownerToken, body: { isFeatured: true }
+  });
+  assert.equal(deniedFeatured.status, 403);
+
+  const patched = await call(`/api/lists/${list._id}`, {
+    method: 'PATCH',
+    token: ownerToken,
+    body: {
+      title: 'Новое название',
+      description: 'Новое описание',
+      curatorId: String(curator._id),
+      ownerId: String(stranger._id),
+      isPublic: false
+    }
+  });
+  assert.equal(patched.status, 200);
+  assert.equal(patched.json.list.title, 'Новое название');
+  assert.equal(patched.json.list.isPublic, false);
+  // ownerId молча игнорируется — владение не переносится через PATCH.
+  assert.equal(patched.json.list.owner.id, String(owner._id));
+  assert.equal(patched.json.list.curator.id, String(curator._id));
+  assert.equal(patched.json.list.curator.nickname, 'Куратор');
+  assert.equal(patched.json.list.displayCurator.id, String(curator._id));
+
+  const stored = await List.findById(list._id);
+  assert.equal(String(stored.ownerId), String(owner._id));
+
+  const curatorCannotEdit = await call(`/api/lists/${list._id}`, {
+    method: 'PATCH', token: signAccessToken(curator._id), body: { title: 'Куратор правит' }
+  });
+  assert.equal(curatorCannotEdit.status, 403);
+
+  const adminPatch = await call(`/api/lists/${list._id}`, {
+    method: 'PATCH', token: adminToken, body: { isFeatured: true }
+  });
+  assert.equal(adminPatch.status, 200);
+  assert.equal(adminPatch.json.list.isFeatured, true);
+
+  // Featured-списком после назначения управляет только админ.
+  const ownerAfterFeatured = await call(`/api/lists/${list._id}`, {
+    method: 'PATCH', token: ownerToken, body: { title: 'Снова правит' }
+  });
+  assert.equal(ownerAfterFeatured.status, 403);
+
+  const badCurator = await call(`/api/lists/${list._id}`, {
+    method: 'PATCH', token: adminToken, body: { curatorId: '000000000000000000000000' }
+  });
+  assert.equal(badCurator.status, 400);
+});
+
+test('удаление списка доступно владельцу и удаляет элементы', async () => {
+  const owner = await createUser();
+  const stranger = await createUser();
+  const film = await createFilm('Удаляемый');
+  const list = await createList(owner, { isPublic: true });
+  const token = signAccessToken(owner._id);
+
+  await addItem(list._id, token, film._id);
+
+  const denied = await call(`/api/lists/${list._id}`, {
+    method: 'DELETE', token: signAccessToken(stranger._id)
+  });
+  assert.equal(denied.status, 403);
+
+  const deleted = await call(`/api/lists/${list._id}`, { method: 'DELETE', token });
+  assert.equal(deleted.status, 200);
+  assert.equal(deleted.json.deleted, true);
+  assert.equal(await List.countDocuments({ _id: list._id }), 0);
+  assert.equal(await ListItem.countDocuments({ listId: list._id }), 0);
+});
+
+// ─────────────────────────── ЭЛЕМЕНТЫ И ПОРЯДОК ───────────────────────────
+
+test('элементы: добавление, дубль 409, заметка, «на позицию N», удаление', async () => {
+  const owner = await createUser();
+  const stranger = await createUser();
+  const token = signAccessToken(owner._id);
+  const list = await createList(owner, { isPublic: true });
+  const [a, b, c] = await Promise.all([
+    createFilm('Первый'), createFilm('Второй'), createFilm('Третий')
+  ]);
+
+  const first = await addItem(list._id, token, a._id);
+  assert.equal(first.status, 201);
+  assert.equal(first.json.item.position, 1);
+  assert.equal(first.json.item.film.title, 'Первый');
+  assert.ok(first.json.item.film.posterUrl !== undefined || first.json.item.film.posterPath !== undefined);
+
+  const duplicate = await addItem(list._id, token, a._id);
+  assert.equal(duplicate.status, 409);
+
+  await addItem(list._id, token, b._id);
+  await addItem(list._id, token, c._id);
+
+  const outsiderAdd = await addItem(list._id, signAccessToken(stranger._id), a._id);
+  assert.equal(outsiderAdd.status, 403);
+
+  const missingFilm = await addItem(list._id, token, new mongoose.Types.ObjectId());
+  assert.equal(missingFilm.status, 404);
+
+  // Позиция 3 → 1: C, A, B.
+  const moved = await call(`/api/lists/${list._id}/items/${first.json.item._id}`, {
+    method: 'PATCH', token, body: { position: 3 }
+  });
+  assert.equal(moved.status, 200);
+  assert.equal(moved.json.item.position, 3);
+
+  let detail = await call(`/api/lists/${list._id}`, { token });
+  assert.deepEqual(detail.json.list.items.map(item => item.film.title), ['Второй', 'Третий', 'Первый']);
+  assert.deepEqual(detail.json.list.items.map(item => item.position), [1, 2, 3]);
+
+  // Позиция больше длины прижимается к последней.
+  const clamp = await call(`/api/lists/${list._id}/items/${first.json.item._id}`, {
+    method: 'PATCH', token, body: { position: 99 }
+  });
+  assert.equal(clamp.status, 200);
+  assert.equal(clamp.json.item.position, 3);
+
+  // На позицию 1 + заметка.
+  const toTop = await call(`/api/lists/${list._id}/items/${first.json.item._id}`, {
+    method: 'PATCH', token, body: { position: 1, note: '  Важная заметка  ' }
+  });
+  assert.equal(toTop.status, 200);
+  assert.equal(toTop.json.item.position, 1);
+  assert.equal(toTop.json.item.note, 'Важная заметка');
+
+  detail = await call(`/api/lists/${list._id}`, { token });
+  assert.deepEqual(detail.json.list.items.map(item => item.film.title), ['Первый', 'Второй', 'Третий']);
+  assert.deepEqual(detail.json.list.items.map(item => item.position), [1, 2, 3]);
+  assert.equal(detail.json.list.items[0].note, 'Важная заметка');
+  assert.equal(detail.json.list.itemsCount, 3);
+
+  // Невалидная позиция.
+  const invalid = await call(`/api/lists/${list._id}/items/${first.json.item._id}`, {
+    method: 'PATCH', token, body: { position: 0 }
+  });
+  assert.equal(invalid.status, 400);
+
+  // Удаление среднего смыкает нумерацию.
+  const middleItem = detail.json.list.items[1];
+  const removed = await call(`/api/lists/${list._id}/items/${middleItem._id}`, {
+    method: 'DELETE', token
+  });
+  assert.equal(removed.status, 200);
+
+  detail = await call(`/api/lists/${list._id}`, { token });
+  assert.deepEqual(detail.json.list.items.map(item => item.film.title), ['Первый', 'Третий']);
+  assert.deepEqual(detail.json.list.items.map(item => item.position), [1, 2]);
+
+  // Добавление после удаления встаёт в конец.
+  const other = await createFilm('Четвёртый');
+  const appended = await addItem(list._id, token, other._id);
+  assert.equal(appended.status, 201);
+  assert.equal(appended.json.item.position, 3);
+});
+
+// ─────────────────────────── КЛОНИРОВАНИЕ ───────────────────────────
+
+test('клонирование: любой авторизованный, копия приватная, куратор сброшен, элементы и заметки перенесены', async () => {
+  const owner = await createUser();
+  const curator = await createUser();
+  const cloner = await createUser();
+  const token = signAccessToken(owner._id);
+  const [a, b] = await Promise.all([createFilm('А'), createFilm('Б')]);
+
+  const source = await createList(owner, {
+    title: 'Исходный', description: 'Описание', isPublic: true, curatorId: String(curator._id)
+  });
+  await addItem(source._id, token, a._id, { note: 'Заметка А' });
+  await addItem(source._id, token, b._id);
+
+  const guest = await call(`/api/lists/${source._id}/clone`, { method: 'POST' });
+  assert.equal(guest.status, 401);
+
+  const cloned = await call(`/api/lists/${source._id}/clone`, {
+    method: 'POST', token: signAccessToken(cloner._id)
+  });
+  assert.equal(cloned.status, 201);
+  const copy = cloned.json.list;
+  assert.equal(copy.title, 'Исходный (копия)');
+  assert.equal(copy.description, 'Описание');
+  assert.equal(copy.isPublic, false);
+  assert.equal(copy.isFeatured, false);
+  assert.equal(copy.curator, null);
+  assert.equal(copy.owner.id, String(cloner._id));
+  assert.equal(copy.canEdit, true);
+  assert.deepEqual(copy.items.map(item => item.film.title), ['А', 'Б']);
+  assert.deepEqual(copy.items.map(item => item.position), [1, 2]);
+  assert.equal(copy.items[0].note, 'Заметка А');
+  assert.notEqual(String(copy._id), String(source._id));
+  assert.equal(String(copy.items[0].listId), String(copy._id));
+
+  // Клон виден только автору клона и админу, не прежнему владельцу.
+  assert.equal((await call(`/api/lists/${copy._id}`)).status, 404);
+  assert.equal((await call(`/api/lists/${copy._id}`, { token })).status, 404);
+  assert.equal((await call(`/api/lists/${copy._id}`, { token: signAccessToken(cloner._id) })).status, 200);
+
+  // Приватный чужой список клонировать нельзя.
+  const privateSource = await createList(owner, { title: 'Приват', isPublic: false });
+  const privateClone = await call(`/api/lists/${privateSource._id}/clone`, {
+    method: 'POST', token: signAccessToken(cloner._id)
+  });
+  assert.equal(privateClone.status, 404);
+
+  // Оригинал не изменился.
+  assert.equal(await ListItem.countDocuments({ listId: source._id }), 2);
+  assert.equal(await ListItem.countDocuments({ listId: copy._id }), 2);
+});
+
+// ─────────────────────────── CSV-ЭКСПОРТ ───────────────────────────
+
+test('CSV-экспорт: заголовок Letterboxd, tmdbID/Title/Year/Review, права', async () => {
+  const owner = await createUser();
+  const stranger = await createUser();
+  const token = signAccessToken(owner._id);
+  const filmA = await createFilm('Фильм, с запятой', { year: 1999 });
+  const filmB = await createFilm('Фильм "Б"', { year: 2005 });
+
+  const list = await createList(owner, { title: 'Экспорт', isPublic: true });
+  await addItem(list._id, token, filmA._id, { note: 'Мнение, с запятой' });
+  await addItem(list._id, token, filmB._id);
+
+  const exported = await call(`/api/lists/${list._id}/export`);
+  assert.equal(exported.status, 200);
+  assert.match(exported.headers.get('content-type'), /text\/csv/);
+  assert.match(exported.headers.get('content-disposition'), /attachment; filename="cinephilium-list-/);
+
+  const lines = exported.text.trim().split(/\r\n/);
+  assert.equal(lines[0], 'tmdbID,Title,Year,Review');
+  assert.equal(lines[1], `${filmA.tmdbId},"Фильм, с запятой",1999,"Мнение, с запятой"`);
+  assert.equal(lines[2], `${filmB.tmdbId},"Фильм ""Б""",2005,`);
+
+  const privateList = await createList(owner, { title: 'Закрытый', isPublic: false });
+  await addItem(privateList._id, token, filmA._id);
+
+  assert.equal((await call(`/api/lists/${privateList._id}/export`)).status, 404);
+  assert.equal(
+    (await call(`/api/lists/${privateList._id}/export`, { token: signAccessToken(stranger._id) })).status,
+    404
+  );
+  assert.equal((await call(`/api/lists/${privateList._id}/export`, { token })).status, 200);
+});
+
+// ─────────────────────────── FEATURED И ФИЛЬТРЫ ───────────────────────────
+
+test('featured-подборка: только публичные featured, сверху в общем каталоге', async () => {
+  const owner = await createUser();
+  const admin = await createUser({ isAdmin: true });
+  const token = signAccessToken(owner._id);
+
+  await createList(owner, { title: 'Обычный', isPublic: true });
+  const featured = await createList(admin, {
+    title: 'Featured', isPublic: true, isFeatured: true
+  });
+  await createList(admin, { title: 'Скрытый featured', isPublic: false, isFeatured: true });
+
+  const catalog = await call('/api/lists');
+  assert.equal(catalog.json.lists[0].id, String(featured._id));
+
+  const featuredCatalog = await call('/api/lists/featured');
+  assert.equal(featuredCatalog.status, 200);
+  assert.deepEqual(featuredCatalog.json.lists.map(item => item.title), ['Featured']);
+
+  const adminFeatured = await call('/api/lists/featured', { token: signAccessToken(admin._id) });
+  assert.equal(adminFeatured.json.lists.length, 2);
+
+  const film = await createFilm('В списке');
+  const filmList = await createList(owner, { title: 'С фильмом', isPublic: true });
+  await addItem(filmList._id, token, film._id);
+
+  const byFilm = await call(`/api/lists?filmId=${film._id}`);
+  assert.deepEqual(byFilm.json.lists.map(item => item.title), ['С фильмом']);
+
+  const byOwner = await call(`/api/lists?ownerId=${owner._id}`, { token });
+  assert.ok(byOwner.json.lists.length >= 2);
+});
+
+// ─────────────────────────── ЛЮБИМЫЕ ФИЛЬМЫ ───────────────────────────
+
+test('favorites: 5 слотов, публичное чтение, PUT только владелец/админ, валидация', async () => {
+  const owner = await createUser();
+  const stranger = await createUser();
+  const admin = await createUser({ isAdmin: true });
+  const ownerToken = signAccessToken(owner._id);
+  const strangerToken = signAccessToken(stranger._id);
+  const adminToken = signAccessToken(admin._id);
+  const [a, b, c] = await Promise.all([createFilm('А'), createFilm('Б'), createFilm('В')]);
+
+  const initial = await call(`/api/users/${owner._id}/favorites`);
+  assert.equal(initial.status, 200);
+  assert.equal(initial.json.slots.length, 5);
+  assert.ok(initial.json.slots.every(slot => slot.film === null));
+  assert.equal(initial.json.canEdit, false);
+
+  const ownGet = await call('/api/users/me/favorites', { token: ownerToken });
+  assert.equal(ownGet.status, 200);
+  assert.equal(ownGet.json.canEdit, true);
+
+  const guestPut = await call(`/api/users/${owner._id}/favorites`, {
+    method: 'PUT', body: { slots: [String(a._id), null, null, null, null] }
+  });
+  assert.equal(guestPut.status, 401);
+
+  const strangerPut = await call(`/api/users/${owner._id}/favorites`, {
+    method: 'PUT', token: strangerToken, body: { slots: [String(a._id), null, null, null, null] }
+  });
+  assert.equal(strangerPut.status, 403);
+
+  const wrongLength = await call(`/api/users/${owner._id}/favorites`, {
+    method: 'PUT', token: ownerToken, body: { slots: [String(a._id), null] }
+  });
+  assert.equal(wrongLength.status, 400);
+
+  const duplicate = await call(`/api/users/${owner._id}/favorites`, {
+    method: 'PUT', token: ownerToken, body: { slots: [String(a._id), String(a._id), null, null, null] }
+  });
+  assert.equal(duplicate.status, 400);
+
+  const missingFilm = await call(`/api/users/${owner._id}/favorites`, {
+    method: 'PUT',
+    token: ownerToken,
+    body: { slots: [String(new mongoose.Types.ObjectId()), null, null, null, null] }
+  });
+  assert.equal(missingFilm.status, 404);
+
+  const saved = await call(`/api/users/${owner._id}/favorites`, {
+    method: 'PUT',
+    token: ownerToken,
+    body: { slots: [String(a._id), null, String(b._id), null, String(c._id)] }
+  });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.json.slots.length, 5);
+  assert.deepEqual(
+    saved.json.slots.map(slot => slot.film?.title || null),
+    ['А', null, 'Б', null, 'В']
+  );
+  assert.equal(saved.json.slots[0].slot, 1);
+  assert.equal(String(saved.json.slots[0].filmId), String(a._id));
+
+  // Перестановка — тот же PUT.
+  const reordered = await call(`/api/users/${owner._id}/favorites`, {
+    method: 'PUT',
+    token: ownerToken,
+    body: { slots: [String(c._id), String(a._id), null, null, String(b._id)] }
+  });
+  assert.equal(reordered.status, 200);
+  assert.deepEqual(
+    reordered.json.slots.map(slot => slot.film?.title || null),
+    ['В', 'А', null, null, 'Б']
+  );
+  assert.equal(await Favorite.countDocuments({ userId: owner._id }), 3);
+
+  // Админ может менять чужие слоты.
+  const adminPut = await call(`/api/users/${owner._id}/favorites`, {
+    method: 'PUT',
+    token: adminToken,
+    body: { slots: [String(b._id), null, null, null, null] }
+  });
+  assert.equal(adminPut.status, 200);
+  assert.equal(adminPut.json.slots[0].film.title, 'Б');
+
+  // Скрытый профиль — 404 для чужих, владелец видит.
+  await User.updateOne({ _id: owner._id }, {
+    $set: { privacy: { hideProfile: true, hideFromFeed: false } }
+  });
+  assert.equal((await call(`/api/users/${owner._id}/favorites`, { token: strangerToken })).status, 404);
+  assert.equal((await call(`/api/users/${owner._id}/favorites`, { token: ownerToken })).status, 200);
+  // PUT владельцу скрытого профиля по-прежнему доступен.
+  const ownHiddenPut = await call(`/api/users/${owner._id}/favorites`, {
+    method: 'PUT', token: ownerToken, body: { slots: [null, null, null, null, null] }
+  });
+  assert.equal(ownHiddenPut.status, 200);
+  assert.ok(ownHiddenPut.json.slots.every(slot => slot.film === null));
+});
+
+// ─────────────────────────── АДМИНСКИЙ ИМПОРТ ───────────────────────────
+
+test('POST /api/admin/lists/import: 401 гость, 403 не-админ, 501 с планом админу', async () => {
+  const owner = await createUser();
+  const admin = await createUser({ isAdmin: true });
+
+  const guest = await call('/api/admin/lists/import', { method: 'POST', body: {} });
+  assert.equal(guest.status, 401);
+
+  const notAdmin = await call('/api/admin/lists/import', {
+    method: 'POST', token: signAccessToken(owner._id), body: {}
+  });
+  assert.equal(notAdmin.status, 403);
+
+  const adminCall = await call('/api/admin/lists/import', {
+    method: 'POST', token: signAccessToken(admin._id), body: {}
+  });
+  assert.equal(adminCall.status, 501);
+  assert.equal(adminCall.json.error.code, 'NOT_IMPLEMENTED');
+  assert.ok(Array.isArray(adminCall.json.error.details.plan));
+  assert.ok(adminCall.json.error.details.plan.length > 0);
+});
