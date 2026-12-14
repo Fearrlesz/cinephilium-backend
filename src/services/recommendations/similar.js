@@ -54,10 +54,35 @@ const SIMILAR_FIELDS = [
   'likesCount',
 ].join(' ');
 
-// Порог «это вообще сосед, а не случайный фильм»: ниже него остаётся только
-// жанровое пересечение, и такое честнее назвать популярным, а не похожим.
-const MIN_SIMILARITY = 0.05;
 const POPULARITY_PRIOR_VOTES = 20;
+
+// Общий режиссёр/сценарист/композитор/актёр — сильное свидетельство, ради
+// которого фильм показывают рядом даже при скромном косинусе. Жанр к таким не
+// относится: «ещё одна драма» — это ещё не «похожее».
+const PEOPLE_ANCHOR_KINDS = new Set(['director', 'writer', 'composer', 'actor']);
+
+/**
+ * Разбор общих признаков: какие якоря совпали, насколько они сильные и есть ли
+ * среди них «человеческие». Один якорь каждого вида даёт добавку один раз:
+ * три общих актёра не должны превращаться в тройной бонус.
+ * @param {object} target
+ * @param {object} candidate
+ * @returns {{ anchors: Array<{kind: string, label: string}>, boost: number, hasPeople: boolean, genreCount: number }}
+ */
+function matchProfile(target, candidate) {
+  const anchors = sharedAnchors(target, candidate);
+  const kinds = new Set(anchors.map((anchor) => anchor.kind));
+  let boost = 0;
+  for (const kind of kinds) {
+    boost += config.similar.anchorWeights[kind] || 0;
+  }
+  return {
+    anchors,
+    boost,
+    hasPeople: [...kinds].some((kind) => PEOPLE_ANCHOR_KINDS.has(kind)),
+    genreCount: anchors.filter((anchor) => anchor.kind === 'genre').length,
+  };
+}
 
 let snapshot = null;
 
@@ -235,27 +260,32 @@ async function computePool(filmId) {
     if (!vector || !feature) continue;
 
     const similarity = cosineSimilarity(targetVector, vector);
+    const match = matchProfile(targetFeature, feature);
     const popularity = popularityOf(film);
     const hasVotes = totalVotes(film) >= config.similar.minVotes;
-    const score = round3(similarity * (1 - weight) + popularity * weight);
 
-    if (hasVotes && similarity >= MIN_SIMILARITY) {
+    // Слабый сосед — тот, у кого нет ни одного общего человека и меньше двух
+    // общих жанров. Общая драма без людей — это заполнитель, а не сосед.
+    const isWeak = !match.hasPeople && match.genreCount < 2;
+    const threshold = match.hasPeople
+      ? config.similar.minSimilarity * 0.6
+      : isWeak
+        ? config.similar.genreOnlyMinSimilarity
+        : config.similar.minSimilarity;
+    // Даже пройдя порог, слабый сосед не должен обгонять точное совпадение.
+    const effective = isWeak ? similarity * config.similar.genreOnlyDamping : similarity;
+    const score = clamp((effective + match.boost) * (1 - weight) + popularity * weight, 0, 1);
+
+    if (hasVotes && similarity >= threshold) {
       similar.push({
         filmId: candidateId,
-        score,
+        score: round3(score),
         similarity: round3(similarity),
-        reasons: reasonsFor(targetFeature, feature, sharedAnchors(targetFeature, feature)),
-      });
-    } else if (hasVotes) {
-      popular.push({
-        filmId: candidateId,
-        score: round3(popularity),
-        similarity: round3(similarity),
-        reasons: ['популярное в Cinephilium'],
+        reasons: reasonsFor(targetFeature, feature, match.anchors),
       });
     } else {
-      // Ни голосов, ни вайбов: фильм не рекомендация. Держим в отдельной
-      // корзине — только чтобы добрать выдачу, если данных совсем мало.
+      // Ни голосов, ни достаточной близости: фильм не рекомендация «похожего»,
+      // но им можно добрать выдачу, честно назвав источник.
       popular.push({
         filmId: candidateId,
         score: round3(popularity),

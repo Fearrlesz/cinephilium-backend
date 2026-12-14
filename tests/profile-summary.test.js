@@ -27,6 +27,7 @@ const { MongoMemoryServer } = require('mongodb-memory-server');
 
 const { resetRecommendationCaches } = require('../src/services/recommendations/cache');
 const { getTasteMap } = require('../src/services/recommendations/tasteMap');
+const { BLOCK_CRITERIA } = require('../src/config/scoring');
 
 let mongod;
 let server;
@@ -81,14 +82,43 @@ async function createFilm({ title, year = 1995, genres = ['драма'], directo
   });
 }
 
-async function addRating(user, film, { vibe = 7, combinedScore = null, completeness = 'vibe' } = {}) {
+async function addRating(user, film, {
+  vibe = 7,
+  combinedScore = null,
+  technicalScore = null,
+  completeness = 'vibe',
+  scores = null,
+  blockWeights = null,
+  genrePreset = null,
+} = {}) {
   return Rating.create({
     userId: user._id,
     filmId: film._id,
     vibe,
     completeness,
-    ...(combinedScore != null ? { combinedScore, technicalScore: combinedScore } : {}),
+    ...(scores ? { scores } : {}),
+    ...(blockWeights ? { blockWeights } : {}),
+    ...(genrePreset ? { genrePreset } : {}),
+    ...(combinedScore != null ? { combinedScore } : {}),
+    ...(technicalScore != null ? { technicalScore } : {}),
   });
+}
+
+function fullScores(overrides = {}) {
+  const scores = {};
+  for (const [block, criteria] of Object.entries(BLOCK_CRITERIA)) {
+    scores[block] = {};
+    for (const criterion of criteria) {
+      scores[block][criterion] = overrides[`${block}.${criterion}`] ?? 7;
+    }
+  }
+  return scores;
+}
+
+/** Двигает createdAt «назад»: модель с timestamps сама ставит сегодняшнюю дату. */
+async function ageRating(rating, daysAgo) {
+  const createdAt = new Date(Date.now() - daysAgo * 24 * 60 * 60 * 1000);
+  await Rating.collection.updateOne({ _id: rating._id }, { $set: { createdAt } });
 }
 
 async function call(endpoint, { token, headers = {} } = {}) {
@@ -161,6 +191,13 @@ test('пустой профиль — нули и пустые массивы, �
   assert.deepEqual(response.json.genres, []);
   assert.deepEqual(response.json.people, []);
   assert.deepEqual(response.json.decades, []);
+  assert.deepEqual(response.json.criteria, []);
+  assert.deepEqual(response.json.blocks, []);
+  assert.equal(response.json.weightsCount, 0);
+  assert.equal(response.json.vibeTechGap, null);
+  assert.equal(response.json.consistency, null);
+  assert.deepEqual(response.json.extremes, { strongest: null, weakest: null });
+  assert.equal(response.json.vibeOnlyShare, 0);
   assert.equal(response.json.generousGenre, null);
   assert.equal(response.json.strictGenre, null);
   assert.equal(response.json.remainingForPersonal, 10);
@@ -229,8 +266,82 @@ test('полная карта: жанры, люди, десятилетия, с�
   assert.equal(response.json.strictGenre.averageVibe, 4);
 });
 
-test('кэш на 5 минут: второй вызов обслуживается из кэша', async () => {
+test('расширенная карта: 15 критериев, веса, разброс, свежесть и vibe-only', async () => {
   const user = await createUser();
+  const token = signAccessToken(user._id);
+
+  const weights = { scenario: 25, characters: 20, visual: 25, sound: 15, style: 15 };
+  for (let index = 0; index < 2; index += 1) {
+    const film = await createFilm({
+      title: `Полная ${index}`,
+      year: 1994 + index,
+      genres: ['драма'],
+      directorId: 1,
+      actorIds: [5],
+    });
+    await addRating(user, film, {
+      vibe: 8,
+      combinedScore: 75,
+      technicalScore: 70,
+      completeness: 'full',
+      scores: fullScores({ 'scenario.plot': 9, 'style.boldness': 3 }),
+      blockWeights: weights,
+      genrePreset: 'drama',
+    });
+  }
+
+  const vibeOnlyFilm = await createFilm({ title: 'Только вайб', year: 2001, genres: ['хоррор'], directorId: 2 });
+  const oldRating = await addRating(user, vibeOnlyFilm, { vibe: 5, genrePreset: 'horror' });
+  await ageRating(oldRating, 200);
+
+  const response = await call('/api/recommendations/profile-summary', { token });
+
+  assert.equal(response.status, 200);
+  assert.equal(response.json.ratingsCount, 3);
+  assert.equal(response.json.fullRatingsCount, 2);
+  assert.equal(response.json.criteriaRatingsCount, 2);
+
+  // Все 15 критериев, даже без данных; ключи уникальны и привязаны к блоку.
+  assert.equal(response.json.criteria.length, 15);
+  assert.equal(new Set(response.json.criteria.map((entry) => entry.key)).size, 15);
+  assert.ok(response.json.criteria.every((entry) => typeof entry.block === 'string'));
+
+  const byKey = new Map(response.json.criteria.map((entry) => [entry.key, entry]));
+  assert.equal(byKey.get('plot').average, 9);
+  assert.equal(byKey.get('boldness').average, 3);
+  assert.equal(byKey.get('ideas').average, 7);
+  // vsAverage — в шкале критериев 1–10, а не в 0–100.
+  assert.equal(byKey.get('plot').vsAverage, 2.1);
+  assert.equal(byKey.get('boldness').vsAverage, -3.9);
+
+  assert.deepEqual(
+    response.json.blocks.map((entry) => entry.weight),
+    [25, 20, 25, 15, 15],
+  );
+  assert.equal(response.json.weightsCount, 2);
+
+  // Вайб 8 против технического 70/100 → +1.0, а не −62.
+  assert.equal(response.json.vibeTechGap, 1);
+
+  // Комбинированные 75 и vibe-only 5×10=50 — одна шкала 0–100.
+  assert.equal(response.json.averageScore, 66.67);
+  assert.equal(response.json.consistency.min, 50);
+  assert.equal(response.json.consistency.max, 75);
+  assert.equal(response.json.consistency.stdDev, 11.79);
+
+  assert.equal(response.json.extremes.strongest.key, 'plot');
+  assert.equal(response.json.extremes.weakest.key, 'boldness');
+
+  assert.equal(response.json.freshness.recentCount, 2);
+  assert.equal(response.json.freshness.olderCount, 1);
+  assert.equal(response.json.freshness.drift, 25);
+
+  assert.equal(response.json.vibeOnlyShare, 0.33);
+  assert.equal(response.json.genrePresets[0].preset, 'drama');
+  assert.equal(response.json.genrePresets[0].count, 2);
+});
+
+test('кэш на 5 минут: второй вызов обслуживается из кэша', async () => {  const user = await createUser();
   const film = await createFilm({ title: 'Кэш' });
   await addRating(user, film, { vibe: 8 });
 
