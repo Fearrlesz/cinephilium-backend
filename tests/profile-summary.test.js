@@ -194,6 +194,7 @@ test('пустой профиль — нули и пустые массивы, �
   assert.deepEqual(response.json.criteria, []);
   assert.deepEqual(response.json.blocks, []);
   assert.equal(response.json.weightsCount, 0);
+  assert.equal(response.json.weightProfile, null);
   assert.equal(response.json.vibeTechGap, null);
   assert.equal(response.json.consistency, null);
   assert.deepEqual(response.json.extremes, { strongest: null, weakest: null });
@@ -320,6 +321,22 @@ test('расширенная карта: 15 критериев, веса, раз
   );
   assert.equal(response.json.weightsCount, 2);
 
+  // «Заявляю ↔ делаю»: заявленные веса совпадают с canonical, пока все
+  // полные оценки выставлены по одной схеме. Пока валидных полных оценок
+  // меньше трёх — движок берёт медиану всех, а не урезанное окно.
+  assert.equal(response.json.weightProfile.source, 'median-all');
+  assert.equal(response.json.weightProfile.confidence, 0.35);
+  assert.equal(response.json.weightProfile.fallback, false);
+  assert.deepEqual(
+    response.json.weightProfile.declared.map((entry) => entry.weight),
+    [25, 20, 25, 15, 15],
+  );
+  assert.deepEqual(
+    response.json.weightProfile.canonical.map((entry) => entry.weight),
+    [25, 20, 25, 15, 15],
+  );
+  assert.ok(response.json.weightProfile.delta.every((entry) => entry.delta === 0));
+
   // Вайб 8 против технического 70/100 → +1.0, а не −62.
   assert.equal(response.json.vibeTechGap, 1);
 
@@ -339,6 +356,85 @@ test('расширенная карта: 15 критериев, веса, раз
   assert.equal(response.json.vibeOnlyShare, 0.33);
   assert.equal(response.json.genrePresets[0].preset, 'drama');
   assert.equal(response.json.genrePresets[0].count, 2);
+});
+
+test('декларативные и фактические веса расходятся, когда схема гуляет', async () => {
+  const user = await createUser();
+  const token = signAccessToken(user._id);
+
+  // Три оценки с усиленным сценарием, две — с усиленным звуком.
+  const weightsA = { scenario: 40, characters: 20, visual: 20, sound: 10, style: 10 };
+  const weightsB = { scenario: 20, characters: 20, visual: 20, sound: 30, style: 10 };
+  const schemes = [weightsA, weightsA, weightsA, weightsB, weightsB];
+  for (let index = 0; index < schemes.length; index += 1) {
+    const film = await createFilm({ title: `Схема ${index}`, year: 2000 + index, genres: ['драма'], directorId: 20 + index });
+    await addRating(user, film, {
+      vibe: 8,
+      technicalScore: 70,
+      combinedScore: 74,
+      completeness: 'full',
+      scores: fullScores(),
+      blockWeights: schemes[index],
+    });
+  }
+
+  const response = await call('/api/recommendations/profile-summary', { token });
+  const profile = response.json.weightProfile;
+
+  assert.equal(response.status, 200);
+  assert.ok(profile, 'профиль весов должен считаться при 5 полных оценках');
+  assert.equal(profile.source, 'trimmed-window');
+  assert.ok(profile.confidence > 0.15 && profile.confidence < 0.95);
+  assert.equal(profile.fallback, false);
+
+  const declared = new Map(profile.declared.map((entry) => [entry.key, entry.weight]));
+  assert.equal(declared.get('scenario'), 32);
+  assert.equal(declared.get('sound'), 18);
+
+  // Урезанное среднее отбрасывает крайние 20%: крайний «20» и крайний «40».
+  const canonical = new Map(profile.canonical.map((entry) => [entry.key, entry.weight]));
+  assert.equal(canonical.get('scenario'), 33.3);
+  assert.equal(canonical.get('sound'), 16.7);
+
+  const delta = new Map(profile.delta.map((entry) => [entry.key, entry.delta]));
+  assert.equal(delta.get('scenario'), -1.3);
+  assert.equal(delta.get('sound'), 1.3);
+  assert.equal(delta.get('visual'), 0);
+});
+
+test('невалидные веса: canonical — честная заглушка, а не «ваш вкус»', async () => {
+  const user = await createUser();
+  const token = signAccessToken(user._id);
+
+  // Сумма 90, а не 100: такие веса движок не берёт в canonical.
+  const broken = { scenario: 30, characters: 20, visual: 20, sound: 10, style: 10 };
+  const film = await createFilm({ title: 'Сломанные веса', genres: ['драма'], directorId: 30 });
+  await addRating(user, film, {
+    vibe: 8,
+    technicalScore: 70,
+    combinedScore: 74,
+    completeness: 'full',
+    scores: fullScores(),
+    blockWeights: broken,
+  });
+
+  const response = await call('/api/recommendations/profile-summary', { token });
+  const profile = response.json.weightProfile;
+
+  assert.ok(profile);
+  assert.equal(profile.fallback, true, 'дефолтные веса нельзя выдавать за вкус');
+  assert.equal(profile.source, 'default');
+  assert.equal(profile.confidence, 0);
+  assert.deepEqual(
+    profile.canonical.map((entry) => entry.weight),
+    [30, 25, 20, 15, 10],
+    'canonical падает на дефолтную схему',
+  );
+  // Заявленные веса нормализуются к 100 даже при исходной сумме 90.
+  assert.deepEqual(
+    profile.declared.map((entry) => entry.weight),
+    [33, 22, 22, 11, 11],
+  );
 });
 
 test('кэш на 5 минут: второй вызов обслуживается из кэша', async () => {  const user = await createUser();

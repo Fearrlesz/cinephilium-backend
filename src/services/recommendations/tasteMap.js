@@ -12,7 +12,8 @@
 
 const config = require('../../config/recommendations');
 const { BLOCK_CRITERIA } = require('../../config/scoring');
-const { loadUserRatings } = require('./data');
+const { loadUserRatings, loadSettings } = require('./data');
+const { resolveCanonicalWeights } = require('./canonical');
 const { tasteMapCache } = require('./cache');
 
 const BLOCK_KEYS = Object.keys(BLOCK_CRITERIA);
@@ -111,12 +112,76 @@ function scoreOf(item) {
 }
 
 /**
+ * «Заявляю ↔ делаю»: средние веса блоков из оценок пользователя против
+ * canonicalWeights, с которыми реально работает движок рекомендаций.
+ *
+ * DECISION: canonical не пересчитываем своей формулой — вызываем ту же
+ * resolveCanonicalWeights, что и index.js. Иначе карта вкуса показывала бы
+ * «фактический» вкус, которого рекомендации не используют.
+ *
+ * @param {Array<any>} items оценки пользователя
+ * @param {Array<{key: string, weight: number|null}>} blocks заявленные веса
+ * @param {{ now?: Date, overrideWeights?: object|null, overrideSource?: string|null }} options
+ * @returns {object|null}
+ */
+function buildWeightProfile(items, blocks, options = {}) {
+  const full = items.filter((item) => item.completeness === 'full');
+  if (full.length === 0) return null;
+
+  const now = options.now || new Date();
+  const canonical = resolveCanonicalWeights({
+    ratings: items,
+    overrideWeights: options.overrideWeights || null,
+    overrideSource: options.overrideSource || 'settings',
+    now,
+  });
+
+  const declaredByKey = new Map(blocks.map((entry) => [entry.key, entry.weight]));
+  const declared = BLOCK_KEYS.map((key) => ({
+    key,
+    weight: Number.isFinite(declaredByKey.get(key)) ? declaredByKey.get(key) : null,
+  }));
+  const canonicalList = BLOCK_KEYS.map((key) => ({
+    key,
+    weight: Number.isFinite(canonical.weights[key]) ? round(canonical.weights[key], 1) : null,
+  }));
+
+  // delta в процентных пунктах: «заявляю 40% звука, а модель видит 31%».
+  const delta = BLOCK_KEYS.map((key) => {
+    const declaredWeight = declaredByKey.get(key);
+    const canonicalWeight = canonical.weights[key];
+    const hasBoth = Number.isFinite(declaredWeight) && Number.isFinite(canonicalWeight);
+    return {
+      key,
+      declared: hasBoth ? declaredWeight : null,
+      canonical: hasBoth ? round(canonicalWeight, 1) : null,
+      delta: hasBoth ? round(declaredWeight - canonicalWeight, 1) : null,
+    };
+  });
+
+  return {
+    declared,
+    canonical: canonicalList,
+    delta,
+    source: canonical.source,
+    confidence: round(canonical.confidence, 2),
+    // confidence = 0 — это не «вкус», а дефолтные веса: интерфейс обязан
+    // сказать об этом прямо, иначе заглушка выглядит как вывод модели.
+    fallback: canonical.source === 'default' || canonical.confidence <= 0,
+    fullRatings: canonical.evidence.fullRatings,
+    windowSize: canonical.evidence.windowSize,
+    note: canonical.evidence.note || null,
+  };
+}
+
+/**
  * Считает карту вкуса из уже загруженных оценок. Выделено отдельной функцией,
  * чтобы тесты могли проверить пустой профиль без базы.
  * @param {Array<any>} items результат loadUserRatings().items
+ * @param {{ now?: Date, overrideWeights?: object|null, overrideSource?: string|null }} [options]
  * @returns {object}
  */
-function buildTasteMap(items = []) {
+function buildTasteMap(items = [], options = {}) {
   const ratingsCount = items.length;
   const empty = {
     ratingsCount: 0,
@@ -130,6 +195,7 @@ function buildTasteMap(items = []) {
     criteria: [],
     blocks: [],
     weightsCount: 0,
+    weightProfile: null,
     vibeTechGap: null,
     consistency: null,
     extremes: { strongest: null, weakest: null },
@@ -351,6 +417,8 @@ function buildTasteMap(items = []) {
     };
   });
 
+  const weightProfile = buildWeightProfile(items, blocks, options);
+
   // Разброс оценок: «7.1» у человека, который ставит только 7 и 8, и у того,
   // кто чередует 4 и 10, — разные вещи.
   let consistency = null;
@@ -417,6 +485,7 @@ function buildTasteMap(items = []) {
     criteria,
     blocks,
     weightsCount,
+    weightProfile,
     // Вайб минус технический балл: уникальная для Cinephilium разница между
     // «понравилось» и «сделано хорошо».
     vibeTechGap: vibeTechCount > 0 ? round(vibeTechSum / vibeTechCount, 2) : null,
@@ -446,8 +515,11 @@ async function getTasteMap(userId) {
   const cached = tasteMapCache.get(key);
   if (cached) return { ...cached, cached: true };
 
-  const { items } = await loadUserRatings(userId);
-  const summary = buildTasteMap(items);
+  const [{ items }, settings] = await Promise.all([loadUserRatings(userId), loadSettings()]);
+  const summary = buildTasteMap(items, {
+    overrideWeights: settings.weights,
+    overrideSource: settings.source,
+  });
   tasteMapCache.set(key, summary);
   return { ...summary, cached: false };
 }
