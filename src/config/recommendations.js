@@ -219,6 +219,10 @@ const RECOMMENDATIONS = Object.freeze({
     minRatings: 10,
     // Жанр попадает в «щедрый/строгий», только если набрал столько оценок.
     minGenreRatings: 3,
+    // Сколько строк жанровой матрицы отдавать в ответе.
+    maxGenreWeightRows: 8,
+    // Потолок точек T/M-квадранта: SVG не должен пухнуть на больших профилях.
+    maxTechVibePoints: 300,
   },
 
   // --- Debug ---

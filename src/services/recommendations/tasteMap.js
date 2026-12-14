@@ -11,9 +11,21 @@
 // переход в профиль.
 
 const config = require('../../config/recommendations');
-const { BLOCK_CRITERIA } = require('../../config/scoring');
+const {
+  BLOCK_CRITERIA,
+  GENRE_PRESETS,
+  DEFAULT_WEIGHTS_ARRAY,
+  VIBE_WEIGHT,
+} = require('../../config/scoring');
 const { loadUserRatings, loadSettings } = require('./data');
-const { resolveCanonicalWeights } = require('./canonical');
+const {
+  resolveCanonicalWeights,
+  canonicalTechnicalScore,
+  isFullRating,
+  isValidWeights,
+  recencyWeight,
+} = require('./canonical');
+const { normalizeGenre } = require('./normalize');
 const { tasteMapCache } = require('./cache');
 
 const BLOCK_KEYS = Object.keys(BLOCK_CRITERIA);
@@ -23,9 +35,82 @@ const BLOCK_KEYS = Object.keys(BLOCK_CRITERIA);
 const RECENT_WINDOW_DAYS = 90;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+// Жанр фильма (уже нормализованный normalizeGenre) → ключ жанрового пресета.
+// Части жанров пресета нет — такие строки в матрицу не попадают: выдумывать
+// «жанровый пресет» ради красивой дельты честнее, чем не показывать её вовсе.
+const GENRE_PRESET_BY_GENRE = {
+  'драма': 'drama',
+  'боевик': 'action',
+  'комедия': 'comedy',
+  'ужасы': 'horror',
+  'триллер': 'horror',
+  'фантастика': 'scifi_block',
+  'фэнтези': 'scifi_block',
+  'музыка': 'musical',
+};
+
 function round(value, digits = 1) {
   const factor = 10 ** digits;
   return Math.round(value * factor) / factor;
+}
+
+function weightsToObject(array) {
+  const result = {};
+  BLOCK_KEYS.forEach((key, index) => {
+    result[key] = Number(array?.[index]) || 0;
+  });
+  return result;
+}
+
+function presetWeightsFor(presetKey) {
+  const array = presetKey && Array.isArray(GENRE_PRESETS[presetKey])
+    ? GENRE_PRESETS[presetKey]
+    : DEFAULT_WEIGHTS_ARRAY;
+  return weightsToObject(array);
+}
+
+// Половина L1 между весами: суммарная масса, переброшенная между блоками,
+// в процентных пунктах. 0 — веса совпали, 100 — веса противоположны.
+function halfL1Distance(a, b) {
+  let sum = 0;
+  for (const key of BLOCK_KEYS) {
+    sum += Math.abs((Number(a?.[key]) || 0) - (Number(b?.[key]) || 0));
+  }
+  return sum / 2;
+}
+
+// Энтропия одной строки весов: 0 — вся важность в одном блоке, 1 — поровну
+// на все пять. Это «равномерность важности», а не догматизм пользователя.
+function normalizedRowEntropy(weights) {
+  const values = BLOCK_KEYS.map((key) => Math.max(0, Number(weights?.[key]) || 0));
+  const total = values.reduce((sum, value) => sum + value, 0);
+  if (total <= 0) return null;
+  let entropy = 0;
+  for (const value of values) {
+    if (value <= 0) continue;
+    const p = value / total;
+    entropy -= p * Math.log(p);
+  }
+  return entropy / Math.log(BLOCK_KEYS.length);
+}
+
+// Энтропия набора вес-схем: 0 — все оценки выставлены одной схемой (догматик),
+// максимум — схемы различаются от фильма к фильму (плюралист). Нормируем на
+// ln(min(N, 10)), чтобы шкала не растягивалась бесконечно вместе с числом оценок.
+function schemeEntropy(weightRows) {
+  if (weightRows.length < 2) return null;
+  const counts = new Map();
+  for (const weights of weightRows) {
+    const scheme = BLOCK_KEYS.map((key) => round(Number(weights[key]) || 0, 1)).join('/');
+    counts.set(scheme, (counts.get(scheme) || 0) + 1);
+  }
+  if (counts.size < 2) return 0;
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / weightRows.length;
+    entropy -= p * Math.log(p);
+  }
+  return Math.min(1, entropy / Math.log(Math.min(weightRows.length, 10)));
 }
 
 function decadeOf(year) {
@@ -129,7 +214,7 @@ function buildWeightProfile(items, blocks, options = {}) {
   if (full.length === 0) return null;
 
   const now = options.now || new Date();
-  const canonical = resolveCanonicalWeights({
+  const canonical = options.canonicalInfo || resolveCanonicalWeights({
     ratings: items,
     overrideWeights: options.overrideWeights || null,
     overrideSource: options.overrideSource || 'settings',
@@ -175,6 +260,220 @@ function buildWeightProfile(items, blocks, options = {}) {
 }
 
 /**
+ * «Жанровая матрица»: средние веса блоков внутри жанра, рядом — пресет,
+ * который жанру назначен. Для малых N строка стягивается к пресету: один
+ * фильм в жанре не должен выглядеть личной теорией кино.
+ * @param {Array<any>} items
+ * @param {{ canonicalInfo?: object }} [options]
+ * @returns {object|null}
+ */
+function buildGenreWeightMatrix(items, options = {}) {
+  const minRatings = config.tasteMap.minGenreRatings;
+  const acc = new Map();
+  for (const item of items) {
+    if (!(isFullRating(item) && isValidWeights(item.blockWeights, { tolerance: 1.5 }))) continue;
+    const film = item.film || {};
+    const genres = Array.isArray(film.genres) ? film.genres : [];
+    const seen = new Set();
+    for (const rawGenre of genres) {
+      const genre = normalizeGenre(rawGenre);
+      // Жанр без пресета не показываем: выдуманная дельта хуже честного отсутствия.
+      if (!genre || seen.has(genre) || !GENRE_PRESET_BY_GENRE[genre]) continue;
+      seen.add(genre);
+      const entry = acc.get(genre) || { genre, count: 0, sums: {} };
+      entry.count += 1;
+      for (const block of BLOCK_KEYS) {
+        entry.sums[block] = (entry.sums[block] || 0) + (Number(item.blockWeights[block]) || 0);
+      }
+      acc.set(genre, entry);
+    }
+  }
+  if (acc.size === 0) return null;
+  const rows = [...acc.values()]
+    .map((entry) => {
+      const presetKey = GENRE_PRESET_BY_GENRE[entry.genre];
+      const preset = presetWeightsFor(presetKey);
+      const weights = {};
+      for (const block of BLOCK_KEYS) {
+        const mean = entry.sums[block] / entry.count;
+        // Сжимаем только до порога: с трёх оценок жанра это уже не «случайный
+        // один фильм», и подменять среднее пресетом было бы нечестно.
+        weights[block] = entry.count < minRatings
+          ? round((entry.count * mean + minRatings * preset[block]) / (entry.count + minRatings), 1)
+          : round(mean, 1);
+      }
+      return {
+        genre: entry.genre,
+        preset: presetKey,
+        count: entry.count,
+        shrunk: entry.count < minRatings,
+        weights: BLOCK_KEYS.map((key) => ({ key, weight: weights[key] })),
+        presetWeights: BLOCK_KEYS.map((key) => ({ key, weight: preset[key] })),
+        delta: BLOCK_KEYS.map((key) => ({ key, delta: round(weights[key] - preset[key], 1) })),
+      };
+    })
+    .sort((a, b) => b.count - a.count || a.genre.localeCompare(b.genre, 'ru'))
+    .slice(0, config.tasteMap.maxGenreWeightRows);
+  return { rows, minRatings };
+}
+
+/**
+ * T/M-квадрант: точка на оценку, X — технический балл, пересчитанный на
+ * canonicalWeights (техника, которой реально верит рекомендатор), Y — вайб.
+ * «Вайб-рычаг» показывает, сколько итоговых баллов даёт +1 вайба и где вайб
+ * перебивает технику.
+ * @param {Array<any>} items
+ * @param {{ now?: Date }} [options]
+ * @param {Record<string, number>} canonicalWeights
+ * @returns {object|null}
+ */
+function buildTechVibe(items, options = {}, canonicalWeights) {
+  const now = options.now || new Date();
+  const eligible = [];
+  for (const item of items) {
+    if (!Number.isFinite(item.vibe) || item.vibe < 1 || item.vibe > 10) continue;
+    const tech = canonicalTechnicalScore(item, canonicalWeights);
+    if (tech == null) continue;
+    const film = item.film || {};
+    const firstGenre = Array.isArray(film.genres) ? film.genres[0] : null;
+    const createdAt = item.createdAt instanceof Date
+      ? item.createdAt
+      : new Date(item.createdAt || item.vibeCreatedAt || 0);
+    eligible.push({
+      filmId: item.filmId != null ? String(item.filmId) : String(film._id || ''),
+      title: film.title || item.title || 'фильм',
+      genre: normalizeGenre(firstGenre),
+      vibe: round(item.vibe, 1),
+      tech: round(tech, 1),
+      recency: round(recencyWeight(item.createdAt || item.vibeCreatedAt, now), 2),
+      createdAt: Number.isFinite(createdAt.getTime()) ? createdAt.toISOString() : null,
+    });
+  }
+  if (eligible.length === 0) return null;
+
+  const points = eligible
+    .slice()
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+    .slice(0, config.tasteMap.maxTechVibePoints);
+
+  let exceedsTechCount = 0;
+  const examples = [];
+  for (const point of eligible) {
+    const gap = point.vibe * 10 - point.tech;
+    if (gap > 0) {
+      exceedsTechCount += 1;
+      examples.push({
+        filmId: point.filmId,
+        title: point.title,
+        vibe: point.vibe,
+        tech: point.tech,
+        gap: round(gap, 1),
+      });
+    }
+  }
+  examples.sort((a, b) => b.gap - a.gap);
+  return {
+    points,
+    count: eligible.length,
+    truncated: eligible.length > points.length,
+    vibeLever: {
+      // combinedScore = tech × 0.7 + vibe × 3 → +1 вайба = +3.0 итогового балла.
+      perVibePoint: VIBE_WEIGHT,
+      exceedsTechCount,
+      exceedsTechShare: round(exceedsTechCount / eligible.length, 2),
+      examples: examples.slice(0, 3),
+    },
+  };
+}
+
+/**
+ * Весовая энтропия и гибкость: насколько схемы весов гуляют от фильма к
+ * фильму, как часто пользователь включает ручные веса и насколько сдвигает
+ * canonical последняя полная оценка.
+ * @param {Array<any>} items
+ * @param {{ now?: Date, overrideWeights?: object|null }} [options]
+ * @param {object} canonicalInfo результат resolveCanonicalWeights для items
+ * @returns {object|null}
+ */
+function buildWeightEntropy(items, options = {}, canonicalInfo) {
+  const now = options.now || new Date();
+  const full = items.filter(
+    (item) => isFullRating(item) && isValidWeights(item.blockWeights, { tolerance: 1.5 })
+  );
+  if (full.length === 0) return null;
+
+  const weightRows = full.map((item) => item.blockWeights);
+  const rowEntropies = weightRows.map(normalizedRowEntropy).filter((value) => value != null);
+  const rowEntropy = rowEntropies.length
+    ? round(rowEntropies.reduce((sum, value) => sum + value, 0) / rowEntropies.length, 3)
+    : null;
+
+  const schemes = weightRows.map((weights) =>
+    BLOCK_KEYS.map((key) => round(Number(weights[key]) || 0, 1)).join('/')
+  );
+  const manualOverrides = full.filter((item) => item.genrePreset === 'hybrid').length;
+  const presetShifts = [];
+  const canonicalShifts = [];
+  for (const item of full) {
+    const preset = item.genrePreset && item.genrePreset !== 'hybrid' && GENRE_PRESETS[item.genrePreset]
+      ? presetWeightsFor(item.genrePreset)
+      : weightsToObject(DEFAULT_WEIGHTS_ARRAY);
+    presetShifts.push(halfL1Distance(item.blockWeights, preset));
+    canonicalShifts.push(halfL1Distance(item.blockWeights, canonicalInfo.weights));
+  }
+  const mean = (values) =>
+    values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+
+  const frozenBySettings = Boolean(
+    options.overrideWeights && isValidWeights(options.overrideWeights, { tolerance: 0.5 })
+  );
+
+  // Стабильность canonical: пересчитываем без самой свежей полной оценки и
+  // смотрим, на сколько процентных пунктов она сдвинула веса.
+  let lastRatingShift = null;
+  if (!frozenBySettings && full.length >= 2) {
+    const sorted = full.slice().sort((a, b) => {
+      const aTime = new Date(a.createdAt || a.vibeCreatedAt || 0).getTime();
+      const bTime = new Date(b.createdAt || b.vibeCreatedAt || 0).getTime();
+      return bTime - aTime;
+    });
+    const latest = sorted[0];
+    const remaining = items.filter((item) => item !== latest);
+    const withoutLatest = resolveCanonicalWeights({
+      ratings: remaining,
+      overrideWeights: null,
+      overrideSource: 'settings',
+      now,
+    });
+    const deltas = BLOCK_KEYS.map((key) => ({
+      key,
+      before: round(withoutLatest.weights[key], 1),
+      after: round(canonicalInfo.weights[key], 1),
+      delta: round(canonicalInfo.weights[key] - withoutLatest.weights[key], 1),
+    }));
+    lastRatingShift = {
+      maxShift: round(Math.max(...deltas.map((entry) => Math.abs(entry.delta))), 1),
+      deltas,
+      sourceBefore: withoutLatest.source,
+      sourceAfter: canonicalInfo.source,
+    };
+  }
+
+  return {
+    count: full.length,
+    rowEntropy,
+    flexibility: schemeEntropy(weightRows),
+    distinctSchemes: new Set(schemes).size,
+    manualOverrides,
+    manualOverrideShare: round(manualOverrides / full.length, 2),
+    meanPresetShift: mean(presetShifts) != null ? round(mean(presetShifts), 1) : null,
+    meanCanonicalShift: mean(canonicalShifts) != null ? round(mean(canonicalShifts), 1) : null,
+    frozenBySettings,
+    lastRatingShift,
+  };
+}
+
+/**
  * Считает карту вкуса из уже загруженных оценок. Выделено отдельной функцией,
  * чтобы тесты могли проверить пустой профиль без базы.
  * @param {Array<any>} items результат loadUserRatings().items
@@ -196,6 +495,9 @@ function buildTasteMap(items = [], options = {}) {
     blocks: [],
     weightsCount: 0,
     weightProfile: null,
+    genreWeightMatrix: null,
+    techVibe: null,
+    weightEntropy: null,
     vibeTechGap: null,
     consistency: null,
     extremes: { strongest: null, weakest: null },
@@ -209,6 +511,17 @@ function buildTasteMap(items = [], options = {}) {
     generatedAt: new Date().toISOString(),
   };
   if (ratingsCount === 0) return empty;
+
+  // canonical считаем один раз: им пользуются и weightProfile, и T/M-квадрант,
+  // и оценка стабильности. Два независимых резолва могли бы разойтись.
+  const now = options.now || new Date();
+  const canonicalInfo = resolveCanonicalWeights({
+    ratings: items,
+    overrideWeights: options.overrideWeights || null,
+    overrideSource: options.overrideSource || 'settings',
+    now,
+  });
+  const resolutionOptions = { ...options, now, canonicalInfo };
 
   const genreAcc = new Map();
   const peopleAcc = new Map();
@@ -417,7 +730,10 @@ function buildTasteMap(items = [], options = {}) {
     };
   });
 
-  const weightProfile = buildWeightProfile(items, blocks, options);
+  const weightProfile = buildWeightProfile(items, blocks, resolutionOptions);
+  const genreWeightMatrix = buildGenreWeightMatrix(items, resolutionOptions);
+  const techVibe = buildTechVibe(items, resolutionOptions, canonicalInfo.weights);
+  const weightEntropy = buildWeightEntropy(items, resolutionOptions, canonicalInfo);
 
   // Разброс оценок: «7.1» у человека, который ставит только 7 и 8, и у того,
   // кто чередует 4 и 10, — разные вещи.
@@ -486,6 +802,9 @@ function buildTasteMap(items = [], options = {}) {
     blocks,
     weightsCount,
     weightProfile,
+    genreWeightMatrix,
+    techVibe,
+    weightEntropy,
     // Вайб минус технический балл: уникальная для Cinephilium разница между
     // «понравилось» и «сделано хорошо».
     vibeTechGap: vibeTechCount > 0 ? round(vibeTechSum / vibeTechCount, 2) : null,

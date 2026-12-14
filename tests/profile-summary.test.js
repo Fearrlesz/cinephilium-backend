@@ -195,6 +195,9 @@ test('пустой профиль — нули и пустые массивы, �
   assert.deepEqual(response.json.blocks, []);
   assert.equal(response.json.weightsCount, 0);
   assert.equal(response.json.weightProfile, null);
+  assert.equal(response.json.genreWeightMatrix, null);
+  assert.equal(response.json.techVibe, null);
+  assert.equal(response.json.weightEntropy, null);
   assert.equal(response.json.vibeTechGap, null);
   assert.equal(response.json.consistency, null);
   assert.deepEqual(response.json.extremes, { strongest: null, weakest: null });
@@ -400,6 +403,100 @@ test('декларативные и фактические веса расход
   assert.equal(delta.get('scenario'), -1.3);
   assert.equal(delta.get('sound'), 1.3);
   assert.equal(delta.get('visual'), 0);
+});
+
+test('жанровая матрица, T/M-квадрант и весовая энтропия', async () => {
+  const user = await createUser();
+  const token = signAccessToken(user._id);
+
+  // Три полные «драмы» с разными схемами и одна «комедия» с ручными весами.
+  const schemes = [
+    { scenario: 40, characters: 20, visual: 20, sound: 10, style: 10 },
+    { scenario: 20, characters: 20, visual: 20, sound: 30, style: 10 },
+    { scenario: 30, characters: 20, visual: 20, sound: 20, style: 10 },
+    { scenario: 20, characters: 20, visual: 30, sound: 20, style: 10 },
+  ];
+  const genres = ['драма', 'драма', 'драма', 'комедия'];
+  const presets = ['drama', 'drama', 'drama', 'hybrid'];
+  const ages = [5, 4, 3, 1];
+  for (let index = 0; index < schemes.length; index += 1) {
+    const film = await createFilm({
+      title: `Вкус ${index}`,
+      year: 2000 + index,
+      genres: [genres[index]],
+      directorId: 40 + index,
+    });
+    const rating = await addRating(user, film, {
+      vibe: 8,
+      technicalScore: 70,
+      combinedScore: 74,
+      completeness: 'full',
+      scores: fullScores({ 'scenario.plot': 9, 'style.boldness': 3 }),
+      blockWeights: schemes[index],
+      genrePreset: presets[index],
+    });
+    await ageRating(rating, ages[index]);
+  }
+
+  const response = await call('/api/recommendations/profile-summary', { token });
+  assert.equal(response.status, 200);
+
+  // Жанровая матрица: драма без сжатия (3 оценки), комедия сжата к пресету.
+  const matrix = response.json.genreWeightMatrix;
+  assert.ok(matrix);
+  assert.equal(matrix.minRatings, 3);
+  assert.equal(matrix.rows.length, 2);
+  const drama = matrix.rows.find((row) => row.genre === 'драма');
+  const comedy = matrix.rows.find((row) => row.genre === 'комедия');
+  assert.equal(drama.preset, 'drama');
+  assert.equal(drama.count, 3);
+  assert.equal(drama.shrunk, false);
+  assert.deepEqual(
+    drama.weights.map((entry) => entry.weight),
+    [30, 20, 20, 20, 10],
+  );
+  assert.deepEqual(
+    drama.delta.map((entry) => entry.delta),
+    [5, 0, 0, 5, -10],
+  );
+  assert.equal(comedy.preset, 'comedy');
+  assert.equal(comedy.count, 1);
+  assert.equal(comedy.shrunk, true);
+  // Одна оценка тянется к пресету комедии: (20 + 3×30) / 4 = 27.5.
+  assert.equal(comedy.weights.find((entry) => entry.key === 'scenario').weight, 27.5);
+
+  // T/M-квадрант: 4 полные оценки, техника пересчитана на canonicalWeights.
+  const techVibe = response.json.techVibe;
+  assert.ok(techVibe);
+  assert.equal(techVibe.count, 4);
+  assert.equal(techVibe.points.length, 4);
+  assert.ok(techVibe.points.every((point) => point.vibe === 8));
+  assert.ok(techVibe.points.every((point) => point.tech > 0 && point.tech < 100));
+  assert.ok(techVibe.points.every((point) => point.recency > 0));
+  assert.equal(techVibe.vibeLever.perVibePoint, 3);
+  assert.equal(techVibe.vibeLever.exceedsTechCount, 4);
+  assert.equal(techVibe.vibeLever.exceedsTechShare, 1);
+  assert.ok(techVibe.vibeLever.examples.length > 0);
+  assert.ok(techVibe.vibeLever.examples[0].gap > 0);
+
+  // Весовая энтропия: 4 разные схемы, одна ручная (hybrid).
+  const entropy = response.json.weightEntropy;
+  assert.ok(entropy);
+  assert.equal(entropy.count, 4);
+  assert.equal(entropy.distinctSchemes, 4);
+  assert.equal(entropy.manualOverrides, 1);
+  assert.equal(entropy.manualOverrideShare, 0.25);
+  assert.ok(entropy.rowEntropy > 0 && entropy.rowEntropy <= 1);
+  assert.ok(entropy.flexibility > 0 && entropy.flexibility <= 1);
+  assert.equal(entropy.meanPresetShift, 13.8);
+  assert.ok(entropy.lastRatingShift);
+  assert.equal(entropy.lastRatingShift.deltas.length, 5);
+  // Последняя (комедия, ручные веса) сдвинула canonical по сценарию на −7.7 п.п.
+  assert.equal(entropy.lastRatingShift.maxShift, 7.7);
+  const entropyDelta = new Map(entropy.lastRatingShift.deltas.map((entry) => [entry.key, entry.delta]));
+  assert.equal(entropyDelta.get('scenario'), -7.7);
+  assert.equal(entropy.lastRatingShift.sourceBefore, 'weighted-median-window');
+  assert.equal(entropy.lastRatingShift.sourceAfter, 'weighted-median-window');
 });
 
 test('невалидные веса: canonical — честная заглушка, а не «ваш вкус»', async () => {
