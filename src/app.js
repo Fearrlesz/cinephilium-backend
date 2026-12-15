@@ -160,6 +160,23 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
+// ВРЕМЕННАЯ ПРОВЕРКА TMDB ПОСЛЕ ДЕПЛОЯ (удалить).
+app.get('/api/health/tmdb-check', asyncHandler(async (req, res) => {
+  if (req.headers['x-check-secret'] !== process.env.TELEGRAM_WEBHOOK_SECRET) {
+    return res.status(404).json({ error: 'not found' });
+  }
+  const { searchFilms, searchMovie, findMovieByImdb } = require('./services/tmdb/filmPayload');
+  const results = await searchFilms('matrix');
+  const movie = await searchMovie('Матрица', 1999);
+  const imdb = await findMovieByImdb('tt0133093');
+  res.json({
+    count: results.length,
+    first: results[0] ? `${results[0].tmdbId} ${results[0].title}` : null,
+    movie: movie ? `${movie.tmdbId} ${movie.title}` : null,
+    imdb: imdb ? `${imdb.tmdbId} ${imdb.title}` : null
+  });
+}));
+
 // Render и внешние мониторинги дёргают корень домена. Без этого маршрута каждый
 // health-check писал в лог 404 со стеком и выглядел как ошибка приложения.
 app.get('/', (_req, res) => {
