@@ -1,6 +1,59 @@
-# Changelog — Cinephilium 6.1.0
+# Changelog — Cinephilium 6.2.0
 
-**Дата и время среза: 10.12.2026 (Europe/Moscow, UTC+03:00)**
+**Дата и время среза: 15.12.2026 (Europe/Moscow, UTC+03:00)**
+
+## 6.2.0 — списки, карта вкуса на 15 критериях и точное «похожее»
+
+**Дата: 15.12.2026.**
+
+### Смысл
+
+После 6.1.0 закрыли два крупных направления. Рекомендации: карта вкуса считается
+по всем 15 критериям и отдаёт веса блоков, заявленные веса сравниваются с
+canonical Кадрика, а «похожие фильмы» опираются на сильные якоря. Списки: появился
+полноценный API списков с клонированием, CSV-экспортом и импортом из Letterboxd,
+официальными списками редакции и «5 любимыми» фильмами.
+
+### Рекомендации и карта вкуса
+
+- `GET /api/recommendations/profile-summary`
+  (`src/services/recommendations/tasteMap.js`): карта вкуса на 15 критериях —
+  средние и нормированные веса блоков, разброс, сильнейший/слабейший критерий,
+  свежесть за 90 дней, доля оценок «только вайбом», жанровые пресеты. Единые шкалы
+  `averageScore`/`consistency`/`freshness` — 0–100; `vsAverage` считается внутри
+  шкалы критериев 1–10.
+- Заявленные веса против canonical: `profile-summary` отдаёт `weightProfile` —
+  `declared`, `canonical`, `delta` по блокам, `source`, `confidence` и
+  `fallback`-флаг. Canonical берётся из `resolveCanonicalWeights` — той же функции,
+  что в движке, с учётом явных весов из `RecommendationSettings`.
+- Жанровая матрица, T/M-квадрант (техника/вайб) и весовая энтропия
+  (`buildGenreWeightMatrix`, `buildTechVibe`, `buildWeightEntropy`).
+- `GET /api/films/:id/similar?limit=12`: сильные якоря (режиссёр, сценарист,
+  композитор, актёр), повышенный порог и демпфирование для совпадений только по
+  жанру, вес популярности снижен до 0.12.
+
+### Списки
+
+- Модели `List`, `ListItem`, `Favorite`, `ImportJob`; миграции
+  `009-lists-favorites-indexes`, `010-list-import-jobs`, `011-list-official-index`.
+- `src/routes/lists.routes.js` — `/api/lists`: каталог, `/featured`, `/official`,
+  CRUD списка, элементы и «на позицию N», клонирование (`/:id/clone`),
+  CSV-экспорт (`/:id/export`, формат Letterboxd: `tmdbID, Title, Year, Review`).
+- Импорт из Letterboxd: `/api/lists/import/preview|apply|retry` и `DELETE` —
+  preview сохраняет `ImportJob` и ничего не пишет в список; apply создаёт
+  недостающие фильмы через TMDB и идемпотентен по `(listId, filmId)`, есть повтор
+  матчинга после сбоя TMDB, отмена, админский `ownerUserId`, лимит 1 МБ.
+- `GET/PUT /api/users/:id/favorites` — ровно 5 слотов с правами владельца/админа
+  (`src/utils/favorites.js`).
+- Утилиты `listCsv`, `listQuery`, `listView`, `listAccess`; официальные списки
+  редакции и бэкдроп первого фильма в `filmPayload`.
+
+### Проверка
+
+- `tests/recommendations.test.js` — контракт карты вкуса на 6 сценариев;
+  `weightProfile` — пустой профиль, расхождение схем, честный fallback.
+- `tests/lists.test.js` — CRUD, порядок, клонирование, экспорт и права;
+  `tests/list-import.test.js` — preview/apply/повтор/отмена импорта CSV.
 
 ## Релизная цепочка — поиск, соцграф, SEO и изображения
 
