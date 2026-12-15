@@ -1,12 +1,13 @@
 // Формы ответа списков. Ровно один слой, который решает, какие поля уходят
 // наружу: документы List/ListItem в JSON не отдаются.
-const { withPosterUrl } = require('./poster');
+const { withPosterUrl, buildPosterUrl } = require('./poster');
 const { pickFields } = require('./filmFields');
 const { canEditList, canViewList, isListOwner } = require('./listAccess');
 
-// Карточке списка нужен только постер и подпись; тяжёлые credits/media не
-// читаем. Популярные поля совпадают с FILM_FIELDS.card.
-const LIST_FILM_SELECT = 'tmdbId title year poster posterPath posterColor genres likesCount';
+// Карточке списка нужен только постер и подпись, плюс первый широкий кадр:
+// он становится фоном шапки страницы списка. Популярные поля совпадают с
+// FILM_FIELDS.card; media читаем точечно, только вложенные кадры.
+const LIST_FILM_SELECT = 'tmdbId title year poster posterPath posterColor genres likesCount media.backdrops.filePath media.backdrops.lang';
 
 function userSummary(user) {
   if (!user) return null;
@@ -20,9 +21,26 @@ function userSummary(user) {
   };
 }
 
+// Первый кадр без языка обычно без надписей, поэтому он лучше подходит
+// в фон. Если языковых меток нет, берём первый доступный.
+function listFilmBackdrop(film, req) {
+  const backdrops = Array.isArray(film?.media?.backdrops)
+    ? film.media.backdrops.filter(item => item && item.filePath)
+    : [];
+  const backdrop = backdrops.find(item => !item.lang) || backdrops[0];
+  if (!backdrop) return {};
+  return {
+    backdropPath: backdrop.filePath,
+    backdropUrl: buildPosterUrl(backdrop.filePath, 'w1280', req)
+  };
+}
+
 function toListFilm(film, req) {
   if (!film) return null;
-  return withPosterUrl(pickFields(film, 'card'), req);
+  return {
+    ...withPosterUrl(pickFields(film, 'card'), req),
+    ...listFilmBackdrop(film, req)
+  };
 }
 
 function toListItem(item, req) {
@@ -59,6 +77,7 @@ function toListSummary(list, { owner, curator, itemsCount, viewer } = {}) {
     description: list.description || '',
     isPublic: list.isPublic === true,
     isFeatured: list.isFeatured === true,
+    isOfficial: list.isOfficial === true,
     owner: ownerSummary,
     curator: curatorSummary,
     displayCurator: curatorSummary || ownerSummary,

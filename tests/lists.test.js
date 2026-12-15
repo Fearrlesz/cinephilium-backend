@@ -153,10 +153,17 @@ test('создание списка: гость 401, владелец 201, featu
   assert.equal(featured.status, 403);
   assert.equal(featured.json.error.code, 'FORBIDDEN');
 
+  const official = await call('/api/lists', {
+    method: 'POST', token, body: { title: 'От редакции', isOfficial: true }
+  });
+  assert.equal(official.status, 403);
+  assert.equal(official.json.error.code, 'FORBIDDEN');
+
   const list = await createList(owner, { description: 'Описание', isPublic: true });
   assert.equal(list.title, 'Мой список');
   assert.equal(list.isPublic, true);
   assert.equal(list.isFeatured, false);
+  assert.equal(list.isOfficial, false);
   assert.equal(list.owner.nickname, owner.nickname);
   assert.equal(list.displayCurator.id, String(owner._id));
   assert.equal(list.canEdit, true);
@@ -165,6 +172,16 @@ test('создание списка: гость 401, владелец 201, featu
   const admin = await createUser({ isAdmin: true });
   const adminFeatured = await createList(admin, { title: 'Выбор редакции', isFeatured: true, isPublic: true });
   assert.equal(adminFeatured.isFeatured, true);
+
+  const adminOfficial = await createList(admin, {
+    title: 'Официальный список', isOfficial: true, isPublic: true
+  });
+  assert.equal(adminOfficial.isOfficial, true);
+  assert.equal(adminOfficial.isFeatured, false);
+
+  // Админ тоже может вести личный список без официального статуса.
+  const adminPersonal = await createList(admin, { title: 'Личный список админа', isPublic: true });
+  assert.equal(adminPersonal.isOfficial, false);
 });
 
 test('видимость: приватный список видит только владелец и админ (404 остальным)', async () => {
@@ -220,6 +237,11 @@ test('редактирование: владелец/админ; ownerId неи�
   });
   assert.equal(deniedFeatured.status, 403);
 
+  const deniedOfficial = await call(`/api/lists/${list._id}`, {
+    method: 'PATCH', token: ownerToken, body: { isOfficial: true }
+  });
+  assert.equal(deniedOfficial.status, 403);
+
   const patched = await call(`/api/lists/${list._id}`, {
     method: 'PATCH',
     token: ownerToken,
@@ -249,10 +271,17 @@ test('редактирование: владелец/админ; ownerId неи�
   assert.equal(curatorCannotEdit.status, 403);
 
   const adminPatch = await call(`/api/lists/${list._id}`, {
-    method: 'PATCH', token: adminToken, body: { isFeatured: true }
+    method: 'PATCH', token: adminToken, body: { isFeatured: true, isOfficial: true }
   });
   assert.equal(adminPatch.status, 200);
   assert.equal(adminPatch.json.list.isFeatured, true);
+  assert.equal(adminPatch.json.list.isOfficial, true);
+
+  // Official-списком после назначения управляет только админ.
+  const ownerAfterOfficial = await call(`/api/lists/${list._id}`, {
+    method: 'PATCH', token: ownerToken, body: { isOfficial: false }
+  });
+  assert.equal(ownerAfterOfficial.status, 403);
 
   // Featured-списком после назначения управляет только админ.
   const ownerAfterFeatured = await call(`/api/lists/${list._id}`, {
@@ -295,7 +324,15 @@ test('элементы: добавление, дубль 409, заметка, «
   const token = signAccessToken(owner._id);
   const list = await createList(owner, { isPublic: true });
   const [a, b, c] = await Promise.all([
-    createFilm('Первый'), createFilm('Второй'), createFilm('Третий')
+    createFilm('Первый', {
+      media: {
+        backdrops: [
+          { filePath: '/first-en.jpg', lang: 'en' },
+          { filePath: '/first-neutral.jpg' }
+        ]
+      }
+    }),
+    createFilm('Второй'), createFilm('Третий')
   ]);
 
   const first = await addItem(list._id, token, a._id);
@@ -303,6 +340,10 @@ test('элементы: добавление, дубль 409, заметка, «
   assert.equal(first.json.item.position, 1);
   assert.equal(first.json.item.film.title, 'Первый');
   assert.ok(first.json.item.film.posterUrl !== undefined || first.json.item.film.posterPath !== undefined);
+  // Шапка списка берёт широкий кадр первого фильма; кадр без языковой
+  // метки предпочтительнее, потому что на нём обычно нет надписей.
+  assert.equal(first.json.item.film.backdropPath, '/first-neutral.jpg');
+  assert.match(String(first.json.item.film.backdropUrl), /first-neutral\.jpg/);
 
   const duplicate = await addItem(list._id, token, a._id);
   assert.equal(duplicate.status, 409);
@@ -399,6 +440,7 @@ test('клонирование: любой авторизованный, коп�
   assert.equal(copy.description, 'Описание');
   assert.equal(copy.isPublic, false);
   assert.equal(copy.isFeatured, false);
+  assert.equal(copy.isOfficial, false);
   assert.equal(copy.curator, null);
   assert.equal(copy.owner.id, String(cloner._id));
   assert.equal(copy.canEdit, true);
@@ -491,6 +533,65 @@ test('featured-подборка: только публичные featured, св�
 
   const byOwner = await call(`/api/lists?ownerId=${owner._id}`, { token });
   assert.ok(byOwner.json.lists.length >= 2);
+});
+
+test('official-витрина: официальные видны гостю, official=1, запрет приватности и прав', async () => {
+  const owner = await createUser();
+  const admin = await createUser({ isAdmin: true });
+  const token = signAccessToken(owner._id);
+  const adminToken = signAccessToken(admin._id);
+
+  const userList = await createList(owner, { title: 'Пользовательский', isPublic: true });
+  const official = await createList(admin, {
+    title: 'От редакции', isPublic: true, isOfficial: true
+  });
+  // Официальный список не может быть приватным: приватность не должна
+  // скрывать витрину редакции от гостя, поэтому isPublic включается сам.
+  const second = await createList(admin, {
+    title: 'Второй официальный', isPublic: false, isOfficial: true
+  });
+  assert.equal(second.isPublic, true);
+
+  const guestCatalog = await call('/api/lists/official');
+  assert.equal(guestCatalog.status, 200);
+  assert.deepEqual(
+    guestCatalog.json.lists.map(item => item.title).sort(),
+    ['Второй официальный', 'От редакции']
+  );
+  assert.equal(guestCatalog.json.lists[0].isOfficial, true);
+
+  const adminCatalog = await call('/api/lists/official', { token: adminToken });
+  assert.equal(adminCatalog.json.lists.length, 2);
+
+  const byQuery = await call('/api/lists?official=1');
+  assert.equal(byQuery.json.lists.length, 2);
+  assert.ok(byQuery.json.lists.every(item => item.isOfficial === true));
+
+  // Официальные списки выше обычных в общем каталоге.
+  const all = await call('/api/lists');
+  assert.equal(all.json.lists[0].isOfficial, true);
+  assert.equal(all.json.lists[1].isOfficial, true);
+  assert.ok(all.json.lists.findIndex(item => item.id === String(userList._id)) > 1);
+
+  // Фильм, добавленный в официальный список, находится через filmId.
+  const film = await createFilm('В официальном');
+  await addItem(official._id, adminToken, film._id);
+  const byFilm = await call(`/api/lists?filmId=${film._id}`);
+  assert.deepEqual(byFilm.json.lists.map(item => item.title), ['От редакции']);
+
+  // Снять официальный статус можно, но сделать официальный список приватным — нет.
+  const denyPrivate = await call(`/api/lists/${official._id}`, {
+    method: 'PATCH', token: adminToken, body: { isPublic: false }
+  });
+  assert.equal(denyPrivate.status, 400);
+  assert.equal(denyPrivate.json.error.code, 'VALIDATION_ERROR');
+
+  // Пользователь не может пометить свой список официальным.
+  const mine = await createList(owner, { title: 'Почти официальный', isPublic: true });
+  const denied = await call(`/api/lists/${mine._id}`, {
+    method: 'PATCH', token, body: { isOfficial: true }
+  });
+  assert.equal(denied.status, 403);
 });
 
 // ─────────────────────────── ЛЮБИМЫЕ ФИЛЬМЫ ───────────────────────────

@@ -638,7 +638,8 @@ async function performWrites({
       title: target.title,
       description: '',
       isPublic: false,
-      isFeatured: false
+      isFeatured: false,
+      isOfficial: false
     }], session ? { session } : {});
     list = created[0];
     progress.createdListId = list._id;

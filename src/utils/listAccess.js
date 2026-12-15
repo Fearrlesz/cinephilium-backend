@@ -18,13 +18,15 @@ function isListAdmin(viewer) {
 }
 
 /**
- * Видимость списка: публичный — всем, приватный — владельцу и админу.
+ * Видимость списка: публичный и официальный — всем, приватный — владельцу и
+ * админу. Официальный список — витрина редакции, поэтому приватность его не
+ * скрывает: иначе гость увидел бы пустой раздел «От редакции».
  * Скрытый список отвечает 404, а не 403: иначе по коду ответа можно перебирать
  * чужие приватные id.
  */
 function canViewList(viewer, list) {
   if (!list) return false;
-  if (list.isPublic === true) return true;
+  if (list.isPublic === true || list.isOfficial === true) return true;
   return isListOwner(viewer, list) || isListAdmin(viewer);
 }
 
@@ -33,15 +35,18 @@ function assertCanViewList(viewer, list) {
   return list;
 }
 
-/** Редактирование: владелец или админ. Featured-списком управляет только админ. */
+/** Редактирование: владелец или админ. Featured- и official-списками управляет только админ. */
 function canEditList(viewer, list) {
   if (!list) return false;
-  if (list.isFeatured === true && !isListAdmin(viewer)) return false;
+  if ((list.isFeatured === true || list.isOfficial === true) && !isListAdmin(viewer)) return false;
   return isListOwner(viewer, list) || isListAdmin(viewer);
 }
 
 function assertCanEditList(viewer, list) {
   if (!list) throw new ForbiddenError('Список не найден');
+  if (list.isOfficial === true && !isListAdmin(viewer)) {
+    throw new ForbiddenError('Официальным списком редакции управляет только админ');
+  }
   if (list.isFeatured === true && !isListAdmin(viewer)) {
     throw new ForbiddenError('Featured-списком управляет только админ');
   }

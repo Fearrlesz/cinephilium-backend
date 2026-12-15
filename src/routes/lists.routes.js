@@ -228,6 +228,13 @@ router.get('/featured', asyncHandler(async (req, res) => {
   res.json(await fetchLists({ viewer, query: req.query, featuredOnly: true }));
 }));
 
+// GET /api/lists/official — официальные списки редакции.
+// Объявлен ДО /:id, иначе "official" попадёт в :id.
+router.get('/official', asyncHandler(async (req, res) => {
+  const viewer = await resolveViewer(req);
+  res.json(await fetchLists({ viewer, query: req.query, officialOnly: true }));
+}));
+
 // ─────────────────────────── ИМПОРТ ИЗ LETTERBOXD ───────────────────────────
 //
 // Три шага: preview → apply | cancel. Preview создаёт только ImportJob и
@@ -288,6 +295,12 @@ router.post('/', writeLimiter, authenticate, asyncHandler(async (req, res) => {
   if (body.isFeatured === true && !req.isAdmin) {
     throw new ForbiddenError('Featured-списки может создавать только админ');
   }
+  if (body.isOfficial !== undefined && !isBoolean(body.isOfficial)) {
+    throw new ValidationError('isOfficial должен быть true или false');
+  }
+  if (body.isOfficial === true && !req.isAdmin) {
+    throw new ForbiddenError('Официальные списки редакции может создавать только админ');
+  }
 
   const curatorId = (await readCuratorId(body.curatorId)) ?? null;
 
@@ -297,8 +310,11 @@ router.post('/', writeLimiter, authenticate, asyncHandler(async (req, res) => {
     curatorId,
     title,
     description,
-    isPublic: body.isPublic === true,
-    isFeatured: body.isFeatured === true
+    // Официальный список — публичная витрина редакции: приватность ему
+    // не положена, иначе гость увидел бы пустой раздел «От редакции».
+    isPublic: body.isPublic === true || body.isOfficial === true,
+    isFeatured: body.isFeatured === true,
+    isOfficial: body.isOfficial === true
   });
 
   const viewer = authViewer(req);
@@ -316,7 +332,7 @@ router.get('/:id', validateObjectId('id'), asyncHandler(async (req, res, next) =
   res.json({ list: await listDetail(list, viewer, req) });
 }));
 
-// PATCH /api/lists/:id — title/description/isPublic/curatorId (+isFeatured админу).
+// PATCH /api/lists/:id — title/description/isPublic/curatorId (+isFeatured/isOfficial админу).
 // ownerId/createdBy не меняются: даже если клиент прислал их, они игнорируются.
 router.patch('/:id', writeLimiter, authenticate, validateObjectId('id'), asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
@@ -347,6 +363,20 @@ router.patch('/:id', writeLimiter, authenticate, validateObjectId('id'), asyncHa
     }
     updates.isFeatured = body.isFeatured;
   }
+
+  if (body.isOfficial !== undefined) {
+    if (!isBoolean(body.isOfficial)) throw new ValidationError('isOfficial должен быть true или false');
+    if (!req.isAdmin) {
+      throw new ForbiddenError('Официальными списками редакции управляет только админ');
+    }
+    updates.isOfficial = body.isOfficial;
+  }
+
+  const nextOfficial = updates.isOfficial !== undefined ? updates.isOfficial : list.isOfficial === true;
+  if (nextOfficial && updates.isPublic === false) {
+    throw new ValidationError('Официальный список не может быть приватным');
+  }
+  if (nextOfficial) updates.isPublic = true;
 
   const updated = await List.findByIdAndUpdate(
     list._id,
@@ -387,7 +417,9 @@ router.post('/:id/clone', writeLimiter, authenticate, validateObjectId('id'), as
     // Копия приватна: клонирование публичного списка не должно само публиковать
     // чужую подборку от вашего имени.
     isPublic: false,
-    isFeatured: false
+    isFeatured: false,
+    // Официальный статус не наследуется: копия — личный список клонировавшего.
+    isOfficial: false
   });
 
   const sourceItems = await ListItem.find({ listId: source._id }).sort({ position: 1, _id: 1 }).lean();

@@ -11,6 +11,10 @@ const mongoose = require('mongoose');
 // отдельным полем, чтобы будущий перенос владения не терял историю.
 // curatorId — необязательная атрибуция: на карточке показываем куратора, если
 // он задан, иначе владельца. Куратор НЕ получает прав на редактирование.
+// isOfficial — официальный список команды (редакции). Флаг ставит только админ,
+// но владение остаётся у конкретного аккаунта: личный список админа и список
+// «от редакции» — разные вещи. isFeatured независим: официальный список тоже
+// может попасть в «Выбор редакции».
 const listSchema = new mongoose.Schema({
   ownerId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -48,6 +52,11 @@ const listSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  // Официальный список редакции. Флаг ставит только админ (проверка в роуте).
+  isOfficial: {
+    type: Boolean,
+    default: false
+  },
   createdAt: {
     type: Date,
     default: Date.now
@@ -63,6 +72,8 @@ listSchema.index({ ownerId: 1, updatedAt: -1 });
 listSchema.index({ isPublic: 1, updatedAt: -1 });
 // Featured-подборка: isFeatured + isPublic, сортировка по свежести.
 listSchema.index({ isFeatured: 1, isPublic: 1, updatedAt: -1 });
+// Официальные списки редакции: isOfficial + isPublic, сортировка по свежести.
+listSchema.index({ isOfficial: 1, isPublic: 1, updatedAt: -1 });
 // Карточка куратора (на будущее) и проверка существования пользователя.
 listSchema.index({ curatorId: 1 });
 

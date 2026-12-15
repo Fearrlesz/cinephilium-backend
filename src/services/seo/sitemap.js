@@ -22,6 +22,7 @@ const MAX_URLS_PER_FILE = 45000;
 const STATIC_PAGES = [
   { path: '/', changefreq: 'daily', priority: '1.0' },
   { path: '/catalog', changefreq: 'daily', priority: '0.9' },
+  { path: '/editorial', changefreq: 'weekly', priority: '0.8' },
   { path: '/top', changefreq: 'weekly', priority: '0.8' },
   { path: '/critic', changefreq: 'weekly', priority: '0.6' },
   { path: '/about', changefreq: 'monthly', priority: '0.5' },

@@ -141,7 +141,7 @@ after(async () => {
 
 test('миграция дважды подряд не падает и пишет манифест один раз', async () => {
   const first = await runMigrations({ logger: silent });
-  assert.equal(first.length, 10);
+  assert.equal(first.length, 11);
   assert.deepEqual(
     first.map(item => item.name),
     [
@@ -154,7 +154,8 @@ test('миграция дважды подряд не падает и пишет
       '007-user-read-indexes',
       '008-search-indexes',
       '009-lists-favorites-indexes',
-      '010-list-import-jobs'
+      '010-list-import-jobs',
+      '011-list-official-index'
     ]
   );
   assert.equal(first[0].status, 'applied');
@@ -169,6 +170,7 @@ test('миграция дважды подряд не падает и пишет
   assert.equal(first[7].status, 'applied');
   assert.equal(first[8].status, 'applied');
   assert.equal(first[9].status, 'applied');
+  assert.equal(first[10].status, 'applied');
 
   const second = await runMigrations({ logger: silent });
   assert.ok(
@@ -272,7 +274,7 @@ test('004 не удаляет индексы, которых нет в схем�
 
 test('dry-run не создаёт индексы и не пишет манифест', async () => {
   const results = await runMigrations({ dryRun: true, logger: silent });
-  assert.equal(results.length, 10);
+  assert.equal(results.length, 11);
   assert.ok(results.every(item => item.status === 'dry-run'));
   assert.equal(results[0].status, 'dry-run');
   assert.equal(results[1].status, 'dry-run');
@@ -531,4 +533,23 @@ test('010 создаёт индексы import jobs; повторный apply �
   const again = await migration.up({ logger: silent });
   assert.deepEqual(again.importjobs.toCreate, []);
   assert.deepEqual(again.importjobs.created, []);
+});
+
+// 011: витрина «От редакции» не должна сканировать всю коллекцию lists.
+test('011 создаёт индекс официальных списков; повторный apply — no-op', async () => {
+  const migration = require('../migrations/011-list-official-index');
+
+  const dry = await migration.up({ dryRun: true, logger: silent });
+  assert.equal(dry.lists.toCreate.length, 1);
+  assert.deepEqual(await listIndexes(List), [], 'dry-run не должен создавать индексы');
+
+  const applied = await migration.up({ logger: silent });
+  assert.equal(applied.lists.created.length, 1);
+
+  const keys = new Map((await listIndexes(List)).map(index => [keyOf(index), index]));
+  assert.ok(keys.has('isOfficial:1,isPublic:1,updatedAt:-1'));
+
+  const again = await migration.up({ logger: silent });
+  assert.deepEqual(again.lists.toCreate, []);
+  assert.deepEqual(again.lists.created, []);
 });

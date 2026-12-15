@@ -10,15 +10,15 @@ function escapeRegex(value) {
 }
 
 /**
- * Фильтр видимости каталога: публичные + свои. Админ видит все — иначе он не
- * сможет управлять featured/приватными списками из общего экрана.
+ * Фильтр видимости каталога: публичные, официальные + свои. Админ видит все —
+ * иначе он не сможет управлять featured/приватными списками из общего экрана.
  */
 function visibilityFilter(viewer) {
   if (viewer?.isAdmin) return {};
   if (viewer?.viewerId) {
-    return { $or: [{ isPublic: true }, { ownerId: viewer.viewerId }] };
+    return { $or: [{ isPublic: true }, { isOfficial: true }, { ownerId: viewer.viewerId }] };
   }
-  return { isPublic: true };
+  return { $or: [{ isPublic: true }, { isOfficial: true }] };
 }
 
 function combine(base, extra) {
@@ -32,11 +32,20 @@ function combine(base, extra) {
  *
  * featured=true — только featured. Для не-админа featured всегда публичные:
  * приватный featured-список не должен светиться в публичной подборке.
+ * officialOnly — только официальные списки редакции. Отдельного условия
+ * isPublic нет: официальный список по правилу всегда публичен, а видимость
+ * уже учтена в visibilityFilter.
  * ownerId — списки конкретного пользователя (вкладка профиля).
  * filmId — списки, в которых есть фильм («Входит в списки»).
  */
-async function buildListsFilter({ viewer, query = {}, featuredOnly = false } = {}) {
+async function buildListsFilter({ viewer, query = {}, featuredOnly = false, officialOnly = false } = {}) {
   let filter = visibilityFilter(viewer);
+
+  if (officialOnly) {
+    filter = combine(filter, { isOfficial: true });
+  } else if (query.official === '1' || query.official === 'true') {
+    filter = combine(filter, { isOfficial: true });
+  }
 
   if (featuredOnly) {
     filter = combine(filter, { isFeatured: true });
@@ -99,13 +108,13 @@ async function hydrateListSummaries(lists, viewer) {
   }));
 }
 
-async function fetchLists({ viewer, query = {}, featuredOnly = false } = {}) {
+async function fetchLists({ viewer, query = {}, featuredOnly = false, officialOnly = false } = {}) {
   const { page, limit, skip } = parsePaging(query);
-  const filter = await buildListsFilter({ viewer, query, featuredOnly });
+  const filter = await buildListsFilter({ viewer, query, featuredOnly, officialOnly });
 
   const [lists, total] = await Promise.all([
     List.find(filter)
-      .sort({ isFeatured: -1, updatedAt: -1, _id: -1 })
+      .sort({ isOfficial: -1, isFeatured: -1, updatedAt: -1, _id: -1 })
       .skip(skip)
       .limit(limit)
       .lean(),
