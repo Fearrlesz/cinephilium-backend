@@ -16,7 +16,13 @@ const TMDB_BASE = 'https://image.tmdb.org/t/p/w500';
 const FETCH_TIMEOUT_MS = 2500;
 const MAX_BYTES = 4 * 1024 * 1024;
 
-const cache = new LruCache(120);
+// DECISION: data URI — base64-строка, поэтому ограничиваем и число записей,
+// и байты (12 МБ). Без бюджета по байтам кэш постеров рос вместе с числом
+// открытых карточек и добавлял процессу десятки мегабайт сверх лимита Layero.
+const cache = new LruCache(120, {
+  maxBytes: 12 * 1024 * 1024,
+  sizeOf: value => (typeof value === 'string' ? value.length : 0)
+});
 
 function posterCacheKey(path) {
   return `poster:${path}`;

@@ -27,7 +27,11 @@ const HEIGHT = 630;
 // деплоя не приходится ждать, пока истечёт Cache-Control у мессенджеров.
 const CARD_VERSION = 1;
 
-const cache = new LruCache(200, { maxBytes: 96 * 1024 * 1024, sizeOf: value => value.png.length });
+// DECISION: 80 карточек / 12 МБ на кэш. Раньше было 200 карточек / 96 МБ;
+// вместе filmCard + reviewCard + кэш постеров это выходило за 256 МБ Layero
+// Free и роняло процесс (wasm OOM → 503). Карточки редко запрашиваются в
+// таком объёме, а immutable-кэш у мессенджеров и CDN всё равно основой.
+const cache = new LruCache(80, { maxBytes: 12 * 1024 * 1024, sizeOf: value => value.png.length });
 
 /** Склонение «оценка/оценки/оценок» — на карточке числа небольшие. */
 function votesLabel(count) {

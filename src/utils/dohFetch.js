@@ -2,14 +2,25 @@
 //
 // В России api.themoviedb.org отдаётся локальными резолверами как 127.0.0.1,
 // хотя сам CloudFront-адрес доступен. Поэтому, если обычный fetch упал с
-// сетевой ошибкой, резолвим A-записи через Cloudflare DoH и подключаемся к
-// полученному IP, сохраняя исходный Hostname для TLS/SNI и заголовка Host.
+// сетевой ошибкой, резолвим A-записи через DoH и подключаемся к полученному IP,
+// сохраняя исходный Hostname для TLS/SNI и заголовка Host.
+//
+// DECISION: DoH-провайдеры адресуем по доменным именам и даём их резолвить
+// системному DNS, а не прибиваем bootstrap-IP (1.1.1.1 / 1.0.0.1). На Layero
+// (РФ) обращение к 1.1.1.1 перехватывается и возвращает тот же отравленный
+// 127.0.0.1, тогда как cloudflare-dns.com, dns.nextdns.io и dns.sb через
+// системный DNS отдают настоящие адреса CloudFront. Список — по убыванию
+// надёжности: следующий провайдер пробуется, только если предыдущий не ответил
+// или вернул только loopback/private-адреса.
 
 const https = require('node:https');
 const net = require('node:net');
 
-const DOH_HOST = 'cloudflare-dns.com';
-const DOH_BOOTSTRAP_IPS = ['1.1.1.1', '1.0.0.1'];
+const DOH_PROVIDERS = [
+  { name: 'cloudflare-dns.com', url: 'https://cloudflare-dns.com/dns-query' },
+  { name: 'dns.nextdns.io', url: 'https://dns.nextdns.io/dns-query' },
+  { name: 'dns.sb', url: 'https://dns.sb/dns-query' }
+];
 const DOH_TIMEOUT_MS = 4000;
 const RESOLVE_MIN_TTL_MS = 60_000;
 const RESOLVE_MAX_TTL_MS = 10 * 60_000;
@@ -19,11 +30,20 @@ const resolveCache = new Map();
 
 function isUsableIpv4(value) {
   if (!net.isIPv4(value)) return false;
-  if (value === '0.0.0.0' || value.startsWith('127.')) return false;
-  if (value.startsWith('10.') || value.startsWith('169.254.')) return false;
-  if (value.startsWith('192.168.')) return false;
-  const second = Number(value.split('.')[1]);
-  if (value.startsWith('172.') && second >= 16 && second <= 31) return false;
+  const octets = value.split('.').map(Number);
+  const [first, second] = octets;
+  if (first === 0 || first === 10 || first === 127) return false;
+  if (first === 169 && second === 254) return false;
+  if (first === 172 && second >= 16 && second <= 31) return false;
+  if (first === 192 && second === 168) return false;
+  // CGNAT, документационные, benchmark- и multicast/reserved диапазоны:
+  // такой ответ DoH — заведомо не публичный адрес TMDB.
+  if (first === 100 && second >= 64 && second <= 127) return false;
+  if (first === 192 && second === 0 && octets[2] === 2) return false;
+  if (first === 198 && (second === 18 || second === 19)) return false;
+  if (first === 198 && second === 51 && octets[2] === 100) return false;
+  if (first === 203 && second === 0 && octets[2] === 113) return false;
+  if (first >= 224) return false;
   return true;
 }
 
@@ -138,32 +158,38 @@ function requestOnce(url, { headers = {}, lookup, timeoutMs, signal } = {}) {
   });
 }
 
-async function resolveViaDoh(hostname) {
+async function resolveViaDoh(hostname, { signal } = {}) {
   const now = Date.now();
   const cached = resolveCache.get(hostname);
   if (cached && cached.expiresAt > now) return cached.ips;
 
   let lastError = null;
-  for (const ip of DOH_BOOTSTRAP_IPS) {
+  for (const provider of DOH_PROVIDERS) {
+    if (signal?.aborted) {
+      const error = new Error('The operation was aborted');
+      error.name = 'AbortError';
+      throw error;
+    }
+
     try {
       const query = new URLSearchParams({ name: hostname, type: 'A' });
       const raw = await requestOnce(
-        `https://${DOH_HOST}/dns-query?${query.toString()}`,
+        `${provider.url}?${query.toString()}`,
         {
           headers: { accept: 'application/dns-json' },
-          lookup: fixedLookup(ip),
-          timeoutMs: DOH_TIMEOUT_MS
+          timeoutMs: DOH_TIMEOUT_MS,
+          signal
         }
       );
 
       if (raw.status !== 200) {
-        throw new Error(`DoH HTTP ${raw.status}`);
+        throw new Error(`DoH ${provider.name} HTTP ${raw.status}`);
       }
 
       const data = JSON.parse(raw.body.toString('utf8'));
       const { ips, ttlSec } = parseDohAnswer(data);
       if (ips.length === 0) {
-        throw new Error(`DoH не вернул A-записи для ${hostname}`);
+        throw new Error(`DoH ${provider.name} не вернул публичные A-записи для ${hostname}`);
       }
 
       const ttlMs = Math.min(
@@ -174,6 +200,7 @@ async function resolveViaDoh(hostname) {
       return ips;
     } catch (error) {
       lastError = error;
+      if (signal?.aborted || error?.name === 'AbortError') throw error;
     }
   }
 
@@ -218,7 +245,7 @@ async function fetchViaDoh(url, {
 
   const ips = net.isIP(parsed.hostname)
     ? [parsed.hostname]
-    : await resolveViaDoh(parsed.hostname);
+    : await resolveViaDoh(parsed.hostname, { signal });
 
   let lastError = null;
   for (const ip of ips) {
@@ -245,7 +272,9 @@ function clearDohCache() {
 
 module.exports = {
   fetchViaDoh,
+  resolveViaDoh,
   clearDohCache,
   parseDohAnswer,
-  isUsableIpv4
+  isUsableIpv4,
+  DOH_PROVIDERS
 };

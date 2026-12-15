@@ -25,6 +25,46 @@ const TMDB_RETRY_BASE_MS = 500;
 const TMDB_RETRY_MAX_MS = 5000;
 
 let dohFallbackLogged = false;
+let relayFallbackLogged = false;
+
+// Релей живёт в Vercel-функции фронтенда (api/tmdb-relay.js): оттуда TMDB
+// доступен напрямую, в отличие от Layero в РФ. Явный TMDB_RELAY_URL важнее;
+// если он не задан — берём <origin CLIENT_URL>/api/tmdb-relay для https-фронта.
+// Это избавляет от обязательного ручного добавления переменной в панель хостинга.
+function resolveRelayBaseUrl() {
+  const explicit = text(process.env.TMDB_RELAY_URL);
+  if (explicit) {
+    try {
+      const url = new URL(explicit);
+      return url.protocol === 'https:' || url.protocol === 'http:' ? explicit : '';
+    } catch {
+      return '';
+    }
+  }
+
+  const clientUrl = text(process.env.CLIENT_URL);
+  if (!clientUrl) return '';
+  try {
+    const url = new URL(clientUrl);
+    if (url.protocol !== 'https:') return '';
+    if (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1') {
+      return '';
+    }
+    return `${url.origin}/api/tmdb-relay`;
+  } catch {
+    return '';
+  }
+}
+
+function buildRelayUrl(relayBase, targetUrl) {
+  const base = text(relayBase);
+  if (!base) return '';
+  const target = new URL(String(targetUrl));
+  const relay = new URL(base);
+  const path = target.pathname.replace(/^\/3(?=\/)/, '');
+  relay.searchParams.set('p', `${path}${target.search}`);
+  return relay.toString();
+}
 
 function canFallbackToDoh(error, signal) {
   if (process.env.NODE_ENV === 'test') return false;
@@ -127,9 +167,62 @@ async function tmdbGet(path, {
     url.searchParams.set('api_key', auth.value);
   }
 
-  // Таймаут, чтобы запросы не зависали на Render.
-  // В РФ DNS отдаёт api.themoviedb.org как 127.0.0.1, поэтому при сетевой
-  // ошибке обычного fetch повторяем запрос через Cloudflare DoH (см. dohFetch).
+  // Таймаут, чтобы запросы не зависали на Render. В РФ DNS отдаёт
+  // api.themoviedb.org как 127.0.0.1, поэтому при сетевой ошибке обычного
+  // fetch пробуем релей на Vercel (api/tmdb-relay), а если он не настроен
+  // или недоступен — DoH-резолв и подключение по IP (см. dohFetch).
+  const fetchViaFallback = async (targetUrl, requestHeaders, signal) => {
+    let relayResponse = null;
+    const relayUrl = buildRelayUrl(resolveRelayBaseUrl(), targetUrl);
+    if (relayUrl) {
+      try {
+        const response = await fetch(relayUrl, { headers: requestHeaders, signal });
+        const contentType = response?.headers?.get?.('content-type') || '';
+        const jsonResponse = !contentType || /json/i.test(contentType);
+        if (jsonResponse && response.status < 500) {
+          if (!relayFallbackLogged) {
+            relayFallbackLogged = true;
+            console.warn('⚠️ TMDB: прямой fetch не прошёл, использую релей Vercel');
+          }
+          return response;
+        }
+        if (jsonResponse) {
+          // 5xx самого релея/апстрима: оставляем ответ как запасной вариант,
+          // но сначала пробуем DoH — прямой IP может ответить быстрее.
+          relayResponse = response;
+          console.warn(
+            `⚠️ TMDB relay ответил ${response.status}, переключаюсь на DNS-over-HTTPS`
+          );
+        } else {
+          console.warn(
+            `⚠️ TMDB relay вернул не JSON (${contentType}), переключаюсь на DNS-over-HTTPS`
+          );
+        }
+      } catch (error) {
+        if (signal?.aborted || error?.name === 'AbortError') throw error;
+        console.warn(
+          `⚠️ TMDB relay недоступен (${error?.code || error?.message}), переключаюсь на DNS-over-HTTPS`
+        );
+      }
+    }
+
+    if (!dohFallbackLogged) {
+      dohFallbackLogged = true;
+      console.warn('⚠️ TMDB: прямой fetch не прошёл, использую DNS-over-HTTPS');
+    }
+    try {
+      return await fetchViaDoh(targetUrl.toString(), {
+        headers: requestHeaders,
+        timeoutMs: TMDB_TIMEOUT_MS,
+        signal
+      });
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') throw error;
+      if (relayResponse) return relayResponse;
+      throw error;
+    }
+  };
+
   const fetchTmdb = async (targetUrl, requestHeaders) => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), TMDB_TIMEOUT_MS);
@@ -138,15 +231,7 @@ async function tmdbGet(path, {
         return await fetch(targetUrl, { headers: requestHeaders, signal: controller.signal });
       } catch (error) {
         if (!canFallbackToDoh(error, controller.signal)) throw error;
-        if (!dohFallbackLogged) {
-          dohFallbackLogged = true;
-          console.warn('⚠️ TMDB: прямой fetch не прошёл, использую DNS-over-HTTPS');
-        }
-        return await fetchViaDoh(targetUrl.toString(), {
-          headers: requestHeaders,
-          timeoutMs: TMDB_TIMEOUT_MS,
-          signal: controller.signal
-        });
+        return await fetchViaFallback(targetUrl, requestHeaders, controller.signal);
       }
     } finally {
       clearTimeout(timeoutId);
@@ -693,5 +778,7 @@ module.exports = {
   findMovieByImdb,
   buildCreateFields,
   buildEnrichment,
+  buildRelayUrl,
+  resolveRelayBaseUrl,
   ENRICHABLE_FIELDS
 };

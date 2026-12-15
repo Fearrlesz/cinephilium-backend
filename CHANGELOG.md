@@ -2,6 +2,22 @@
 
 **Дата и время среза: 15.12.2026 (Europe/Moscow, UTC+03:00)**
 
+## Исправление — TMDB и стабильность после переезда на Layero (15.12.2026)
+
+- TMDB API: цепочка прямой `fetch` → релей Vercel `api/tmdb-relay` (`TMDB_RELAY_URL`
+  или `<origin CLIENT_URL>/api/tmdb-relay`) → DoH-фолбэк. Это чинит поиск/импорт
+  на Layero, где `api.themoviedb.org` резолвится в `127.0.0.1`; релей принимает тот же
+  `Authorization`/`api_key` и путь `/search/...`.
+- `src/utils/dohFetch.js`: DoH-провайдеры (`cloudflare-dns.com`, `dns.nextdns.io`,
+  `dns.sb`) резолвятся системным DNS вместо прибитых `1.1.1.1`/`1.0.0.1` (на Layero
+  они тоже отдавали отравленный `127.0.0.1`); loopback/private-ответы и TTL-кэш
+  сохранены.
+- Стабильность Layero Free (256 МБ): кэши `/api/tmdb-image` (48 → 16 МБ), OG-карточек
+  (96 → 12 МБ каждая) и OG-постеров (12 МБ) ужаты; загрузки постеров ограничены
+  шестью параллельными; `satori`/`resvg` грузятся лениво. Это устраняет wasm OOM,
+  из-за которого Layero отдавал 503 без CORS-заголовков (ложный «CORS Missing Allow Origin»).
+- Тесты: `tests/tmdb-relay.test.js`, `tests/doh-fetch.test.js`; документация env/деплоя.
+
 ## 6.2.0 — списки, карта вкуса на 15 критериях и точное «похожее»
 
 **Дата: 15.12.2026.**

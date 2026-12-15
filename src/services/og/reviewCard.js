@@ -18,7 +18,9 @@ const WIDTH = 1200;
 const HEIGHT = 630;
 const CARD_VERSION = 1;
 
-const cache = new LruCache(200, { maxBytes: 96 * 1024 * 1024, sizeOf: value => value.png.length });
+// Тот же бюджет, что у filmCard: два кэша по 12 МБ укладываются в 256 МБ
+// Layero Free вместе с прокси постеров и базовым процессом.
+const cache = new LruCache(80, { maxBytes: 12 * 1024 * 1024, sizeOf: value => value.png.length });
 
 /** Оценка автора: combinedScore уже в шкале 0–100, на карточке — «8,4». */
 function formatAuthorScore(value) {

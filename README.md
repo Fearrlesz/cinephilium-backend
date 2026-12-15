@@ -67,6 +67,7 @@ npm start                 # http://localhost:3000/api/health
 | `PORT` | 3000 | |
 | `CORS_ORIGIN` | `CLIENT_URL` или `http://localhost:3000` | список origin через запятую |
 | `CLIENT_URL` | — | база для ссылки сброса пароля, должна указывать на фронт |
+| `TMDB_RELAY_URL` | `<origin CLIENT_URL>/api/tmdb-relay` для https-фронта | релей к TMDB (Vercel-функция `api/tmdb-relay`); пусто — выводится из `CLIENT_URL`. Нужен бэкенду в РФ: `api.themoviedb.org` там резолвится в `127.0.0.1` |
 | `JWT_ACCESS_TTL` | `12h` | срок access-токена; 12 часов переживают F5 на браузерах, блокирующих сторонние cookie |
 | `JWT_REFRESH_TTL_DAYS` | `30` | срок refresh-сессии; продлевается при каждом `/auth/refresh` (скользящий) |
 | `COOKIE_SAMESITE` | `none` в проде (с `Secure`), иначе `lax` | `lax`/`strict` — когда `/api` отдаётся с того же origin, что и фронт (rewrite на Vercel): cookie становится first-party |
@@ -1186,6 +1187,21 @@ npm run reconcile:film-stats
    берётся из `REACT_APP_API_URL` без `/api`).
 2. Домен фронта должен совпадать с `CORS_ORIGIN` и `CLIENT_URL` на бэкенде, иначе
    CORS заблокирует запросы, а ссылка сброса пароля уйдёт не туда.
+
+**TMDB на хостинге в РФ (Layero):**
+
+1. `api.themoviedb.org` там отдаётся локальным DNS как `127.0.0.1`, а `image.tmdb.org`
+   недоступен. Поэтому запросы к TMDB API идут по цепочке: прямой `fetch` → релей
+   `api/tmdb-relay` на Vercel (`TMDB_RELAY_URL` или выводится из `CLIENT_URL`) →
+   DNS-over-HTTPS через `cloudflare-dns.com` / `dns.nextdns.io` / `dns.sb` с отбрасыванием
+   loopback-ответов (`src/utils/dohFetch.js`). Провайдеры DoH резолвятся системным DNS,
+   прибитые `1.1.1.1` не используются: на Layero они тоже возвращают `127.0.0.1`.
+2. Отдельно менять env на Layero не обязательно: при `CLIENT_URL=https://<фронт на Vercel>`
+   релей уже известен. Если релей на другом домене — задайте `TMDB_RELAY_URL` через
+   `layero env set` или панель (не через `PUT /env`: он заменяет весь набор переменных).
+3. Прокси постеров использует `wsrv.nl` как фолбэк и ограничивает параллельные загрузки;
+   кэши (`/api/tmdb-image`, OG-картинки, постеры OG) ужаты под лимит 256 МБ Layero Free.
+   `satori`/`resvg` грузятся лениво, только при первом рендере OG-картинки.
 
 **Регистрация:** почта и SMTP не используются. По умолчанию `REGISTRATION_MODE=invite` —
 сначала создай первого админа командой `npm run create-admin -- <никнейм>` (регистрация

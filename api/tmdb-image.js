@@ -88,12 +88,15 @@ const MAX_IMAGE_BYTES = 5_000_000;
 // Постеры одинаковые у всех посетителей, а каждая промашка кэша — это поход
 // в TMDB из процесса Render. Держим небольшой LRU в памяти инстанса: он
 // экономит и трафик, и время ответа (TTFB падает с ~1 с до единиц мс).
-const CACHE_MAX_BYTES = 48 * 1024 * 1024;
-// Независимый потолок на каждый формат: один «тяжёлый» avif не должен
-// вытеснить все jpg. Общий лимит 48 МБ при этом остаётся главным — сумма
-// четырёх форматов намеренно не выделяется, иначе инстанс Render 512 МБ
-// уйдёт в swap.
-const CACHE_MAX_BYTES_PER_FORMAT = 48 * 1024 * 1024;
+//
+// DECISION: 16 МБ на Layero Free (256 МБ RSS на весь процесс). Старые 48 МБ
+// на формат вместе с кэшами OG-картинок (по 96 МБ) и постеров OG выводили
+// процесс за лимит контейнера: V8 падал на выделении wasm-памяти, Layero
+// отвечал 503 без CORS, и браузер показывал «CORS Missing Allow Origin».
+const CACHE_MAX_BYTES = 16 * 1024 * 1024;
+// Независимый потолок на каждый формат: один «тяжёлый» формат не должен
+// вытеснить все jpg. Общий лимит 16 МБ при этом остаётся главным.
+const CACHE_MAX_BYTES_PER_FORMAT = 16 * 1024 * 1024;
 const cache = new Map();
 let cacheBytes = 0;
 const formatBytes = new Map();
@@ -103,6 +106,34 @@ const formatBytes = new Map();
 const inflight = new Map();
 // Отдельно от inflight: исходник общий для всех форматов, кодирование — нет.
 const downloads = new Map();
+
+// Страница фильма/поиска просит сразу десятки уникальных постеров. Без
+// ограничения Node открывает столько TLS-соединений и буферов, сколько
+// пришло запросов: на 0.25 vCPU и 256 МБ это CPU-шторм и риск OOM. Шесть
+// параллельных загрузок совпадают с лимитом браузера на origin и не дают
+// очереди расти бесконечно (ожидающие ждут своей очереди без таймаута).
+const MAX_CONCURRENT_DOWNLOADS = 6;
+let activeDownloads = 0;
+const downloadQueue = [];
+
+function withDownloadSlot(task) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      activeDownloads += 1;
+      Promise.resolve()
+        .then(task)
+        .then(resolve, reject)
+        .finally(() => {
+          activeDownloads -= 1;
+          const next = downloadQueue.shift();
+          if (next) next();
+        });
+    };
+
+    if (activeDownloads < MAX_CONCURRENT_DOWNLOADS) run();
+    else downloadQueue.push(run);
+  });
+}
 
 // Постеры кэшируются как `immutable` на год, поэтому ошибку прокси нельзя
 // отдавать с тем же кэшированием: иначе 502 из-за временного сбоя TMDB
@@ -300,29 +331,31 @@ async function fetchImageCandidate(url, signal) {
 }
 
 async function downloadImage(size, path) {
-  let lastError = null;
+  return withDownloadSlot(async () => {
+    let lastError = null;
 
-  for (const url of tmdbImageCandidates(size, path)) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    for (const url of tmdbImageCandidates(size, path)) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
 
-    try {
-      return await fetchImageCandidate(url, controller.signal);
-    } catch (error) {
-      if (error.code) {
-        lastError = error;
-      } else if (controller.signal.aborted || error.name === 'AbortError') {
-        lastError = imageError('TIMEOUT');
-      } else {
-        lastError = imageError('UPSTREAM');
+      try {
+        return await fetchImageCandidate(url, controller.signal);
+      } catch (error) {
+        if (error.code) {
+          lastError = error;
+        } else if (controller.signal.aborted || error.name === 'AbortError') {
+          lastError = imageError('TIMEOUT');
+        } else {
+          lastError = imageError('UPSTREAM');
+        }
+        if (lastError.code === 'NOT_FOUND') break;
+      } finally {
+        clearTimeout(timeout);
       }
-      if (lastError.code === 'NOT_FOUND') break;
-    } finally {
-      clearTimeout(timeout);
     }
-  }
 
-  throw lastError || imageError('UPSTREAM');
+    throw lastError || imageError('UPSTREAM');
+  });
 }
 
 // `auto` разрешается по Accept один раз до кэша. Если sharp не установился,

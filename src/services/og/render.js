@@ -4,10 +4,25 @@
 // @resvg/resvg-js растеризует его в PNG. Обе библиотеки нативные/без браузера,
 // поэтому картинка генерируется за десятки миллисекунд и не требует Chromium —
 // важно для Render, где puppeteer не влезает в память инстанса.
+//
+// DECISION: satori и resvg грузятся лениво, только при первом рендере OG.
+// satori тянет за собой wasm-движок раскладки и harfbuzz (плюс компилирует
+// wasm-код при первом вызове), а обычные API-запросы OG-картинок не трогают.
+// На Layero Free (256 МБ) лишние десятки мегабайт в базовом процессе — это
+// запас, которого не хватало при пиковой загрузке постеров.
 
-const satori = require('satori').default;
-const { Resvg } = require('@resvg/resvg-js');
 const { loadFonts } = require('./fonts');
+
+let loadedRenderer = null;
+
+function loadRenderer() {
+  if (loadedRenderer) return loadedRenderer;
+  loadedRenderer = {
+    satori: require('satori').default,
+    Resvg: require('@resvg/resvg-js').Resvg
+  };
+  return loadedRenderer;
+}
 
 /**
  * Рендерит элемент в PNG-буфер.
@@ -16,6 +31,7 @@ const { loadFonts } = require('./fonts');
  * @returns {Promise<Buffer>}
  */
 async function renderPng(element, { width, height }) {
+  const { satori, Resvg } = loadRenderer();
   let svg;
 
   try {

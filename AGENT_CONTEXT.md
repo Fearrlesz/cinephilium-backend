@@ -20,7 +20,9 @@
 
 - Бэкенд: Node.js + Express 5 + MongoDB (Mongoose 9), JWT, bcrypt, TMDB.
 - Фронтенд: отдельный репозиторий, React 18 (CRA 5), Vercel.
-- Прод: Render (API), MongoDB Atlas, Vercel (фронт).
+- Прод: Layero (API, РФ), MongoDB Atlas, Vercel (фронт).
+  TMDB API с Layero идёт через релей `api/tmdb-relay` на Vercel (`TMDB_RELAY_URL`
+  или выводится из `CLIENT_URL`), фолбэк — DoH через системный DNS (`src/utils/dohFetch.js`).
 - Документация версии: backend `README.md` / `CHANGELOG.md` (сейчас 6.2.0).
 
 ### Ключевые продуктовые правила
@@ -378,9 +380,11 @@ npm run test:vibe         # только B1, поднимает in-memory MongoD
 `ADMIN_SECRET_KEY` и хотя бы один из `TMDB_API_KEY` / `TMDB_READ_TOKEN`.
 Полный список — `.env.example`.
 
-Деплой: Render, Build `npm ci --omit=dev` (иначе поставится dev-зависимость
-`mongodb-memory-server`), Start `npm start`. Env для прода: `NODE_ENV=production`,
-`COOKIE_SECURE=true`, `CORS_ORIGIN=https://<фронт>`, `CLIENT_URL=https://<фронт>`.
+Деплой: Layero (RF) или Render/любой Node-хостинг, Build `npm ci --omit=dev` (иначе
+поставится dev-зависимость `mongodb-memory-server`), Start `npm start`. Env для прода:
+`NODE_ENV=production`, `COOKIE_SECURE=true`, `CORS_ORIGIN=https://<фронт>`,
+`CLIENT_URL=https://<фронт>`. Для Layero релей TMDB берётся из `CLIENT_URL`
+(`<origin>/api/tmdb-relay`), переопределяется `TMDB_RELAY_URL`.
 `JWT_ACCESS_TTL` оставить `12h` (или не задавать). Если фронт и API на разных
 доменах, refresh-cookie — сторонняя: `SameSite=None + Secure + Partitioned`
 (CHIPS, поддерживают Chrome/Edge); Safari/Firefox её всё равно порежут, поэтому
