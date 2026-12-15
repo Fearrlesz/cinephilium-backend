@@ -9,6 +9,8 @@
 // (нет сети, TMDB ответил 404, sharp не установился) возвращает '' — импорт
 // фильма не должен падать из-за декоративного поля.
 
+const { tmdbImageCandidates } = require('../../utils/tmdbImageCandidates');
+
 const TMDB_IMAGE_BASE = 'https://image.tmdb.org/t/p';
 const COLOR_TIMEOUT_MS = 5000;
 const MAX_COLOR_IMAGE_BYTES = 512 * 1024;
@@ -30,32 +32,36 @@ async function computePosterColor(posterPath) {
     return '';
   }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), COLOR_TIMEOUT_MS);
+  for (const url of tmdbImageCandidates('w92', posterPath)) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), COLOR_TIMEOUT_MS);
 
-  try {
-    const response = await fetch(`${TMDB_IMAGE_BASE}/w92${posterPath}`, { signal: controller.signal });
-    if (!response.ok) return '';
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) continue;
 
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length === 0 || buffer.length > MAX_COLOR_IMAGE_BYTES) return '';
+      const buffer = Buffer.from(await response.arrayBuffer());
+      if (buffer.length === 0 || buffer.length > MAX_COLOR_IMAGE_BYTES) continue;
 
-    // resize(1,1) с fit: 'fill' — это среднее по всей площади; RGBA→RGB,
-    // иначе альфа-канал даст прозрачный «цвет» на постерах с полями.
-    const { data, info } = await sharp(buffer, { failOn: 'none' })
-      .resize(1, 1, { fit: 'fill' })
-      .removeAlpha()
-      .raw()
-      .toBuffer({ resolveWithObject: true });
+      // resize(1,1) с fit: 'fill' — это среднее по всей площади; RGBA→RGB,
+      // иначе альфа-канал даст прозрачный «цвет» на постерах с полями.
+      const { data, info } = await sharp(buffer, { failOn: 'none' })
+        .resize(1, 1, { fit: 'fill' })
+        .removeAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
 
-    if (info.channels < 3 || data.length < 3) return '';
-    const color = hexOfRedGreenBlue(data[0], data[1], data[2]);
-    return HEX_COLOR.test(color) ? color : '';
-  } catch {
-    return '';
-  } finally {
-    clearTimeout(timeout);
+      if (info.channels < 3 || data.length < 3) continue;
+      const color = hexOfRedGreenBlue(data[0], data[1], data[2]);
+      if (HEX_COLOR.test(color)) return color;
+    } catch {
+      // Пробуем следующий адрес; если все недоступны — вернём ''.
+    } finally {
+      clearTimeout(timeout);
+    }
   }
+
+  return '';
 }
 
 module.exports = { computePosterColor, HEX_COLOR };

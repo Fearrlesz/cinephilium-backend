@@ -10,6 +10,7 @@
 // просто не появится — карточка соберётся без него, это штатный сценарий.
 
 const { LruCache } = require('./lru');
+const { tmdbImageCandidates } = require('../../utils/tmdbImageCandidates');
 
 const TMDB_BASE = 'https://image.tmdb.org/t/p/w500';
 const FETCH_TIMEOUT_MS = 2500;
@@ -60,22 +61,28 @@ async function loadPosterDataUri(posterPath) {
 
   let dataUri = '';
 
-  try {
-    const response = await fetch(TMDB_BASE + path, {
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      headers: { accept: 'image/*' }
-    });
+  for (const url of tmdbImageCandidates('w500', path)) {
+    try {
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        headers: { accept: 'image/*' }
+      });
 
-    if (response.ok) {
-      const buffer = Buffer.from(await response.arrayBuffer());
-      const contentType = response.headers.get('content-type') || 'image/jpeg';
-      if (buffer.length > 0 && buffer.length <= MAX_BYTES) {
-        dataUri = `data:${contentType.split(';')[0]};base64,${buffer.toString('base64')}`;
+      if (response.ok) {
+        const buffer = Buffer.from(await response.arrayBuffer());
+        const contentType = response.headers.get('content-type') || 'image/jpeg';
+        if (
+          contentType.startsWith('image/') &&
+          buffer.length > 0 &&
+          buffer.length <= MAX_BYTES
+        ) {
+          dataUri = `data:${contentType.split(';')[0]};base64,${buffer.toString('base64')}`;
+          break;
+        }
       }
+    } catch {
+      // Нет сети до этого адреса — пробуем следующий (или оставляем без постера).
     }
-  } catch {
-    // Нет сети до TMDB — не ошибка для OG: композиция без постера.
-    dataUri = '';
   }
 
   // Кэшируем и неудачу: иначе каждый запрос к тому же фильму снова ждёт таймаут.

@@ -7,6 +7,7 @@
 // (`api/`), поэтому он не зависит от express-специфичных вещей.
 
 const crypto = require('node:crypto');
+const { tmdbImageCandidates } = require('../src/utils/tmdbImageCandidates');
 
 // Форматы отдачи. `auto` выбирается по Accept и не хранится в кэше как
 // отдельный формат — он разрешается в конкретный (webp/jpg) до ключа.
@@ -272,44 +273,56 @@ function sendDegradedImage(req, res, entry, varyAccept) {
   res.end(entry.buffer);
 }
 
-async function downloadImage(size, path) {
-  const url = `https://image.tmdb.org/t/p/${size}${path}`;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+async function fetchImageCandidate(url, signal) {
+  const upstream = await fetch(url, { signal });
 
-  try {
-    const upstream = await fetch(url, { signal: controller.signal });
-
-    if (!upstream.ok) {
-      throw imageError(upstream.status === 404 ? 'NOT_FOUND' : 'UPSTREAM');
-    }
-
-    const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
-    if (!contentType.startsWith('image/')) {
-      throw imageError('INVALID_CONTENT');
-    }
-
-    const contentLength = upstream.headers.get('content-length');
-    if (contentLength !== null && Number(contentLength) > MAX_IMAGE_BYTES) {
-      throw imageError('TOO_LARGE');
-    }
-
-    if (!upstream.body) throw imageError('UPSTREAM');
-
-    const buffer = Buffer.from(await upstream.arrayBuffer());
-    if (buffer.length === 0) throw imageError('UPSTREAM');
-    if (buffer.length > MAX_IMAGE_BYTES) throw imageError('TOO_LARGE');
-
-    return { buffer, contentType, etag: etagFor(buffer), format: 'jpg' };
-  } catch (error) {
-    if (error.code) throw error;
-    if (controller.signal.aborted || error.name === 'AbortError') {
-      throw imageError('TIMEOUT');
-    }
-    throw imageError('UPSTREAM');
-  } finally {
-    clearTimeout(timeout);
+  if (!upstream.ok) {
+    throw imageError(upstream.status === 404 ? 'NOT_FOUND' : 'UPSTREAM');
   }
+
+  const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+  if (!contentType.startsWith('image/')) {
+    throw imageError('INVALID_CONTENT');
+  }
+
+  const contentLength = upstream.headers.get('content-length');
+  if (contentLength !== null && Number(contentLength) > MAX_IMAGE_BYTES) {
+    throw imageError('TOO_LARGE');
+  }
+
+  if (!upstream.body) throw imageError('UPSTREAM');
+
+  const buffer = Buffer.from(await upstream.arrayBuffer());
+  if (buffer.length === 0) throw imageError('UPSTREAM');
+  if (buffer.length > MAX_IMAGE_BYTES) throw imageError('TOO_LARGE');
+
+  return { buffer, contentType, etag: etagFor(buffer), format: 'jpg' };
+}
+
+async function downloadImage(size, path) {
+  let lastError = null;
+
+  for (const url of tmdbImageCandidates(size, path)) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+
+    try {
+      return await fetchImageCandidate(url, controller.signal);
+    } catch (error) {
+      if (error.code) {
+        lastError = error;
+      } else if (controller.signal.aborted || error.name === 'AbortError') {
+        lastError = imageError('TIMEOUT');
+      } else {
+        lastError = imageError('UPSTREAM');
+      }
+      if (lastError.code === 'NOT_FOUND') break;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  throw lastError || imageError('UPSTREAM');
 }
 
 // `auto` разрешается по Accept один раз до кэша. Если sharp не установился,
