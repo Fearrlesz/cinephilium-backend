@@ -17,6 +17,7 @@ const corsMiddleware = require('./config/cors');
 
 // Роуты
 const authRoutes     = require('./routes/auth.routes');
+const telegramRoutes = require('./routes/telegram.routes');
 const filmsRoutes    = require('./routes/films.routes');
 const commentsRoutes = require('./routes/comments.routes');
 const reviewsRoutes  = require('./routes/reviews.routes');
@@ -98,6 +99,13 @@ app.get('/api/poster/:size/*path', imageLimiter, (req, res) => {
 // как у постеров (imageLimiter), и монтируется до общего: один пост в канале
 // дёргает картинку десятки раз, общий лимит 200/мин на этом заканчивается.
 app.use('/api/og', imageLimiter, ogRoutes);
+
+// ===== TELEGRAM WEBHOOK =====
+// Монтируем ДО globalLimiter: Telegram шлёт обновления с небольшого пула IP,
+// и общий лимит на IP (200/мин) при активном боте начал бы отвечать 429 —
+// Telegram ретраил бы апдейты и дублировал сообщения. Защита у маршрута своя:
+// секрет в X-Telegram-Bot-Api-Secret-Token.
+app.use('/api/telegram', express.json({ limit: '256kb' }), telegramRoutes);
 
 app.use(globalLimiter);                       // 2. общий лимит запросов
 // Импорт CSV: файл до 1 МБ, но в JSON-обёртке. Отдельный парсер стоит ДО

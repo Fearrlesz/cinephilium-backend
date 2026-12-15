@@ -15,7 +15,7 @@ if (!JWT_REFRESH_SECRET) missingEnv.push('JWT_REFRESH_SECRET');
 
 if (missingEnv.length > 0) {
   console.error(`❌ Отсутствуют обязательные переменные окружения: ${missingEnv.join(', ')}`);
-  console.error('   Добавьте их в настройках Render (Environment Variables)');
+  console.error('   Добавьте их в настройках хостинга (Environment Variables)');
   process.exit(1);
 }
 

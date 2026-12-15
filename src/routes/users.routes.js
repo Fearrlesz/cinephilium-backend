@@ -345,14 +345,15 @@ router.put('/me/privacy', authenticate, writeLimiter, asyncHandler(async (req, r
 // GET /api/users/me/notifications — настройки уведомлений и признак,
 // привязан ли Telegram. Объявлен ДО /:id, иначе "me" попадёт в :id.
 router.get('/me/notifications', authenticate, asyncHandler(async (req, res) => {
-  const user = await User.findById(req.userId).select('settings telegram');
+  const user = await User.findById(req.userId).select('settings telegram telegramChatId');
   if (!user) throw new NotFoundError('Пользователь не найден');
 
   res.json({
     ...notificationSettingsOf(user),
     // Фронтенд выключает тумблер дайджеста, если Telegram не указан: иначе
     // пользователь включает настройку, которая никогда не сработает.
-    telegramLinked: Boolean(String(user.telegram || '').trim())
+    // Аккаунты, созданные через Telegram-бота, хранят chat id, а не @handle.
+    telegramLinked: Boolean(String(user.telegram || '').trim() || user.telegramChatId)
   });
 }));
 
@@ -361,7 +362,7 @@ router.get('/me/notifications', authenticate, asyncHandler(async (req, res) => {
 // меняем только фактически изменившиеся значения, чтобы не плодить запись в
 // $set и не сбрасывать дефолты старых документов.
 router.put('/me/notifications', authenticate, writeLimiter, asyncHandler(async (req, res) => {
-  const user = await User.findById(req.userId).select('settings telegram');
+  const user = await User.findById(req.userId).select('settings telegram telegramChatId');
   if (!user) throw new NotFoundError('Пользователь не найден');
 
   const current = notificationSettingsOf(user);
@@ -385,7 +386,7 @@ router.put('/me/notifications', authenticate, writeLimiter, asyncHandler(async (
 
   res.json({
     ...next,
-    telegramLinked: Boolean(String(user.telegram || '').trim())
+    telegramLinked: Boolean(String(user.telegram || '').trim() || user.telegramChatId)
   });
 }));
 

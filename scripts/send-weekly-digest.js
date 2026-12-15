@@ -60,16 +60,26 @@ function clientBaseUrl() {
  * Пользователи, которым нужен дайджест в этот запуск.
  * Фильтрация по isValidTelegram в JS: в базе могут остаться мусорные handle.
  */
+function chatIdOf(user) {
+  const value = Number(user?.telegramChatId);
+  return Number.isFinite(value) && value !== 0 ? value : null;
+}
+
 async function collectRecipients(now = new Date()) {
+  // Получатели — те, у кого есть @handle (старые аккаунты) или chat_id
+  // (аккаунты, созданные/привязанные через Telegram-бота).
   const candidates = await User.find({
-    telegram: { $nin: ['', null] },
+    $or: [
+      { telegram: { $nin: ['', null] } },
+      { telegramChatId: { $nin: [null, 0] } }
+    ],
     'settings.notifications.telegram': { $ne: false }
-  }).select('_id nickname telegram settings').lean();
+  }).select('_id nickname telegram telegramChatId settings').lean();
 
   return candidates
     .filter(user => {
       const handle = normalizeTelegram(user.telegram);
-      if (!isValidTelegram(handle)) return false;
+      if (!chatIdOf(user) && !isValidTelegram(handle)) return false;
       if (!notificationSettingsOf(user).telegram) return false;
 
       const last = user.settings?.lastDigestAt
@@ -77,7 +87,15 @@ async function collectRecipients(now = new Date()) {
         : 0;
       return !last || now.getTime() - last >= MIN_DIGEST_INTERVAL_MS;
     })
-    .map(user => ({ ...user, telegram: normalizeTelegram(user.telegram) }));
+    .map(user => {
+      const handle = normalizeTelegram(user.telegram);
+      const chatId = chatIdOf(user);
+      return {
+        ...user,
+        telegram: handle || String(chatId),
+        telegramChatId: chatId
+      };
+    });
 }
 
 function pickTopEvents(events) {
@@ -145,12 +163,16 @@ async function buildDigestForUser(user, followingIds, { now, hiddenIds, baseUrl 
   };
 }
 
-async function sendTelegramMessage(handle, text, token) {
+async function sendTelegramMessage(handleOrChatId, text, token) {
+  // chat_id (числовой, в т.ч. отрицательный) надёжнее @handle: работает без
+  // публичного username и не требует, чтобы пользователь сам писал боту.
+  const raw = String(handleOrChatId);
+  const chatId = /^-?\d+$/.test(raw) ? raw : `@${raw}`;
   const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      chat_id: `@${handle}`,
+      chat_id: chatId,
       text,
       disable_web_page_preview: true
     })
@@ -240,7 +262,7 @@ async function sendWeeklyDigest({
     }
 
     try {
-      await sendTelegramMessage(user.telegram, digest.text, tokenValue);
+      await sendTelegramMessage(user.telegramChatId || user.telegram, digest.text, tokenValue);
       await User.updateOne(
         { _id: user._id },
         { $set: { 'settings.lastDigestAt': now } }

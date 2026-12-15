@@ -7,8 +7,15 @@ const Invite   = require('../models/Invite');
 const Session  = require('../models/Session');
 const BootstrapLock = require('../models/BootstrapLock');
 const { createAdminAccount } = require('../services/adminBootstrap');
-const { authLimiter, registerLimiter } = require('../middleware/security');
+const {
+  authLimiter,
+  registerLimiter,
+  telegramStartLimiter,
+  telegramPollLimiter
+} = require('../middleware/security');
 const { authenticate } = require('../middleware/auth');
+const telegramBot = require('../services/telegramBot');
+const telegramLogin = require('../services/telegramLogin');
 const {
   EXCLUSIVE_NICKNAME,
   REGISTRATION_MODE
@@ -148,9 +155,75 @@ router.get('/config', (req, res) => {
   res.json({
     registrationMode: REGISTRATION_MODE,
     inviteRequired: REGISTRATION_MODE === 'invite',
-    passwordResetRequiresAdmin: true
+    passwordResetRequiresAdmin: true,
+    // Вход и регистрация через Telegram-бота: включается только когда на
+    // бэкенде заданы бот, webhook и канал для проверки подписки.
+    telegramLogin: {
+      enabled: telegramBot.isTelegramLoginEnabled(),
+      botUsername: telegramBot.botUsername(),
+      channelUrl: telegramBot.channelUrl(),
+      channelLabel: telegramBot.channelLabel()
+    }
   });
 });
+
+// ─────────────────── ВХОД И РЕГИСТРАЦИЯ ЧЕРЕЗ TELEGRAM ───────────────────
+//
+// Регистрация «за подписку на канал»: сайт создаёт одноразовую попытку входа
+// и отдаёт deep-link на бота. Бот проверяет подписку и либо узнаёт старый
+// аккаунт по telegramId, либо спрашивает никнейм и создаёт новый. Сайт
+// опрашивает статус и в момент ready получает обычную сессию (тот же
+// accessToken + refresh-cookie, что и после входа по паролю).
+router.post('/telegram/start', telegramStartLimiter, asyncHandler(async (req, res) => {
+  if (!telegramBot.isTelegramLoginEnabled()) {
+    throw new AppError('TELEGRAM_LOGIN_DISABLED', 'Вход через Telegram пока не настроен', 503);
+  }
+
+  const consent = req.body?.consent;
+  if (!consent || consent.personalData !== true || consent.cookies !== true) {
+    throw new ValidationError('Нужно согласие на обработку персональных данных и использование cookie');
+  }
+
+  const { token, login } = await telegramLogin.createLoginRequest({ consent, ip: req.ip });
+  const username = telegramBot.botUsername();
+
+  return res.status(201).json({
+    token,
+    url: `https://t.me/${username}?start=${token}`,
+    botUsername: username,
+    channelUrl: telegramBot.channelUrl(),
+    expiresAt: login.expiresAt
+  });
+}));
+
+router.get('/telegram/status', telegramPollLimiter, asyncHandler(async (req, res) => {
+  const token = typeof req.query.token === 'string' ? req.query.token : '';
+  if (!token) throw new ValidationError('Не указан токен входа');
+
+  const ready = await telegramLogin.claimReadyLogin(token);
+  if (ready) {
+    const user = await User.findById(ready.userId);
+    if (!user) {
+      throw new AppError('TELEGRAM_LOGIN_FAILED', 'Не удалось завершить вход. Начните заново.', 410);
+    }
+    const accessToken = await issueTokens(user, req, res);
+    return res.json({
+      status: 'ready',
+      accessToken,
+      user: publicUser(user),
+      created: Boolean(ready.createdNewUser)
+    });
+  }
+
+  const current = await telegramLogin.findStatusByToken(token);
+  if (!current) {
+    throw new AppError('TELEGRAM_LOGIN_EXPIRED', 'Ссылка для входа устарела. Начните заново.', 410);
+  }
+  if (current.status === 'ready' || current.status === 'claimed') {
+    throw new AppError('TELEGRAM_LOGIN_USED', 'Ссылка для входа уже использована. Начните заново.', 410);
+  }
+  return res.json({ status: current.status });
+}));
 
 // POST /api/auth/register
 // Аккаунт создаётся сразу: почта не нужна и не подтверждается.

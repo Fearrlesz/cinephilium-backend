@@ -246,6 +246,32 @@ const registerLimiter = createLimiter({
   handler: rateLimitHandler('Слишком много регистраций с этого адреса. Попробуйте позже')
 });
 
+/* 4a-telegram. Старт входа через Telegram создаёт запись в базе, поэтому
+   ограничиваем по IP, как и обычную регистрацию. */
+const telegramStartLimiter = createLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: clientIp,
+  handler: rateLimitHandler('Слишком много попыток входа через Telegram. Попробуйте позже')
+});
+
+/* 4a-telegram-poll. Сайт опрашивает статус входа раз в несколько секунд,
+   пока человек подписывается на канал и придумывает никнейм. Ведро отдельное
+   и достаточно щедрое, чтобы один IP с несколькими вкладками не упирался в
+   лимит входа по паролю. */
+const telegramPollLimiter = createLimiter({
+  windowMs: 15 * 60 * 1000,
+  // Опрос раз в 2.5 с за 15 минут жизни ссылки — ~360 запросов на одну
+  // вкладку; запас на несколько вкладок и пользователей за одним NAT.
+  limit: 1200,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  keyGenerator: clientIp,
+  handler: rateLimitHandler('Слишком много запросов. Подождите немного')
+});
+
 /* 4b. Лимит на оценки с одного IP — тормозит накрутку с одной точки. */
 const ratingLimiter = createLimiter({
   windowMs: 60 * 60 * 1000,
@@ -381,6 +407,8 @@ module.exports = {
   authLimiter,
   writeLimiter,
   registerLimiter,
+  telegramStartLimiter,
+  telegramPollLimiter,
   ratingLimiter,
   contactLimiter,
   watchlistLimiter,

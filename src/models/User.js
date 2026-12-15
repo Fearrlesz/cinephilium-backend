@@ -78,6 +78,13 @@ const userSchema = new mongoose.Schema({
   avatar:         { type: String, default: '' },
   // Telegram без @ — показывается на странице «Связь с админами».
   telegram:       { type: String, default: '', trim: true, maxlength: 32 },
+  // Привязка к Telegram-аккаунту для входа через бота. Заполняется только
+  // при регистрации/входе через webhook (telegramId уникален среди аккаунтов).
+  telegramId:     { type: Number, default: undefined },
+  telegramChatId: { type: Number, default: undefined },
+  telegramUsername: { type: String, default: '', maxlength: 64 },
+  // Каким способом создан аккаунт: '' (никнейм+пароль) или 'telegram'.
+  registeredVia:  { type: String, default: '' },
   isAdmin:        { type: Boolean, default: false },
   // Какой инвайт открыл аккаунт — нужно, чтобы отслеживать фермы и отзывать доступ.
   invitedBy:      { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
@@ -119,5 +126,8 @@ userSchema.index(
 // DECISION: топ пользователей сортирует по totalPoints. Индекс снимает
 // blocking sort, чтобы $skip/$limit читали только нужную страницу.
 userSchema.index({ totalPoints: -1 });
+// Один Telegram-аккаунт — один пользователь. Sparse: у обычных аккаунтов
+// telegramId нет и в индекс они не попадают.
+userSchema.index({ telegramId: 1 }, { unique: true, sparse: true });
 
 module.exports = mongoose.model('User', userSchema);
