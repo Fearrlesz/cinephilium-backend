@@ -100,6 +100,15 @@ app.get('/api/poster/:size/*path', imageLimiter, (req, res) => {
 app.use('/api/og', imageLimiter, ogRoutes);
 
 app.use(globalLimiter);                       // 2. общий лимит запросов
+// Импорт CSV: файл до 1 МБ, но в JSON-обёртке. Отдельный парсер стоит ДО
+// глобального 100 КБ — иначе express.json отклонил бы файл раньше, чем роут
+// скажет понятное «CSV не должен превышать 1 МБ». Лимит 4 МБ с запасом
+// покрывает JSON-экранирование даже файла, целиком состоящего из кавычек;
+// реальный размер CSV проверяет сервис импорта.
+app.use(
+  ['/api/lists/import', '/api/admin/lists/import'],
+  express.json({ limit: '4mb' })
+);
 app.use(express.json({ limit: bodyLimit }));  // 3. парсинг тела с лимитом
 app.use(cookieParser());                       // 4. cookie для refresh-токенов
 app.use(noSqlSanitizer);                      // 5. санитайз ПОСЛЕ парсинга

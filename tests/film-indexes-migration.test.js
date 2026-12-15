@@ -33,6 +33,7 @@ let Person;
 let List;
 let ListItem;
 let Favorite;
+let ImportJob;
 let runMigrations;
 
 const silent = { log() {} };
@@ -117,11 +118,12 @@ before(async () => {
   List = require('../src/models/List');
   ListItem = require('../src/models/ListItem');
   Favorite = require('../src/models/Favorite');
+  ImportJob = require('../src/models/ImportJob');
   ({ runMigrations } = require('../scripts/migrate'));
 });
 
 beforeEach(async () => {
-  for (const Model of [Film, Comment, Review, User, Person, List, ListItem, Favorite]) {
+  for (const Model of [Film, Comment, Review, User, Person, List, ListItem, Favorite, ImportJob]) {
     await Model.collection.drop().catch(error => {
       if (error?.codeName !== 'NamespaceNotFound') throw error;
     });
@@ -139,7 +141,7 @@ after(async () => {
 
 test('миграция дважды подряд не падает и пишет манифест один раз', async () => {
   const first = await runMigrations({ logger: silent });
-  assert.equal(first.length, 9);
+  assert.equal(first.length, 10);
   assert.deepEqual(
     first.map(item => item.name),
     [
@@ -151,7 +153,8 @@ test('миграция дважды подряд не падает и пишет
       '006-film-title-lower',
       '007-user-read-indexes',
       '008-search-indexes',
-      '009-lists-favorites-indexes'
+      '009-lists-favorites-indexes',
+      '010-list-import-jobs'
     ]
   );
   assert.equal(first[0].status, 'applied');
@@ -165,6 +168,7 @@ test('миграция дважды подряд не падает и пишет
   assert.equal(first[6].status, 'applied');
   assert.equal(first[7].status, 'applied');
   assert.equal(first[8].status, 'applied');
+  assert.equal(first[9].status, 'applied');
 
   const second = await runMigrations({ logger: silent });
   assert.ok(
@@ -268,7 +272,7 @@ test('004 не удаляет индексы, которых нет в схем�
 
 test('dry-run не создаёт индексы и не пишет манифест', async () => {
   const results = await runMigrations({ dryRun: true, logger: silent });
-  assert.equal(results.length, 9);
+  assert.equal(results.length, 10);
   assert.ok(results.every(item => item.status === 'dry-run'));
   assert.equal(results[0].status, 'dry-run');
   assert.equal(results[1].status, 'dry-run');
@@ -506,4 +510,25 @@ test('009 создаёт индексы списков и favorites; повто�
   assert.deepEqual(again.lists.created, []);
   assert.deepEqual(again.listitems.created, []);
   assert.deepEqual(again.favorites.created, []);
+});
+
+// 010: TTL брошенных превью. Без индекса коллекция importjobs растёт
+// бесконечно; индекс по userId нужен для истории импортов пользователя.
+test('010 создаёт индексы import jobs; повторный apply — no-op', async () => {
+  const migration = require('../migrations/010-list-import-jobs');
+
+  const dry = await migration.up({ dryRun: true, logger: silent });
+  assert.equal(dry.importjobs.toCreate.length, 2);
+  assert.deepEqual(await listIndexes(ImportJob), [], 'dry-run не должен создавать индексы');
+
+  const applied = await migration.up({ logger: silent });
+  assert.equal(applied.importjobs.created.length, 2);
+
+  const keys = new Map((await listIndexes(ImportJob)).map(index => [keyOf(index), index]));
+  assert.equal(keys.get('expiresAt:1').expireAfterSeconds, 0, 'TTL превью должен чистить базу');
+  assert.ok(keys.has('userId:1,createdAt:-1'));
+
+  const again = await migration.up({ logger: silent });
+  assert.deepEqual(again.importjobs.toCreate, []);
+  assert.deepEqual(again.importjobs.created, []);
 });

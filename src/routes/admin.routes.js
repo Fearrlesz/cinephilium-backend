@@ -8,7 +8,7 @@ const Comment = require('../models/Comment');
 const Review  = require('../models/Review');
 const Event   = require('../models/Event');
 const { authenticate, isAdmin } = require('../middleware/auth');
-const { adminSecretLimiter } = require('../middleware/security');
+const { adminSecretLimiter, writeLimiter } = require('../middleware/security');
 const { addPoints, removePointsByAction } = require('../utils/points');
 const { incCounter } = require('../utils/counters');
 const { createEvent, updateAchievements } = require('../utils/helpers');
@@ -17,6 +17,7 @@ const { generateInviteCode, hashToken, generateResetToken } = require('../utils/
 const { normalizeTelegram, isValidTelegram } = require('../utils/telegram');
 const ContactRequest = require('../models/ContactRequest');
 const Film = require('../models/Film');
+const { previewImport } = require('../services/listImport');
 const { ENRICHABLE_FIELDS } = require('../services/tmdb/filmPayload');
 const { PASSWORD_RESET_TTL_MIN, INVITE_TTL_DAYS } = require('../config/env');
 const { parsePaging, paginationMeta } = require('../utils/paging');
@@ -69,22 +70,19 @@ async function notifyCommentApproved(comment) {
   }
 }
 
-// POST /api/admin/lists/import — импорт CSV в список от имени ownerUserId.
+// POST /api/admin/lists/import — предпросмотр импорта CSV от имени ownerUserId.
 //
-// DECISION: в этом прогоне импорт возвращает 501 намеренно. Матчинг строк по
-// tmdbId и автосоздание фильмов через TMDB — отдельная задача: без TMDB нельзя
-// честно импортировать фильм, которого нет в каталоге, а молча создавать
-// «фильм с названием и годом» запрещено продуктовыми правилами.
-router.post('/lists/import', authenticate, isAdmin, asyncHandler(async (_req, _res, next) => {
-  next(new AppError('NOT_IMPLEMENTED', 'Импорт CSV списка пока не реализован', 501, {
-    plan: [
-      'Принять multipart CSV и ownerUserId; проверить права админа.',
-      'Разобрать колонки Letterboxd: tmdbID, Title, Year, Review (опционально imdbID, Directors, Rating, Rating10, WatchedDate, Rewatch, Tags).',
-      'Сматчить каждую строку с Film по tmdbId; при отсутствии — отдельной задачей создать фильм через TMDB.',
-      'Создать List (ownerId = ownerUserId, createdBy = админ) и ListItem в порядке строк; note = Review.',
-      'Вернуть отчёт: created / matched / skipped / errors по строкам.'
-    ]
-  }));
+// DECISION: админский роут — тонкая обёртка над общим сервисом. Он нужен,
+// чтобы админ мог создать новый список для пользователя (ownerUserId), не
+// входя в его аккаунт. Для существующего списка достаточно /api/lists/import/
+// preview: админ и так проходит assertCanEditList. Применение и отмена — те же
+// /api/lists/import/:id/apply и DELETE.
+router.post('/lists/import', writeLimiter, authenticate, isAdmin, asyncHandler(async (req, res) => {
+  const result = await previewImport({
+    viewer: { viewerId: req.userId, isAdmin: true },
+    body: req.body || {}
+  });
+  res.status(200).json(result);
 }));
 
 // POST /api/admin/make — активация админа через секретный ключ

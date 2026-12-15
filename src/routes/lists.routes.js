@@ -33,6 +33,12 @@ const {
   toListItem
 } = require('../utils/listView');
 const { buildLetterboxdCsv, exportFilename } = require('../utils/listCsv');
+const {
+  previewImport,
+  retryImport,
+  applyImport,
+  cancelImport
+} = require('../services/listImport');
 
 const asyncHandler = require('../utils/asyncHandler');
 const {
@@ -220,6 +226,51 @@ router.get('/', asyncHandler(async (req, res) => {
 router.get('/featured', asyncHandler(async (req, res) => {
   const viewer = await resolveViewer(req);
   res.json(await fetchLists({ viewer, query: req.query, featuredOnly: true }));
+}));
+
+// ─────────────────────────── ИМПОРТ ИЗ LETTERBOXD ───────────────────────────
+//
+// Три шага: preview → apply | cancel. Preview создаёт только ImportJob и
+// ничего не пишет в список; apply — единственная операция, меняющая lists/
+// listitems/films. Объявлены ДО /:id, чтобы "import" не попал в :id.
+
+// POST /api/lists/import/preview — разобрать CSV и показать матчинг.
+router.post('/import/preview', writeLimiter, authenticate, asyncHandler(async (req, res) => {
+  const result = await previewImport({
+    viewer: authViewer(req),
+    body: req.body || {}
+  });
+  res.status(200).json(result);
+}));
+
+// POST /api/lists/import/:importId/retry — повторить матчинг ненайденных строк.
+router.post('/import/:importId/retry', writeLimiter, authenticate, asyncHandler(async (req, res) => {
+  res.json(await retryImport({
+    viewer: authViewer(req),
+    importId: req.params.importId
+  }));
+}));
+
+// POST /api/lists/import/:importId/apply — применить предпросмотр.
+router.post('/import/:importId/apply', writeLimiter, authenticate, asyncHandler(async (req, res) => {
+  const result = await applyImport({
+    viewer: authViewer(req),
+    importId: req.params.importId
+  });
+
+  res.json({
+    list: result.list ? await listDetail(result.list, authViewer(req), req) : null,
+    report: result.report,
+    alreadyApplied: result.alreadyApplied === true
+  });
+}));
+
+// DELETE /api/lists/import/:importId — отменить предпросмотр.
+router.delete('/import/:importId', writeLimiter, authenticate, asyncHandler(async (req, res) => {
+  res.json(await cancelImport({
+    viewer: authViewer(req),
+    importId: req.params.importId
+  }));
 }));
 
 // POST /api/lists — создать список. Владелец — текущий пользователь.

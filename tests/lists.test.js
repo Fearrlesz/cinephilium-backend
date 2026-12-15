@@ -593,9 +593,10 @@ test('favorites: 5 слотов, публичное чтение, PUT тольк
 
 // ─────────────────────────── АДМИНСКИЙ ИМПОРТ ───────────────────────────
 
-test('POST /api/admin/lists/import: 401 гость, 403 не-админ, 501 с планом админу', async () => {
+test('POST /api/admin/lists/import: 401 гость, 403 не-админ, валидация и preview админу', async () => {
   const owner = await createUser();
   const admin = await createUser({ isAdmin: true });
+  const film = await createFilm('Фильм для импорта');
 
   const guest = await call('/api/admin/lists/import', { method: 'POST', body: {} });
   assert.equal(guest.status, 401);
@@ -605,11 +606,26 @@ test('POST /api/admin/lists/import: 401 гость, 403 не-админ, 501 с 
   });
   assert.equal(notAdmin.status, 403);
 
-  const adminCall = await call('/api/admin/lists/import', {
-    method: 'POST', token: signAccessToken(admin._id), body: {}
+  // Без ownerUserId админ не может создать новый список: непонятно, чей он.
+  const noOwner = await call('/api/admin/lists/import', {
+    method: 'POST',
+    token: signAccessToken(admin._id),
+    body: { csv: 'tmdbID,Title\n1,Фильм\n' }
   });
-  assert.equal(adminCall.status, 501);
-  assert.equal(adminCall.json.error.code, 'NOT_IMPLEMENTED');
-  assert.ok(Array.isArray(adminCall.json.error.details.plan));
-  assert.ok(adminCall.json.error.details.plan.length > 0);
+  assert.equal(noOwner.status, 400);
+
+  const csv = [
+    'tmdbID,Title,Year,Review',
+    `${film.tmdbId},Фильм для импорта,2001,Заметка`
+  ].join('\n');
+  const preview = await call('/api/admin/lists/import', {
+    method: 'POST',
+    token: signAccessToken(admin._id),
+    body: { ownerUserId: String(owner._id), title: 'Список из Letterboxd', csv }
+  });
+  assert.equal(preview.status, 200);
+  assert.ok(preview.json.importId);
+  assert.equal(preview.json.status, 'preview');
+  assert.equal(preview.json.report.summary.total, 1);
+  assert.equal(preview.json.report.rows[0].status, 'matched_local');
 });

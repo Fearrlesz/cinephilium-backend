@@ -15,6 +15,36 @@ const DESCRIPTION_MAX = 1000;
 // TMDb это 1-3 с, на images ближе к границе 5 с. Таймаут ниже 8 с давал бы
 // ложные 502 на живом сервисе. api/tmdb-image.js держит 10 с по той же причине.
 const TMDB_TIMEOUT_MS = 8000;
+// DECISION: импорт списка делает десятки запросов к TMDB подряд. 429 и 5xx —
+// временные ответы, и падать на них значит терять часть CSV. Три попытки с
+// экспоненциальной паузой (и Retry-After, если TMDB его прислал) переживают
+// короткий rate limit, не превращаясь в минуты ожидания.
+const TMDB_MAX_ATTEMPTS = 3;
+const TMDB_RETRY_BASE_MS = 500;
+const TMDB_RETRY_MAX_MS = 5000;
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function retryDelayMs(response, attempt) {
+  const header = response?.headers?.get?.('retry-after');
+  if (header) {
+    const seconds = Number(header);
+    if (Number.isFinite(seconds)) {
+      return Math.min(Math.max(0, seconds * 1000), TMDB_RETRY_MAX_MS);
+    }
+    const date = Date.parse(header);
+    if (Number.isFinite(date)) {
+      return Math.min(Math.max(0, date - Date.now()), TMDB_RETRY_MAX_MS);
+    }
+  }
+  return Math.min(TMDB_RETRY_BASE_MS * 2 ** attempt, TMDB_RETRY_MAX_MS);
+}
+
+function shouldRetryTmdb(status) {
+  return status === 429 || status >= 500;
+}
 
 // TMDB принимает два несовместимых способа аутентификации:
 //   • v4 Read Access Token (JWT, начинается с "eyJ") — только заголовок
@@ -86,9 +116,26 @@ async function tmdbGet(path, {
     }
   };
 
+  const fetchWithRetry = async (targetUrl, requestHeaders) => {
+    let attempt = 0;
+    while (true) {
+      const response = await fetchTmdb(targetUrl, requestHeaders);
+      if (!shouldRetryTmdb(response.status) || attempt >= TMDB_MAX_ATTEMPTS - 1) {
+        return response;
+      }
+      const delay = retryDelayMs(response, attempt);
+      console.warn(
+        `⚠️ TMDB ${response.status}: повтор через ${delay} мс ` +
+        `(попытка ${attempt + 2}/${TMDB_MAX_ATTEMPTS}) | Path: ${path}`
+      );
+      await sleep(delay);
+      attempt += 1;
+    }
+  };
+
   let response;
   try {
-    response = await fetchTmdb(url, headers);
+    response = await fetchWithRetry(url, headers);
   } catch (error) {
     // Настоящая ошибка сети: таймаут, DNS, отказ соединения.
     console.error(`❌ TMDB NETWORK ERROR: ${error.message} | Path: ${path}`);
@@ -112,7 +159,7 @@ async function tmdbGet(path, {
       url.searchParams.set('api_key', fallbackKey);
       try {
         // Новый объект заголовков: не мутируем тот, что уже ушёл в первый fetch.
-        response = await fetchTmdb(url, { accept: 'application/json' });
+        response = await fetchWithRetry(url, { accept: 'application/json' });
       } catch (error) {
         console.error(`❌ TMDB NETWORK ERROR: ${error.message} | Path: ${path}`);
         if (optional) return {};
@@ -458,6 +505,75 @@ async function searchFilms(query) {
     .filter(item => Number.isInteger(item.tmdbId) && item.tmdbId > 0 && item.title);
 }
 
+function normalizeTitle(value) {
+  return text(value).toLowerCase().replace(/\s+/g, ' ');
+}
+
+function mapSearchResult(item) {
+  const tmdbId = Number(item?.id);
+  return {
+    tmdbId,
+    title: firstText(item?.title, item?.original_title),
+    year: yearFromReleaseDate(item?.release_date),
+    posterPath: text(item?.poster_path)
+  };
+}
+
+/**
+ * Выбор лучшего результата поиска для импорта списка.
+ *
+ * DECISION: одного «первого результата» мало: по названию «Дюна» TMDB отдаёт
+ * и 1984, и 2021. Если год в CSV есть, он важнее порядка выдачи; точное
+ * совпадение названия — важнее года. Полное отсутствие совпадений по названию
+ * всё равно возвращает первый результат: строка не должна молча пропасть,
+ * а решение «создать или нет» принимает пользователь в превью.
+ */
+function pickBestSearchResult(results, title, year) {
+  const candidates = (Array.isArray(results) ? results : [])
+    .map(mapSearchResult)
+    .filter(item => Number.isInteger(item.tmdbId) && item.tmdbId > 0 && item.title);
+
+  if (candidates.length === 0) return null;
+
+  const wantedTitle = normalizeTitle(title);
+  const wantedYear = Number(year) || null;
+  const titleMatches = candidate => wantedTitle && normalizeTitle(candidate.title) === wantedTitle;
+
+  return candidates.find(item => titleMatches(item) && (!wantedYear || item.year === wantedYear))
+    || (wantedYear ? candidates.find(item => titleMatches(item)) : null)
+    || (wantedYear ? candidates.find(item => item.year === wantedYear) : null)
+    || candidates.find(titleMatches)
+    || candidates[0];
+}
+
+/** TMDB /search/movie с названием и годом — шаг 3 импорта списка. */
+async function searchMovie(title, year) {
+  const query = text(title);
+  if (!query) return null;
+
+  const params = new URLSearchParams({ query });
+  if (year) params.set('year', String(year));
+
+  const data = await tmdbGet(`/search/movie?${params.toString()}`, { language: 'ru-RU' });
+  return pickBestSearchResult(data?.results, query, year);
+}
+
+/** TMDB /find по IMDb id — шаг 2 импорта списка. */
+async function findMovieByImdb(imdbId) {
+  const id = text(imdbId);
+  if (!id) return null;
+
+  const data = await tmdbGet(
+    `/find/${encodeURIComponent(id)}?external_source=imdb_id`,
+    { language: 'ru-RU' }
+  );
+  const results = Array.isArray(data?.movie_results) ? data.movie_results : [];
+  if (results.length === 0) return null;
+
+  const movie = mapSearchResult(results[0]);
+  return Number.isInteger(movie.tmdbId) && movie.tmdbId > 0 ? movie : null;
+}
+
 // Поля, которые разрешено обогащать у уже существующего фильма.
 const ENRICHABLE_FIELDS = [
   'title',
@@ -536,6 +652,8 @@ function buildEnrichment(payload, manualFields = []) {
 module.exports = {
   fetchFilm,
   searchFilms,
+  searchMovie,
+  findMovieByImdb,
   buildCreateFields,
   buildEnrichment,
   ENRICHABLE_FIELDS
