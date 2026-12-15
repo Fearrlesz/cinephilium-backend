@@ -157,14 +157,6 @@ app.use('/api/seo/shell', shellRoutes);
 
 // ===== HEALTHCHECK =====
 app.get('/api/health', (req, res) => {
-  if (process.env.DEBUG_REQUEST_IP === '1') {
-    console.log('[debug-ip]', JSON.stringify({
-      ip: req.ip,
-      xff: req.headers['x-forwarded-for'] || '',
-      xri: req.headers['x-real-ip'] || '',
-      cf: req.headers['cf-connecting-ip'] || ''
-    }));
-  }
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
