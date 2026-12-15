@@ -160,40 +160,6 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-// ВРЕМЕННАЯ ПРОВЕРКА TMDB ПОСЛЕ ДЕПЛОЯ (удалить): фильм, которого нет в каталоге.
-app.get('/api/health/tmdb-check', asyncHandler(async (req, res) => {
-  if (req.headers['x-check-secret'] !== process.env.TELEGRAM_WEBHOOK_SECRET) {
-    return res.status(404).json({ error: 'not found' });
-  }
-  const { searchFilms, fetchFilm } = require('./services/tmdb/filmPayload');
-  const Film = require('./models/Film');
-  const query = 'Ведьмак: Сирены глубин';
-  const results = await searchFilms(query);
-  const first = results[0] || null;
-  const inCatalog = first ? Boolean(await Film.exists({ tmdbId: first.tmdbId })) : null;
-  let details = null;
-  if (first) {
-    const film = await fetchFilm(first.tmdbId);
-    details = {
-      tmdbId: film.tmdbId,
-      title: film.title,
-      year: film.year,
-      runtime: film.runtime,
-      credits: Array.isArray(film.credits) ? film.credits.length : 0,
-      studios: Array.isArray(film.studios) ? film.studios.length : 0,
-      backdrops: Array.isArray(film.media?.backdrops) ? film.media.backdrops.length : 0,
-      posterPath: film.posterPath
-    };
-  }
-  res.json({
-    query,
-    count: results.length,
-    first: first ? `${first.tmdbId} ${first.title} ${first.year}` : null,
-    firstInCatalog: inCatalog,
-    details
-  });
-}));
-
 // Render и внешние мониторинги дёргают корень домена. Без этого маршрута каждый
 // health-check писал в лог 404 со стеком и выглядел как ошибка приложения.
 app.get('/', (_req, res) => {
