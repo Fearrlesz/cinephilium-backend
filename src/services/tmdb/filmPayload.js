@@ -7,6 +7,7 @@
 // уже сохранённые данные — это проверяет роут перед $set.
 
 const { AppError, NotFoundError } = require('../../utils/errors');
+const { fetchViaDoh } = require('../../utils/dohFetch');
 
 const TMDB_API_BASE = 'https://api.themoviedb.org/3';
 const DESCRIPTION_MAX = 1000;
@@ -22,6 +23,27 @@ const TMDB_TIMEOUT_MS = 8000;
 const TMDB_MAX_ATTEMPTS = 3;
 const TMDB_RETRY_BASE_MS = 500;
 const TMDB_RETRY_MAX_MS = 5000;
+
+let dohFallbackLogged = false;
+
+function canFallbackToDoh(error, signal) {
+  if (process.env.NODE_ENV === 'test') return false;
+  if (!error || error.name === 'AbortError' || signal?.aborted) return false;
+  const cause = error.cause || error;
+  const code = cause.code || error.code;
+  if ([
+    'ECONNREFUSED',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'EHOSTUNREACH',
+    'ENETUNREACH',
+    'ETIMEDOUT',
+    'UND_ERR_CONNECT_TIMEOUT'
+  ].includes(code)) {
+    return true;
+  }
+  return /fetch failed/i.test(String(error.message || ''));
+}
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -106,11 +128,26 @@ async function tmdbGet(path, {
   }
 
   // Таймаут, чтобы запросы не зависали на Render.
+  // В РФ DNS отдаёт api.themoviedb.org как 127.0.0.1, поэтому при сетевой
+  // ошибке обычного fetch повторяем запрос через Cloudflare DoH (см. dohFetch).
   const fetchTmdb = async (targetUrl, requestHeaders) => {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), TMDB_TIMEOUT_MS);
     try {
-      return await fetch(targetUrl, { headers: requestHeaders, signal: controller.signal });
+      try {
+        return await fetch(targetUrl, { headers: requestHeaders, signal: controller.signal });
+      } catch (error) {
+        if (!canFallbackToDoh(error, controller.signal)) throw error;
+        if (!dohFallbackLogged) {
+          dohFallbackLogged = true;
+          console.warn('⚠️ TMDB: прямой fetch не прошёл, использую DNS-over-HTTPS');
+        }
+        return await fetchViaDoh(targetUrl.toString(), {
+          headers: requestHeaders,
+          timeoutMs: TMDB_TIMEOUT_MS,
+          signal: controller.signal
+        });
+      }
     } finally {
       clearTimeout(timeoutId);
     }
