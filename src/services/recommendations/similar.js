@@ -39,6 +39,10 @@ const SIMILAR_FIELDS = [
   'actors',
   'posterPath',
   'studios',
+  'detailLevel',
+  'tmdbVoteCount',
+  'tmdbVoteAverage',
+  'tmdbPopularity',
   'credits.tmdbPersonId',
   'credits.personId',
   'credits.name',
@@ -53,6 +57,10 @@ const SIMILAR_FIELDS = [
   'stats.averageTechnical',
   'likesCount',
 ].join(' ');
+
+const SIMILAR_PROJECTION = Object.fromEntries(
+  SIMILAR_FIELDS.split(' ').map((field) => [field, 1])
+);
 
 const POPULARITY_PRIOR_VOTES = 20;
 
@@ -117,11 +125,23 @@ function totalVotes(film) {
  * Популярность в [0, 1]: средняя оценка, сжатая к средней по сайту объёмом
  * голосов, плюс небольшая добавка за лайки. Один голос с оценкой 10 не должен
  * обгонять фильм с сотней голосов и оценкой 8.
+ *
+ * Если на сайте у фильма ещё нет голосов (stats.votesCount = 0), берём
+ * fallback из метрик TMDB: средняя оценка TMDB (0..10) и популярность TMDB,
+ * приведённая к 0..1 (шкала TMDB ~0..100, выше — клипим). Это только оценка
+ * существования/популярности для фильмов без оценок Cinephilium, а не подмена
+ * пользовательских средних.
  * @param {any} film
  * @returns {number}
  */
 function popularityOf(film) {
   const stats = (film && film.stats) || {};
+  const siteVotes = Number(stats.votesCount) || 0;
+  if (siteVotes === 0) {
+    const tmdbAverage = clamp(Number(film && film.tmdbVoteAverage) || 0, 0, 10) / 10;
+    const tmdbPopularity = clamp((Number(film && film.tmdbPopularity) || 0) / 100, 0, 1);
+    return clamp(tmdbAverage * 0.8 + tmdbPopularity * 0.2, 0, 1);
+  }
   const votes = totalVotes(film);
   const rawAverage = Number.isFinite(stats.averageCombined)
     ? stats.averageCombined
@@ -162,7 +182,13 @@ function reasonsFor(target, candidate, anchors) {
 }
 
 /**
- * Снимок каталога: признаки, IDF и векторы всех фильмов.
+ * Снимок каталога: признаки, IDF и векторы выборки фильмов.
+ *
+ * DECISION: снимок ограничен snapshotMaxFilms. Сначала берём фильмы с credits
+ * и голосами (stats.votesCount + tmdbVoteCount), затем добираем остальные до
+ * лимита. Проекция стоит ДО сортировки: Mongo не должна тащить description и
+ * media в память blocking sort. IDF считается по этой выборке, а не по всему
+ * каталогу — осознанное изменение статистики ради памяти.
  * @param {number} [now]
  * @returns {Promise<{builtAt: number, films: Map<string, any>, featuresByFilmId: Map<string, any>, vectorsByFilmId: Map<string, any>, idf: Map<string, number>}>}
  */
@@ -171,7 +197,33 @@ async function loadSnapshot(now = Date.now()) {
     return snapshot;
   }
 
-  const films = await Film.find({}).select(SIMILAR_FIELDS).lean();
+  const maxFilms = Math.max(1, Math.floor(Number(config.similar.snapshotMaxFilms) || 1));
+  const films = await Film.aggregate([
+    { $project: SIMILAR_PROJECTION },
+    {
+      $addFields: {
+        _snapshotHasCredits: {
+          $cond: [{ $gt: [{ $size: { $ifNull: ['$credits', []] } }, 0] }, 1, 0],
+        },
+        _snapshotVotes: {
+          $add: [
+            { $ifNull: ['$stats.votesCount', 0] },
+            { $ifNull: ['$tmdbVoteCount', 0] },
+          ],
+        },
+      },
+    },
+    {
+      $sort: {
+        _snapshotHasCredits: -1,
+        _snapshotVotes: -1,
+        tmdbPopularity: -1,
+        _id: 1,
+      },
+    },
+    { $limit: maxFilms },
+    { $project: { _snapshotHasCredits: 0, _snapshotVotes: 0 } },
+  ]);
   const filmsById = new Map();
   const featuresByFilmId = new Map();
   for (const film of films) {
@@ -188,6 +240,7 @@ async function loadSnapshot(now = Date.now()) {
   }
 
   snapshot = { builtAt: now, films: filmsById, featuresByFilmId, vectorsByFilmId, idf };
+  console.info(`[recs] similar snapshot rebuilt: ${filmsById.size} films (limit ${maxFilms})`);
   return snapshot;
 }
 
@@ -197,6 +250,15 @@ async function loadSnapshot(now = Date.now()) {
  */
 function invalidateCatalogSnapshot() {
   snapshot = null;
+}
+
+/**
+ * Сколько фильмов в текущем снимке (0, пока он не построен). Нужно для meta
+ * ответа без побочного пересоздания снимка на кэшированном ответе.
+ * @returns {number}
+ */
+function snapshotFilmCount() {
+  return snapshot ? snapshot.films.size : 0;
 }
 
 // Снимок не сбрасывается точечной инвалидацией (иначе каждая оценка тянула бы
@@ -262,7 +324,14 @@ async function computePool(filmId) {
     const similarity = cosineSimilarity(targetVector, vector);
     const match = matchProfile(targetFeature, feature);
     const popularity = popularityOf(film);
-    const hasVotes = totalVotes(film) >= config.similar.minVotes;
+    // Голоса сайта — основной признак существования. TMDB-голоса у lite — только
+    // свидетельство, что фильм существует и о нём есть данные, а не оценка
+    // сообщества Cinephilium: они открывают порог, но не дают приоритета над
+    // фильмами с оценками сайта (score/порог считаются одинаково).
+    const hasSiteVotes = totalVotes(film) >= config.similar.minVotes;
+    const hasTmdbEvidence = film.detailLevel === 'lite'
+      && Number(film.tmdbVoteCount) >= config.similar.snapshotMinTmdbVotes;
+    const hasVotes = hasSiteVotes || hasTmdbEvidence;
 
     // Слабый сосед — тот, у кого нет ни одного общего человека и меньше двух
     // общих жанров. Общая драма без людей — это заполнитель, а не сосед.
@@ -369,6 +438,7 @@ async function findSimilarFilms({ filmId, limit, viewerId = null, req = null }) 
     meta: {
       cached,
       candidates: pool.length,
+      snapshotFilms: snapshotFilmCount(),
       excluded: exclusions.size,
       generatedAt: new Date().toISOString(),
     },
@@ -379,6 +449,7 @@ module.exports = {
   findSimilarFilms,
   loadSnapshot,
   invalidateCatalogSnapshot,
+  snapshotFilmCount,
   computePool,
   popularityOf,
   reasonsFor,

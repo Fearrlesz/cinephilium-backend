@@ -74,6 +74,10 @@ async function createFilm({
   vibesCount = 0,
   averageCombined = 7.2,
   likesCount = 0,
+  detailLevel = 'lite',
+  tmdbPopularity = 0,
+  tmdbVoteAverage = 0,
+  tmdbVoteCount = 0,
 } = {}) {
   tmdbSeq += 1;
   const credits = [];
@@ -104,6 +108,10 @@ async function createFilm({
     director: directorId ? `Режиссёр ${directorId}` : '',
     actors: actorIds.map((id) => `Актёр ${id}`),
     credits,
+    detailLevel,
+    tmdbPopularity,
+    tmdbVoteAverage,
+    tmdbVoteCount,
     likesCount,
     stats: {
       votesCount,
@@ -185,6 +193,7 @@ async function seedNeighbourhood() {
 
 test('GET /api/films/:id/similar — форма ответа и причины', async () => {
   const { target, sameDirector } = await seedNeighbourhood();
+  assert.ok(target.credits.length > 0, 'у исходного фильма есть credits');
 
   const response = await call(`/api/films/${target._id}/similar?limit=12`);
 
@@ -254,6 +263,7 @@ test('кэш: первый запрос miss, второй hit, инвалида
   const first = await call(`/api/films/${target._id}/similar?limit=6`);
   assert.equal(first.headers.get('x-recommendation-cache'), 'miss');
   assert.equal(first.json.meta.cached, false);
+  assert.equal(first.json.meta.snapshotFilms, 4, 'meta сообщает размер снимка каталога');
 
   const second = await call(`/api/films/${target._id}/similar?limit=6`);
   assert.equal(second.headers.get('x-recommendation-cache'), 'hit');
@@ -280,4 +290,83 @@ test('несуществующий и битый id', async () => {
 
   const broken = await call('/api/films/not-an-object-id/similar');
   assert.equal(broken.status, 400);
+});
+
+test('popularityOf падает на метрики TMDB при нуле голосов сайта', () => {
+  const { popularityOf } = require('../src/services/recommendations/similar');
+  const fallback = popularityOf({
+    stats: { votesCount: 0 },
+    tmdbVoteAverage: 8,
+    tmdbPopularity: 50,
+  });
+  assert.ok(Math.abs(fallback - 0.74) < 1e-9, `ожидали 0.74, получили ${fallback}`);
+  assert.ok(
+    popularityOf({ stats: { votesCount: 0 }, tmdbVoteAverage: 8, tmdbPopularity: 80 })
+      > popularityOf({ stats: { votesCount: 0 }, tmdbVoteAverage: 3, tmdbPopularity: 10 }),
+    'TMDB-оценка и популярность должны влиять на fallback'
+  );
+  assert.equal(
+    popularityOf({ stats: { votesCount: 0 }, tmdbVoteAverage: 0, tmdbPopularity: 0 }),
+    0,
+    'без метрик TMDB fallback — ноль'
+  );
+});
+
+test('снимок каталога ограничен и предпочитает фильмы с credits и голосами', async () => {
+  const config = require('../src/config/recommendations');
+  const { loadSnapshot, invalidateCatalogSnapshot } = require('../src/services/recommendations/similar');
+  const originalMax = config.similar.snapshotMaxFilms;
+  config.similar.snapshotMaxFilms = 2;
+  try {
+    const withCreditsVotes = await createFilm({ title: 'Credits+Votes', directorId: 801, votesCount: 5, tmdbPopularity: 1 });
+    const withCreditsNoVotes = await createFilm({ title: 'Credits', directorId: 802, votesCount: 0, vibesCount: 0, tmdbPopularity: 99 });
+    const noCredits = await createFilm({ title: 'No credits', directorId: null, votesCount: 0, vibesCount: 0, tmdbPopularity: 100 });
+    invalidateCatalogSnapshot();
+
+    const store = await loadSnapshot();
+
+    assert.equal(store.films.size, 2);
+    assert.ok(store.films.has(String(withCreditsVotes._id)), 'credits + голоса — первый приоритет');
+    assert.ok(store.films.has(String(withCreditsNoVotes._id)), 'credits без голосов — второй приоритет');
+    assert.equal(store.films.has(String(noCredits._id)), false, 'без credits и голосов не попадает в лимит');
+  } finally {
+    config.similar.snapshotMaxFilms = originalMax;
+    invalidateCatalogSnapshot();
+  }
+});
+
+test('lite с tmdbVoteCount >= snapshotMinTmdbVotes считается существующим, ниже порога — только fallback', async () => {
+  const { computePool } = require('../src/services/recommendations/similar');
+  const target = await createFilm({ title: 'Исходный', year: 1990, genres: ['драма'], directorId: 811, votesCount: 5 });
+  const enough = await createFilm({
+    title: 'TMDB evidence',
+    year: 1991,
+    genres: ['драма'],
+    directorId: 811,
+    votesCount: 0,
+    vibesCount: 0,
+    tmdbVoteCount: 50,
+    tmdbVoteAverage: 7,
+    tmdbPopularity: 30,
+  });
+  const below = await createFilm({
+    title: 'TMDB below',
+    year: 1992,
+    genres: ['драма'],
+    directorId: 811,
+    votesCount: 0,
+    vibesCount: 0,
+    tmdbVoteCount: 49,
+    tmdbVoteAverage: 7,
+    tmdbPopularity: 30,
+  });
+
+  const pool = await computePool(String(target._id));
+  const enoughEntry = pool.find((entry) => entry.filmId === String(enough._id));
+  const belowEntry = pool.find((entry) => entry.filmId === String(below._id));
+
+  assert.ok(enoughEntry, 'lite с 50 TMDB-голосами должен попасть в похожие');
+  assert.ok(enoughEntry.reasons.includes('тот же режиссёр'), 'это сосед по режиссёру, а не fallback');
+  assert.ok(belowEntry, 'фильм ниже порога может остаться в популярном fallback');
+  assert.deepEqual(belowEntry.reasons, ['популярное в Cinephilium']);
 });

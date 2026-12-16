@@ -254,6 +254,11 @@ function buildFixtureFilm(index) {
       averageCombined: 5.2 + (index % 5),
     },
     likesCount: index % 12,
+    detailLevel: 'full',
+    enrichedAt: new Date('2020-01-01T00:00:00.000Z'),
+    tmdbPopularity: index % 100,
+    tmdbVoteAverage: 5 + (index % 40) / 10,
+    tmdbVoteCount: index % 500,
   };
 }
 
@@ -484,19 +489,44 @@ async function main() {
 
   const liteCount = Math.round(FILMS * LITE_SHARE);
   const isLite = (index) => index < liteCount;
+  // DECISION: документ фикстуры собирается сразу plain-объектом и пишется
+  // Film.collection.insertMany, а не Model.insertMany. Схема не изменилась:
+  // здесь те же defaults/titleLower/__v, которые добавил бы Mongoose, но без
+  // создания 50k Mongoose-документов и валидации — иначе V8 раздувает
+  // old-space high-water mark на заливке, и «RSS после GC» показывает память
+  // фикстуры, а не приложения.
   const makePayload = (index) => {
     const year = pick(DECADES, index, index % 3) + (index % 10);
     const directorId = 1000 + (index % 40);
     const actorIds = [2000 + (index % 60), 3000 + ((index + 7) % 60)];
     const lite = isLite(index);
+    const title = `Бенч-фильм ${index}`;
+    const tmdbPopularity = index % 100;
+    const tmdbVoteAverage = 5 + (index % 40) / 10;
+    const tmdbVoteCount = index % 500;
     return {
+      _id: new mongoose.Types.ObjectId(),
       tmdbId: 700000 + index,
-      title: `Бенч-фильм ${index}`,
+      title,
+      titleLower: title.toLowerCase(),
+      originalTitle: '',
+      originalTitleLower: '',
       year,
+      posterPath: '',
+      posterColor: '',
+      description: lite ? shortDescription(index) : longDescription(index),
       genres: [pick(GENRES, index), pick(GENRES, index, 3)],
       director: `Режиссёр ${directorId}`,
       actors: actorIds.map((id) => `Актёр ${id}`),
-      description: lite ? shortDescription(index) : longDescription(index),
+      runtime: null,
+      originalLanguage: '',
+      tagline: '',
+      releaseDate: null,
+      detailLevel: lite ? 'lite' : 'full',
+      enrichedAt: lite ? null : new Date('2020-01-01T00:00:00.000Z'),
+      tmdbPopularity,
+      tmdbVoteAverage,
+      tmdbVoteCount,
       // DECISION: lite имитирует будущий уровень без credits/media: у него
       // остаются только дешёвые строки director/actors, по которым
       // рекомендации умеют падать назад. Full — текущий документ с credits и
@@ -511,7 +541,9 @@ async function main() {
           order: order + 1,
         })),
       ],
+      studios: [],
       media: lite ? { backdrops: [], videos: [] } : buildMedia(index),
+      manualFields: [],
       stats: {
         votesCount: 5 + (index % 40),
         vibesCount: 2 + (index % 15),
@@ -519,8 +551,12 @@ async function main() {
         averageVibe: 5 + (index % 5),
         averageTechnical: 5.5 + (index % 4),
         averageCombined: 5.2 + (index % 5),
+        updatedAt: null,
+        revision: 0,
       },
+      createdAt: new Date(),
       likesCount: index % 12,
+      __v: 0,
     };
   };
 
@@ -542,20 +578,25 @@ async function main() {
   for (let start = 0; start < FILMS; start += INSERT_CHUNK) {
     const size = Math.min(INSERT_CHUNK, FILMS - start);
     const chunk = Array.from({ length: size }, (_, offset) => makePayload(start + offset));
-    const inserted = await Film.insertMany(chunk);
-    for (let offset = 0; offset < inserted.length; offset += 1) {
+    await Film.collection.insertMany(chunk, { ordered: false });
+    for (let offset = 0; offset < chunk.length; offset += 1) {
       const index = start + offset;
-      const doc = inserted[offset];
+      const doc = chunk[offset];
       if (index < NEEDED_IDS) neededIds.push(doc._id);
       if (isLite(index)) {
-        if (liteSamples.length < SAMPLE_SIZE) liteSamples.push(plainDocument(doc));
+        if (liteSamples.length < SAMPLE_SIZE) liteSamples.push(doc);
       } else if (fullSamples.length < SAMPLE_SIZE) {
-        fullSamples.push(plainDocument(doc));
+        fullSamples.push(doc);
       }
     }
     if (REPORT_MEMORY) {
       console.log(`Залито ${start + size}/${FILMS}, RSS ${rssMb()} МБ`);
     }
+    // DECISION: insertMany создаёт Mongoose-документы чанка; без явного GC
+    // V8 копит их страницы до high-water mark, и «после GC» показывает память
+    // фикстуры, а не приложения. Сбрасываем каждый чанк, чтобы замер памяти
+    // мерил движок, а не остатки заливки.
+    if (typeof global.gc === 'function') global.gc();
   }
 
   for (let index = 0; index < USER_RATINGS; index += 1) {

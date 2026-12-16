@@ -332,3 +332,96 @@ test('explain отдаёт вклады и честно говорит о нех
   assert.match(detail.explanation, /Мало данных/);
   assert.deepEqual(detail.anchors, []);
 });
+
+/**
+ * Создаёт фильм с явными detailLevel, tmdb-метриками и stats для проверки пула.
+ * @param {object} params
+ * @returns {Promise<any>}
+ */
+async function createPoolFilm({
+  title,
+  detailLevel = 'lite',
+  tmdbPopularity = 0,
+  tmdbVoteCount = 0,
+  votesCount = 0,
+  vibesCount = 0,
+  description = 'описание не должно попасть в пул',
+  credits = [],
+}) {
+  tmdbSeq += 1;
+  return Film.create({
+    tmdbId: tmdbSeq,
+    title,
+    year: 2000,
+    genres: ['драма'],
+    description,
+    detailLevel,
+    tmdbPopularity,
+    tmdbVoteCount,
+    credits,
+    stats: { votesCount, vibesCount },
+  });
+}
+
+test('пул кандидатов ограничен и ставит full выше lite явным запросом, а не порядком enum', async () => {
+  const { loadCandidates } = require('../src/services/recommendations/data');
+  assert.ok('full' < 'lite', 'порядок строк совпадает случайно; тест фиксирует, что логика на него не опирается');
+  const originalPoolSize = config.candidates.poolSize;
+  config.candidates.poolSize = 3;
+  const directorCredit = [{ tmdbPersonId: 1, name: 'Режиссёр', creditType: 'crew', job: 'Director', order: 0 }];
+  try {
+    const fullLow = await createPoolFilm({ title: 'Full low', detailLevel: 'full', tmdbPopularity: 1, votesCount: 1, credits: directorCredit });
+    const fullHigh = await createPoolFilm({ title: 'Full high', detailLevel: 'full', tmdbPopularity: 50, votesCount: 1, credits: directorCredit });
+    const fullMid = await createPoolFilm({ title: 'Full mid', detailLevel: 'full', tmdbPopularity: 20, votesCount: 1, credits: directorCredit });
+    for (let index = 0; index < 4; index += 1) {
+      await createPoolFilm({ title: `Lite ${index}`, detailLevel: 'lite', tmdbPopularity: 90 + index, votesCount: 5 });
+    }
+
+    const pool = await loadCandidates([]);
+
+    assert.equal(pool.length, 3);
+    assert.deepEqual(pool.map((film) => String(film._id)), [
+      String(fullHigh._id),
+      String(fullMid._id),
+      String(fullLow._id),
+    ]);
+    assert.equal(pool.some((film) => 'description' in film), false, 'пул не тянет description');
+    assert.ok(pool.every((film) => film.credits.length > 0 && film.credits[0].tmdbPersonId === 1));
+  } finally {
+    config.candidates.poolSize = originalPoolSize;
+  }
+});
+
+test('пул кандидатов: preferFull=false сортирует по popularity/голосам, lite с TMDB-голосами приоритетнее', async () => {
+  const { loadCandidates } = require('../src/services/recommendations/data');
+  const originalPoolSize = config.candidates.poolSize;
+  const originalPreferFull = config.candidates.preferFull;
+  try {
+    const popular = await createPoolFilm({ title: 'Popular', detailLevel: 'lite', tmdbPopularity: 90, votesCount: 2 });
+    const manyVotes = await createPoolFilm({ title: 'Votes', detailLevel: 'lite', tmdbPopularity: 10, votesCount: 50 });
+    config.candidates.poolSize = 2;
+    config.candidates.preferFull = false;
+    const flat = await loadCandidates([]);
+    assert.deepEqual(flat.map((film) => String(film._id)), [String(popular._id), String(manyVotes._id)]);
+
+    // Без full и с preferFull=true: lite с TMDB-голосами или голосами сайта идёт раньше,
+    // даже если по tmdbPopularity он ниже. Фильм без доказательств — только fallback.
+    config.candidates.preferFull = true;
+    await Film.deleteMany({});
+    const tmdbEvidence = await createPoolFilm({ title: 'TMDB', detailLevel: 'lite', tmdbPopularity: 1, tmdbVoteCount: 50 });
+    const siteEvidence = await createPoolFilm({ title: 'Site', detailLevel: 'lite', tmdbPopularity: 2, votesCount: 1 });
+    const noEvidence = await createPoolFilm({ title: 'Empty', detailLevel: 'lite', tmdbPopularity: 99 });
+    config.candidates.poolSize = 2;
+    const preferred = await loadCandidates([]);
+    assert.deepEqual(
+      new Set(preferred.map((film) => String(film._id))),
+      new Set([String(tmdbEvidence._id), String(siteEvidence._id)])
+    );
+    config.candidates.poolSize = 3;
+    const all = await loadCandidates([]);
+    assert.ok(all.some((film) => String(film._id) === String(noEvidence._id)), 'fallback добирает lite без свидетельств');
+  } finally {
+    config.candidates.poolSize = originalPoolSize;
+    config.candidates.preferFull = originalPreferFull;
+  }
+});

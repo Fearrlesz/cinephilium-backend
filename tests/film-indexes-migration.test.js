@@ -57,7 +57,10 @@ const EXPECTED_INDEXES = [
   // 008: поиск по оригинальному названию.
   { originalTitleLower: 1 },
   // 012: пул кандидатов рекомендаций по полноте и популярности TMDB.
-  { detailLevel: 1, tmdbPopularity: -1 }
+  { detailLevel: 1, tmdbPopularity: -1 },
+  // 013: курсор гостевого пула по votesCount и максимум vibesCount.
+  { 'stats.votesCount': -1 },
+  { 'stats.vibesCount': -1 }
 ];
 
 // 004: индексы чтения профильных вкладок и модерации.
@@ -143,7 +146,7 @@ after(async () => {
 
 test('миграция дважды подряд не падает и пишет манифест один раз', async () => {
   const first = await runMigrations({ logger: silent });
-  assert.equal(first.length, 12);
+  assert.equal(first.length, 13);
   assert.deepEqual(
     first.map(item => item.name),
     [
@@ -158,7 +161,8 @@ test('миграция дважды подряд не падает и пишет
       '009-lists-favorites-indexes',
       '010-list-import-jobs',
       '011-list-official-index',
-      '012-film-detail-level'
+      '012-film-detail-level',
+      '013-film-guest-pool-indexes'
     ]
   );
   assert.equal(first[0].status, 'applied');
@@ -175,6 +179,7 @@ test('миграция дважды подряд не падает и пишет
   assert.equal(first[9].status, 'applied');
   assert.equal(first[10].status, 'applied');
   assert.equal(first[11].status, 'applied');
+  assert.equal(first[12].status, 'applied');
 
   const second = await runMigrations({ logger: silent });
   assert.ok(
@@ -278,7 +283,7 @@ test('004 не удаляет индексы, которых нет в схем�
 
 test('dry-run не создаёт индексы и не пишет манифест', async () => {
   const results = await runMigrations({ dryRun: true, logger: silent });
-  assert.equal(results.length, 12);
+  assert.equal(results.length, 13);
   assert.ok(results.every(item => item.status === 'dry-run'));
   assert.equal(results[0].status, 'dry-run');
   assert.equal(results[1].status, 'dry-run');
@@ -288,6 +293,7 @@ test('dry-run не создаёт индексы и не пишет манифе
   assert.equal(results[5].status, 'dry-run');
   assert.equal(results[6].status, 'dry-run');
   assert.equal(results[11].status, 'dry-run');
+  assert.equal(results[12].status, 'dry-run');
 
   const m004 = results.find(item => item.name === '004-comment-review-indexes');
   const toCreate = createdKeysOf(m004.result);
@@ -596,6 +602,33 @@ test('012 размечает detailLevel/enrichedAt и создаёт индек
   assert.equal(again.fullModified, 0);
   assert.equal(again.liteModified, 0);
   assert.deepEqual(again.toCreate, []);
+  assert.deepEqual(again.created, []);
+});
+
+// 013: курсор гостевого пула не должен сортировать 50k документов. Проверяем
+// только два новых индекса и идемпотентность; dry-run ничего не создаёт.
+test('013 создаёт индексы гостевого пула и повторный apply — no-op', async () => {
+  const migration = require('../migrations/013-film-guest-pool-indexes');
+
+  const dry = await migration.up({ dryRun: true, logger: silent });
+  assert.deepEqual(dry.toCreate, [
+    { 'stats.votesCount': -1 },
+    { 'stats.vibesCount': -1 }
+  ]);
+  assert.deepEqual(await listIndexes(), [], 'dry-run не должен создавать индексы');
+
+  const applied = await migration.up({ logger: silent });
+  assert.deepEqual(
+    applied.created.slice().sort(),
+    ['stats.vibesCount_-1', 'stats.votesCount_-1']
+  );
+
+  const keys = new Set((await listIndexes()).map(keyOf));
+  assert.ok(keys.has('stats.votesCount:-1'));
+  assert.ok(keys.has('stats.vibesCount:-1'));
+
+  const again = await migration.up({ logger: silent });
+  assert.deepEqual(again.toCreate, [], 'повторный apply не должен ничего создавать');
   assert.deepEqual(again.created, []);
 });
 

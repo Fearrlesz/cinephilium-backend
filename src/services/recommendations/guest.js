@@ -125,38 +125,126 @@ function guestReasons(film) {
   return reasons;
 }
 
+function countOf(value) {
+  return Number.isFinite(value) ? value : 0;
+}
+
+function likesOf(value) {
+  return Number.isFinite(value) ? value : -Infinity;
+}
+
+/**
+ * Сравнение элементов пула в порядке v1 (poolVotes desc, likesCount desc).
+ * _id — только детерминированный tie-break равных ключей, чтобы результат не
+ * зависел от порядка обхода курсора.
+ * @param {any} left
+ * @param {any} right
+ * @returns {number}
+ */
+function comparePool(left, right) {
+  if (left.poolVotes !== right.poolVotes) return left.poolVotes > right.poolVotes ? -1 : 1;
+  const leftLikes = likesOf(left.likesCount);
+  const rightLikes = likesOf(right.likesCount);
+  if (leftLikes !== rightLikes) return leftLikes > rightLikes ? -1 : 1;
+  const leftId = String(left._id);
+  const rightId = String(right._id);
+  if (leftId === rightId) return 0;
+  return leftId < rightId ? -1 : 1;
+}
+
+/**
+ * Держит top-K в отсортированном по comparePool массиве. K = poolSize * 4
+ * (240), поэтому бинарный поиск и splice дешевле кучи и проще читаются.
+ * @param {Array<any>} top
+ * @param {any} entry
+ * @param {number} limit
+ */
+function insertTopK(top, entry, limit) {
+  let low = 0;
+  let high = top.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (comparePool(entry, top[mid]) < 0) high = mid;
+    else low = mid + 1;
+  }
+  if (low >= limit) return;
+  top.splice(low, 0, entry);
+  if (top.length > limit) top.pop();
+}
+
 /**
  * Пул кандидатов: только фильмы, у которых есть хоть один голос или вайб.
- * Сортировка и лимит — в базе; популярность досчитывается в JS, чтобы не
- * тащить в $project формулы, которые потом никто не прочитает.
+ *
+ * DECISION: раньше $sort по вычисленному poolVotes шёл blocking-sort-ом по
+ * всему каталогу (collscan + сортировка 50k документов в Mongo ≈ 0.9 с).
+ * Теперь читаем курсор в порядке stats.votesCount desc по индексу
+ * {stats.votesCount:-1} и держим top-K (poolSize*4) по poolVotes = votesCount +
+ * vibesCount. Максимальный vibesCount берём из индекса {stats.vibesCount:-1}.
+ * Как только votesCount + maxVibesCount < худшего poolVotes в top-K, остальные
+ * документы (votesCount не больше текущего) тем более не попадут в top-K —
+ * курсор закрывается. Это точный top-K по тем же ключам, что и раньше, а не
+ * аппроксимация: ранжирование и состав пула не меняются.
+ *
+ * Если индексов ещё нет (миграция 013 не применена), запрос корректен, но
+ * Mongo сортирует весь каталог; скорость даёт именно индекс + ранний выход.
  * @returns {Promise<Array<any>>}
  */
 async function loadPool() {
-  const votesExpression = {
-    $add: [
-      { $ifNull: ['$stats.votesCount', 0] },
-      { $ifNull: ['$stats.vibesCount', 0] },
-    ],
-  };
+  const limit = config.guest.poolSize * 4;
+  const maxVibesDoc = await Film.collection.findOne(
+    {},
+    {
+      sort: { 'stats.vibesCount': -1 },
+      projection: { 'stats.vibesCount': 1 },
+    }
+  );
+  const maxVibes = Math.max(0, countOf(maxVibesDoc?.stats?.vibesCount));
 
-  return Film.aggregate([
+  const cursor = Film.collection.find(
     {
-      $match: {
-        $or: [
-          { 'stats.votesCount': { $gte: MIN_VOTES } },
-          { 'stats.vibesCount': { $gte: MIN_VOTES } },
-        ],
-      },
+      $or: [
+        { 'stats.votesCount': { $gte: MIN_VOTES } },
+        { 'stats.vibesCount': { $gte: MIN_VOTES } },
+      ],
     },
     {
-      $project: {
-        ...FILM_CARD_PROJECTION,
-        poolVotes: votesExpression,
+      projection: {
+        _id: 1,
+        genres: 1,
+        likesCount: 1,
+        'stats.votesCount': 1,
+        'stats.vibesCount': 1,
+        'stats.averageCombined': 1,
+        'stats.averageVibe': 1,
       },
-    },
-    { $sort: { poolVotes: -1, likesCount: -1 } },
-    { $limit: config.guest.poolSize * 4 },
-  ]);
+      sort: { 'stats.votesCount': -1 },
+      batchSize: 512,
+      allowDiskUse: true,
+    }
+  );
+
+  const top = [];
+  try {
+    for await (const doc of cursor) {
+      const votes = countOf(doc.stats?.votesCount);
+      if (top.length === limit && votes + maxVibes < top[top.length - 1].poolVotes) {
+        break;
+      }
+      const vibes = countOf(doc.stats?.vibesCount);
+      insertTopK(top, {
+        _id: doc._id,
+        genres: doc.genres,
+        likesCount: doc.likesCount,
+        votesCount: votes,
+        averageCombined: doc.stats?.averageCombined ?? null,
+        averageVibe: doc.stats?.averageVibe ?? null,
+        poolVotes: votes + vibes,
+      }, limit);
+    }
+  } finally {
+    await cursor.close();
+  }
+  return top;
 }
 
 /**

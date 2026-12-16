@@ -157,13 +157,14 @@ const filmSchema = new mongoose.Schema({
   manualFields:     { type: [String], default: [] },
   // DECISION: 012 — служебный признак полноты документа. default 'lite':
   // новая запись без явного уровня — недозаполненный документ, а не готовая
-  // карточка. Сейчас 'full' и enrichedAt выставляет только миграция 012;
-  // новые записи остаются 'lite', пока их не поднимет тот код, который
-  // заполнил credits. До миграции 012 у старых документов поля нет, поэтому
+  // карточка. 'full' и enrichedAt выставляет код, который заполнил credits:
+  // импорт через detailFieldsFor (POST /api/films/import) и
+  // scripts/backfill-film-credits.js; существующим фильмам их проставила
+  // миграция 012. До миграции 012 у старых документов поля нет, поэтому
   // запросы с фильтром по detailLevel нельзя писать раньше неё (иначе
   // { detailLevel: 'full' } не найдёт ни одного старого фильма). tmdb* —
-  // popularity/reputation для сортировки пула кандидатов; наружу через
-  // FILM_FIELDS не отдаются.
+  // popularity/reputation для сортировки пула кандидатов и fallback
+  // популярности lite; наружу через FILM_FIELDS не отдаются.
   detailLevel:     { type: String, enum: ['lite', 'full'], default: 'lite' },
   enrichedAt:      { type: Date, default: null },
   tmdbPopularity:  { type: Number, default: 0 },
@@ -200,6 +201,13 @@ filmSchema.index({ 'studios.tmdbId': 1 });
 filmSchema.index({ 'stats.averageTechnical': -1, 'stats.votesCount': -1 });
 filmSchema.index({ 'stats.averageCombined': -1, 'stats.votesCount': -1 });
 filmSchema.index({ 'stats.averageVibe': -1, 'stats.votesCount': -1 });
+// DECISION: 013 — гостевая подборка читает пул в порядке stats.votesCount desc
+// и держит top-K по poolVotes = votesCount + vibesCount. Индекс по votesCount
+// даёт курсор без blocking sort по 50k; индекс по vibesCount — максимум вайбов
+// для ранней остановки. Схема объявляет их для документации и autoIndex, а на
+// проде с выключенным autoIndex их создаёт миграция 013.
+filmSchema.index({ 'stats.votesCount': -1 });
+filmSchema.index({ 'stats.vibesCount': -1 });
 filmSchema.index({ originalTitleLower: 1 });
 // DECISION: 012 — пул кандидатов рекомендаций выбирается по detailLevel и
 // сортируется по tmdbPopularity. На проде autoIndex выключен, поэтому без

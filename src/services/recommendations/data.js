@@ -7,10 +7,13 @@ const FilmLike = require('../../models/FilmLike');
 const RecommendationFeedback = require('../../models/RecommendationFeedback');
 const RecommendationSettings = require('../../models/RecommendationSettings');
 const { isFullRating } = require('./canonical');
+const config = require('../../config/recommendations');
 
-// Поля фильма, нужные признакам. Никаких stats.average*: они не участвуют
-// в ранжировании, и это важнее, чем удобство.
-const FILM_FIELDS = [
+// Поля оценки фильма (профиль/сигналы). Здесь description ещё нужен: признаки
+// оценённых фильмов — это якоря профиля, и для бедных метаданных описание
+// остаётся fallback-источником токенов. Никаких stats.average*: они не
+// участвуют в ранжировании, и это важнее, чем удобство.
+const RATED_FILM_FIELDS = [
   '_id',
   'tmdbId',
   'title',
@@ -32,6 +35,35 @@ const FILM_FIELDS = [
   'credits.order',
 ].join(' ');
 
+// Поля кандидата в пул персональных рекомендаций. description не тянем: на
+// 2500 кандидатах это десятки килобайт на каждый запрос ради fallback-токенов,
+// которые почти никогда не нужны (жанры/год/люди есть у большинства фильмов).
+// Из credits берём только то, что читает extractFilmFeatures.
+const CANDIDATE_FILM_FIELDS = [
+  '_id',
+  'tmdbId',
+  'title',
+  'year',
+  'genres',
+  'director',
+  'actors',
+  'runtime',
+  'originalLanguage',
+  'posterPath',
+  'studios',
+  'credits.tmdbPersonId',
+  'credits.personId',
+  'credits.name',
+  'credits.originalName',
+  'credits.job',
+  'credits.creditType',
+  'credits.order',
+].join(' ');
+
+// Совместимость: index.js/скрипты просят FILM_FIELDS для точечного чтения
+// фильма по id (объяснение, фидбэк) — это тот же полный набор, что и у оценок.
+const FILM_FIELDS = RATED_FILM_FIELDS;
+
 /**
  * Оценки пользователя вместе с фильмами. Оценки без фильма (удалённый фильм)
  * отбрасываем, но считаем в счётчике.
@@ -41,7 +73,7 @@ const FILM_FIELDS = [
 async function loadUserRatings(userId) {
   const ratings = await Rating.find({ userId })
     .select('filmId vibe scores blockWeights completeness technicalScore combinedScore genrePreset createdAt vibeCreatedAt weight')
-    .populate({ path: 'filmId', select: FILM_FIELDS })
+    .populate({ path: 'filmId', select: RATED_FILM_FIELDS })
     .lean();
 
   const items = [];
@@ -58,9 +90,8 @@ async function loadUserRatings(userId) {
 }
 
 /**
- * Оценки без populate: фильм подставляем из уже загруженного каталога.
- * На прод-каталоге populate — это второй сетевой round-trip и лишние ~25%
- * данных; каталог всё равно нужен целиком, поэтому грузим его один раз.
+ * Сырые строки оценок без populate. Оставлено для совместимости: основной путь
+ * контекста теперь грузит оценки с фильмами через loadUserRatings.
  * @param {string|import('mongoose').Types.ObjectId} userId
  * @returns {Promise<any[]>}
  */
@@ -93,17 +124,69 @@ function toRatingItem(rating, film) {
 }
 
 /**
- * Кандидаты: все фильмы каталога, которые пользователь ещё не оценил.
- * Оценённое исключаем на уровне запроса, чтобы не тащить лишнее.
+ * Страница кандидатов одним запросом: фильтр + сортировка + limit + lean.
+ * Сортировка по популярности TMDB и числу голосов сайта; _id — детерминированный
+ * тай-брейкер. .lean() обязателен: Mongoose-документы на 2500 кандидатах —
+ * лишняя память и время на каждый расчёт.
+ * @param {object} filter
+ * @param {number} limit
+ * @returns {Promise<any[]>}
+ */
+async function findCandidatePage(filter, limit) {
+  if (limit <= 0) return [];
+  return Film.find(filter)
+    .select(CANDIDATE_FILM_FIELDS)
+    .sort({ tmdbPopularity: -1, 'stats.votesCount': -1, _id: 1 })
+    .limit(limit)
+    .lean();
+}
+
+/**
+ * Кандидаты: ограниченный пул неоценённых фильмов.
+ *
+ * DECISION: не полагаемся на лексикографический порядок enum ('full' < 'lite').
+ * Полные фильмы выбираем отдельным запросом, затем добираем lite: так приоритет
+ * full задан явно, а не совпадением строк. Среди lite сначала идут фильмы с
+ * свидетельством TMDB (tmdbVoteCount >= minTmdbVotesForLite), голосами сайта
+ * или credits; остальные — только если пул ещё не заполнен.
+ *
  * @param {string[]} ratedFilmIds
  * @returns {Promise<any[]>}
  */
 async function loadCandidates(ratedFilmIds) {
-  const filter = ratedFilmIds.length > 0 ? { _id: { $nin: ratedFilmIds } } : {};
-  return Film.find(filter)
-    .select(FILM_FIELDS)
-    .sort({ createdAt: -1 })
-    .lean();
+  const poolSize = Math.max(1, Math.floor(Number(config.candidates.poolSize) || 1));
+  const base = ratedFilmIds.length > 0 ? { _id: { $nin: ratedFilmIds } } : {};
+
+  if (!config.candidates.preferFull) {
+    return findCandidatePage(base, poolSize);
+  }
+
+  const full = await findCandidatePage({ ...base, detailLevel: 'full' }, poolSize);
+  if (full.length >= poolSize) return full;
+
+  const remaining = poolSize - full.length;
+  const minTmdbVotes = Number(config.candidates.minTmdbVotesForLite) || 0;
+  const preferredLiteFilter = {
+    ...base,
+    detailLevel: { $ne: 'full' },
+    $or: [
+      { tmdbVoteCount: { $gte: minTmdbVotes } },
+      { 'stats.votesCount': { $gte: 1 } },
+      { 'stats.vibesCount': { $gte: 1 } },
+      { 'credits.0': { $exists: true } },
+    ],
+  };
+  const preferredLite = await findCandidatePage(preferredLiteFilter, remaining);
+  if (preferredLite.length >= remaining) return [...full, ...preferredLite];
+
+  const seenIds = new Set([...full, ...preferredLite].map((film) => String(film._id)));
+  const restFilter = {
+    ...base,
+    detailLevel: { $ne: 'full' },
+    _id: { $nin: [...ratedFilmIds, ...seenIds] },
+  };
+  const rest = await findCandidatePage(restFilter, remaining - preferredLite.length);
+  return [...full, ...preferredLite, ...rest];
 }
 
 /**
@@ -152,20 +235,16 @@ async function loadSettings() {
 }
 
 /**
- * Весь каталог одним запросом. 332 фильма на проде — дешевле, чем отдельные
- * запросы за оценёнными и неоценёнными, и заметно быстрее по сети.
- * @returns {Promise<any[]>}
- */
-async function loadAllFilms() {
-  return Film.find({})
-    .select(FILM_FIELDS)
-    .sort({ createdAt: -1 })
-    .lean();
-}
-
-/**
  * Полный контекст рекомендаций для пользователя: всё, что нужно движку,
- * одним проходом. Никаких записей в БД.
+ * без записей в БД.
+ *
+ * DECISION: каталог больше не грузится целиком. Оценённые фильмы приходят
+ * вместе с оценками (их обычно десятки), кандидаты — ограниченным пулом из
+ * config.candidates. IDF и векторы теперь считаются по пулу, а не по всему
+ * каталогу: это осознанное изменение статистики (редкость признаков внутри
+ * пула, а не всего 50k), а не баг. Цена — IDF перестаёт быть глобальной;
+ * выигрыш — память и время запроса перестают расти линейно от каталога.
+ *
  * @param {string|import('mongoose').Types.ObjectId} userId
  * @param {{ now?: Date }} [options]
  * @returns {Promise<object>}
@@ -173,35 +252,32 @@ async function loadAllFilms() {
 async function loadUserContext(userId, options = {}) {
   const now = options.now || new Date();
 
-  // Каталог, оценки и сигналы грузим параллельно: фильмы не зависят от оценок,
-  // а список оценённых получаем уже в памяти.
-  const [ratingRows, allFilms, signals, settings] = await Promise.all([
-    loadRatingRows(userId),
-    loadAllFilms(),
+  const [{ items: ratings, orphaned }, signals, settings] = await Promise.all([
+    loadUserRatings(userId),
     loadSignals(userId, now),
     loadSettings(),
   ]);
 
-  const filmsById = new Map(allFilms.map((film) => [String(film._id), film]));
-  const ratings = [];
-  let orphaned = 0;
-  for (const rating of ratingRows) {
-    const film = rating.filmId ? filmsById.get(String(rating.filmId)) : null;
-    if (!film) {
-      orphaned += 1;
-      continue;
-    }
-    ratings.push(toRatingItem(rating, film));
-  }
-
   const ratedFilmIds = new Set(ratings.map((item) => item.filmId));
-  const candidates = allFilms.filter((film) => !ratedFilmIds.has(String(film._id)));
+  const candidates = await loadCandidates([...ratedFilmIds]);
+  const candidateById = new Map(candidates.map((film) => [String(film._id), film]));
 
   // Реакции «не моё»/«скрыть» относятся к конкретным фильмам: их не показываем.
-  // Но их признаки нужны, чтобы считать штраф похожим фильмам, — сохраняем.
+  // Их признаки нужны для штрафа похожим, поэтому если скрытый фильм не попал
+  // в ограниченный пул, дочитываем его отдельно (обычно это единицы фильмов).
   const hiddenIds = new Set(signals.feedback.map((row) => String(row.filmId)));
-  const feedbackFilms = candidates.filter((film) => hiddenIds.has(String(film._id)));
   const visibleCandidates = candidates.filter((film) => !hiddenIds.has(String(film._id)));
+  const feedbackFilms = candidates.filter((film) => hiddenIds.has(String(film._id)));
+
+  const missingHiddenIds = [...hiddenIds].filter(
+    (id) => !candidateById.has(id) && !ratedFilmIds.has(id)
+  );
+  if (missingHiddenIds.length > 0) {
+    const extra = await Film.find({ _id: { $in: missingHiddenIds } })
+      .select(CANDIDATE_FILM_FIELDS)
+      .lean();
+    feedbackFilms.push(...extra);
+  }
 
   const fullCount = ratings.filter((item) => item.completeness === 'full').length;
 
@@ -224,6 +300,8 @@ async function loadUserContext(userId, options = {}) {
       fullRatings: fullCount,
       vibesOnly: ratings.length - fullCount,
       candidates: visibleCandidates.length,
+      // Это размер пула + оценённые, а не весь каталог: полный count не нужен
+      // движку и не должен превращаться в отдельный COUNT по 50k.
       catalogFilms: candidates.length + ratedFilmIds.size,
       watchlist: signals.watchlist.size,
       likes: signals.likes.size,
@@ -234,6 +312,8 @@ async function loadUserContext(userId, options = {}) {
 
 module.exports = {
   FILM_FIELDS,
+  RATED_FILM_FIELDS,
+  CANDIDATE_FILM_FIELDS,
   loadUserRatings,
   loadCandidates,
   loadSignals,
