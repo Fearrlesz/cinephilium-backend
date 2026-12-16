@@ -55,7 +55,9 @@ const EXPECTED_INDEXES = [
   // 006: префиксный поиск каталога и sort=title.
   { titleLower: 1, _id: 1 },
   // 008: поиск по оригинальному названию.
-  { originalTitleLower: 1 }
+  { originalTitleLower: 1 },
+  // 012: пул кандидатов рекомендаций по полноте и популярности TMDB.
+  { detailLevel: 1, tmdbPopularity: -1 }
 ];
 
 // 004: индексы чтения профильных вкладок и модерации.
@@ -141,7 +143,7 @@ after(async () => {
 
 test('миграция дважды подряд не падает и пишет манифест один раз', async () => {
   const first = await runMigrations({ logger: silent });
-  assert.equal(first.length, 11);
+  assert.equal(first.length, 12);
   assert.deepEqual(
     first.map(item => item.name),
     [
@@ -155,7 +157,8 @@ test('миграция дважды подряд не падает и пишет
       '008-search-indexes',
       '009-lists-favorites-indexes',
       '010-list-import-jobs',
-      '011-list-official-index'
+      '011-list-official-index',
+      '012-film-detail-level'
     ]
   );
   assert.equal(first[0].status, 'applied');
@@ -171,6 +174,7 @@ test('миграция дважды подряд не падает и пишет
   assert.equal(first[8].status, 'applied');
   assert.equal(first[9].status, 'applied');
   assert.equal(first[10].status, 'applied');
+  assert.equal(first[11].status, 'applied');
 
   const second = await runMigrations({ logger: silent });
   assert.ok(
@@ -274,7 +278,7 @@ test('004 не удаляет индексы, которых нет в схем�
 
 test('dry-run не создаёт индексы и не пишет манифест', async () => {
   const results = await runMigrations({ dryRun: true, logger: silent });
-  assert.equal(results.length, 11);
+  assert.equal(results.length, 12);
   assert.ok(results.every(item => item.status === 'dry-run'));
   assert.equal(results[0].status, 'dry-run');
   assert.equal(results[1].status, 'dry-run');
@@ -283,6 +287,7 @@ test('dry-run не создаёт индексы и не пишет манифе
   assert.equal(results[4].status, 'dry-run');
   assert.equal(results[5].status, 'dry-run');
   assert.equal(results[6].status, 'dry-run');
+  assert.equal(results[11].status, 'dry-run');
 
   const m004 = results.find(item => item.name === '004-comment-review-indexes');
   const toCreate = createdKeysOf(m004.result);
@@ -533,6 +538,65 @@ test('010 создаёт индексы import jobs; повторный apply �
   const again = await migration.up({ logger: silent });
   assert.deepEqual(again.importjobs.toCreate, []);
   assert.deepEqual(again.importjobs.created, []);
+});
+
+// 012: разметка полноты документа по credits. Без неё фильтр { detailLevel:
+// 'full' } не находит старые документы, а индекс пула кандидатов не создан.
+test('012 размечает detailLevel/enrichedAt и создаёт индекс; повтор — no-op', async () => {
+  const migration = require('../migrations/012-film-detail-level');
+  const createdAt = new Date('2020-02-03T04:05:06.000Z');
+
+  await Film.collection.insertMany([
+    { tmdbId: 6_000_001, title: 'С credits и датой', credits: [{ name: 'Актёр', creditType: 'cast' }], createdAt },
+    { tmdbId: 6_000_002, title: 'С credits без даты', credits: [{ name: 'Актёр', creditType: 'cast' }] },
+    { tmdbId: 6_000_003, title: 'Пустой credits', credits: [], createdAt },
+    { tmdbId: 6_000_004, title: 'Без credits', createdAt }
+  ]);
+
+  assert.equal(
+    await Film.collection.countDocuments({ detailLevel: { $exists: true } }),
+    0,
+    'старые документы не имеют detailLevel до миграции'
+  );
+
+  const dry = await migration.up({ dryRun: true, logger: silent });
+  assert.equal(dry.full, 2);
+  assert.equal(dry.lite, 2);
+  assert.deepEqual(dry.toCreate, [{ detailLevel: 1, tmdbPopularity: -1 }]);
+  assert.equal(
+    (await listIndexes()).some(index => keyOf(index) === 'detailLevel:1,tmdbPopularity:-1'),
+    false,
+    'dry-run не должен создавать индекс'
+  );
+  assert.equal(await Film.collection.countDocuments({ detailLevel: { $exists: true } }), 0);
+
+  const applied = await migration.up({ logger: silent });
+  assert.equal(applied.fullModified, 2);
+  assert.equal(applied.liteModified, 2);
+  assert.deepEqual(applied.created, ['detailLevel_1_tmdbPopularity_-1']);
+  assert.ok(new Set((await listIndexes()).map(keyOf)).has('detailLevel:1,tmdbPopularity:-1'));
+
+  const fullWithDate = await Film.collection.findOne({ tmdbId: 6_000_001 });
+  const fullWithoutDate = await Film.collection.findOne({ tmdbId: 6_000_002 });
+  const liteEmpty = await Film.collection.findOne({ tmdbId: 6_000_003 });
+  const liteMissing = await Film.collection.findOne({ tmdbId: 6_000_004 });
+
+  assert.equal(fullWithDate.detailLevel, 'full');
+  assert.equal(fullWithDate.enrichedAt.getTime(), createdAt.getTime());
+  assert.equal(fullWithoutDate.detailLevel, 'full');
+  assert.ok(fullWithoutDate.enrichedAt instanceof Date, 'без createdAt enrichedAt — момент миграции');
+  assert.equal(liteEmpty.detailLevel, 'lite');
+  assert.equal(liteMissing.detailLevel, 'lite');
+  assert.equal(liteEmpty.enrichedAt, undefined);
+  assert.equal(liteMissing.enrichedAt, undefined);
+
+  const again = await migration.up({ logger: silent });
+  assert.equal(again.full, 0);
+  assert.equal(again.lite, 0);
+  assert.equal(again.fullModified, 0);
+  assert.equal(again.liteModified, 0);
+  assert.deepEqual(again.toCreate, []);
+  assert.deepEqual(again.created, []);
 });
 
 // 011: витрина «От редакции» не должна сканировать всю коллекцию lists.

@@ -155,6 +155,20 @@ const filmSchema = new mongoose.Schema({
   // коллекцией: это метка на документе, и читается она тем же запросом.
   // Пустой массив — валидное состояние: фильм не правили руками.
   manualFields:     { type: [String], default: [] },
+  // DECISION: 012 — служебный признак полноты документа. default 'lite':
+  // новая запись без явного уровня — недозаполненный документ, а не готовая
+  // карточка. Сейчас 'full' и enrichedAt выставляет только миграция 012;
+  // новые записи остаются 'lite', пока их не поднимет тот код, который
+  // заполнил credits. До миграции 012 у старых документов поля нет, поэтому
+  // запросы с фильтром по detailLevel нельзя писать раньше неё (иначе
+  // { detailLevel: 'full' } не найдёт ни одного старого фильма). tmdb* —
+  // popularity/reputation для сортировки пула кандидатов; наружу через
+  // FILM_FIELDS не отдаются.
+  detailLevel:     { type: String, enum: ['lite', 'full'], default: 'lite' },
+  enrichedAt:      { type: Date, default: null },
+  tmdbPopularity:  { type: Number, default: 0 },
+  tmdbVoteAverage: { type: Number, default: 0 },
+  tmdbVoteCount:   { type: Number, default: 0 },
   createdAt:   { type: Date, default: Date.now },
   createdBy:   { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   // DECISION: B7/5C — денормализованный публичный счётчик сердечек.
@@ -187,6 +201,10 @@ filmSchema.index({ 'stats.averageTechnical': -1, 'stats.votesCount': -1 });
 filmSchema.index({ 'stats.averageCombined': -1, 'stats.votesCount': -1 });
 filmSchema.index({ 'stats.averageVibe': -1, 'stats.votesCount': -1 });
 filmSchema.index({ originalTitleLower: 1 });
+// DECISION: 012 — пул кандидатов рекомендаций выбирается по detailLevel и
+// сортируется по tmdbPopularity. На проде autoIndex выключен, поэтому без
+// миграции 012 этот индекс не появится; строка должна совпадать с ней.
+filmSchema.index({ detailLevel: 1, tmdbPopularity: -1 });
 // DECISION: titleLower впереди — префиксный поиск и sort=title обслуживаются
 // одним индексом. _id в индексе — детерминированный тай-брейкер пагинации:
 // без него Mongo не может отдать сортировку из индекса и делает blocking sort.

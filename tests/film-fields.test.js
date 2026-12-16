@@ -28,6 +28,12 @@ const filmView = require('../src/utils/filmView');
 // manualFields (B-FILM/3) — внутренняя метка ручных правок: импорт читает её
 // отдельным запросом, а в публичный detail она не входит.
 const SERVICE_SCHEMA_FIELDS = new Set(['createdBy', 'stats', '__v', 'manualFields', 'titleLower', 'originalTitleLower']);
+// 012: detailLevel/enrichedAt — служебная разметка полноты документа, tmdb*
+// popularity/vote — внутренние сигналы для отбора пула кандидатов. В ответы
+// API они не входят и в FILM_FIELDS не объявляются.
+for (const field of ['detailLevel', 'enrichedAt', 'tmdbPopularity', 'tmdbVoteAverage', 'tmdbVoteCount']) {
+  SERVICE_SCHEMA_FIELDS.add(field);
+}
 
 // Служебные поля stats: revision нужен CAS при пересчёте, updatedAt — метка
 // времени. Оба внутренние и в ответ не проецируются.
@@ -115,6 +121,18 @@ test('объявленные поля detail существуют в схеме 
     [],
     `FILM_FIELDS.detail обещает поля, которых нет в схеме Film: ${ghosts.join(', ')}`
   );
+});
+
+test('новые служебные поля Film имеют дефолты без обращения к БД', () => {
+  const film = new Film({ title: 'Фильм без TMDB' });
+
+  // 012: новая запись без явного уровня — недозаполненный документ, а не
+  // полноценная карточка. Даты нет — enrichedAt null, счётчики TMDB нулевые.
+  assert.equal(film.detailLevel, 'lite');
+  assert.equal(film.enrichedAt, null);
+  assert.equal(film.tmdbPopularity, 0);
+  assert.equal(film.tmdbVoteAverage, 0);
+  assert.equal(film.tmdbVoteCount, 0);
 });
 
 test('публичные поля stats объявлены в FILM_STAT_FIELDS и наоборот', () => {

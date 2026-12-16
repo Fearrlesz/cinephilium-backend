@@ -261,7 +261,7 @@ Refresh — это **ротация**: при обновлении старый 
 | `invites` | codeHash*, codePrefix, note, createdBy, usedBy, usedAt, revokedAt, expiresAt | `codeHash` unique, `{usedAt, revokedAt, expiresAt}` |
 | `bootstraplocks` | `_id` (`admin-bootstrap`), usedAt, usedBy, ip | `_id` unique (замок одноразового бутстрапа) |
 | `contactrequests` | nickname, contact, message, status (`new`/`approved`/`rejected`), ip, inviteId, reviewedBy, reviewedAt | `{status, createdAt}`, `{ip, createdAt}` |
-| `films` | tmdbId*, title, titleLower, originalTitle, originalTitleLower, year, posterPath, poster (legacy), posterColor, description, genres, director, actors, credits, studios, trailer, createdBy, likesCount (публичный агрегат, weight > 0), stats (средние и счётчики) | `tmdbId` unique, `titleLower`, `originalTitleLower`, `stats.averageTechnical`, `stats.averageCombined` |
+| `films` | tmdbId*, title, titleLower, originalTitle, originalTitleLower, year, posterPath, poster (legacy), posterColor, description, genres, director, actors, credits, studios, trailer, createdBy, likesCount (публичный агрегат, weight > 0), stats (средние и счётчики), detailLevel (`lite`/`full`, служебное), enrichedAt, tmdbPopularity, tmdbVoteAverage, tmdbVoteCount | `tmdbId` unique, `titleLower`, `originalTitleLower`, `stats.averageTechnical`, `stats.averageCombined`, `{detailLevel, tmdbPopularity}` |
 | `ratings` | userId, filmId, completeness (`vibe`/`full`), genrePreset, blockWeights, scores (15 полей), vibe, technicalScore, combinedScore (0 = не вычислено), textReview, likes, weight, ip, vibeCreatedAt | `{userId, filmId}` unique, `filmId`, `userId`, `{userId, vibeCreatedAt}` |
 | `reviews` | userId, filmId, ratingId, title, text (350..15000), isSpoiler, likes, status | `{filmId, createdAt}`, `{userId, filmId}` unique |
 | `watches` | userId, filmId, watchedAt, isRewatch, tags (1–30 символов, до 10), ratingId, reviewId | `{userId, watchedAt}`, `{filmId}`, `{userId, filmId}` |
@@ -411,6 +411,26 @@ credits/медиа, в списки не попадают. Белый списо
 `trailer`, `createdAt`. `createdBy` не входит и здесь: это служебная ссылка,
 фронтенду она не нужна. Новые поля B-FILM (credits/медиа/studios) нужно добавлять
 в список явно — сами они в ответ не попадут.
+
+### Признак полноты документа Film (`detailLevel`)
+
+`Film.detailLevel` — служебное поле (`'lite'` | `'full'`), наружу не отдаётся:
+в `FILM_FIELDS` его нет. `'full'` означает, что у фильма заполнен `credits`;
+`'lite'` — credits пуст или документ ещё не обогащён. `enrichedAt` — когда фильм
+получил `'full'`, `tmdbPopularity` / `tmdbVoteAverage` / `tmdbVoteCount` — сигналы
+TMDB для выборки пула кандидатов.
+
+Default в схеме — `'lite'`: новая запись без явного уровня — недозаполненный
+документ, а не полноценная карточка. Сейчас значения выставляет только миграция
+`012-film-detail-level`: существующим фильмам с непустым `credits` она ставит
+`'full'` и `enrichedAt = createdAt` (или момент миграции, если `createdAt` нет),
+остальным — `'lite'`; она же создаёт индекс `{detailLevel, tmdbPopularity}`.
+Новые документы остаются `'lite'` до явной установки — поднимать их до `'full'`
+должен код, который заполнил `credits` (отдельная задача).
+
+До применения миграции запросы с фильтром по `detailLevel` не пишем: у старых
+документов поля нет, и `{ detailLevel: 'full' }` их не найдёт. После миграции все
+существующие документы размечены, и фильтр безопасен.
 
 ### Поиск
 
