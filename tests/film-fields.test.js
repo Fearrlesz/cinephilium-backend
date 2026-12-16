@@ -312,7 +312,7 @@ test('pickFields отдаёт только поля набора и не спр�
   // credits обязан пройти в detail — проверяем совпадение по значению.
   assert.deepEqual(detail.credits, doc.credits, 'detail.credits должен совпадать с исходным массивом');
   // media проходит целиком: это поле страницы, а не карточки. Обрезка
-  // backdrops до 10 проверяется на схеме в tests/film-credits.test.js.
+  // backdrops до 3 проверяется на схеме в tests/film-credits.test.js.
   assert.equal(detail.media.backdrops[0].filePath, '/b.jpg',
     'detail.media.backdrops[0].filePath должен сохраниться');
   assert.equal(detail.runtime, doc.runtime, 'detail.runtime должен сохраниться');

@@ -394,7 +394,7 @@ const APPEND_TO_RESPONSE = 'credits,videos,images,release_dates';
 const CAST_LIMIT = 30;
 // Совпадает со setter'ом media.backdrops в Film.js (MEDIA_BACKDROPS_LIMIT):
 // режем на записи, а не на чтении, чтобы лишние кадры не занимали место.
-const BACKDROPS_LIMIT = 10;
+const BACKDROPS_LIMIT = 3;
 // DECISION: только ключевые роли. TMDB отдаёт весь съёмочный состав
 // (осветители, ассистенты, водители), а странице фильма нужны режиссёр,
 // сценарист, продюсер и композитор — остальное шум в документе и в ответе.

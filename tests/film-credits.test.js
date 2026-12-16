@@ -114,7 +114,7 @@ async function seedFilm() {
       }
     ],
     media: {
-      // 12 > лимита 10: проверяем, что setter обрезает ещё на записи.
+      // 12 > лимита 3: проверяем, что setter обрезает ещё на записи.
       backdrops: Array.from({ length: 12 }, (_, i) => ({
         filePath: `/b${i}.jpg`,
         width: 1920,
@@ -195,8 +195,8 @@ test('GET /api/films/:id отдаёт credits/studios/media и новые пол
   assert.equal(data.studios[0].name, 'Warner Bros.');
   assert.ok(data.studios[0].studioId, 'studioId должен доехать до клиента');
 
-  // Лимит 10 — инвариант схемы: в базе лежит не больше десяти кадров.
-  assert.equal(data.media.backdrops.length, 10);
+  // Лимит 3 — инвариант схемы: в базе лежит не больше трёх кадров.
+  assert.equal(data.media.backdrops.length, 3);
   assert.equal(data.media.backdrops[0].filePath, '/b0.jpg');
   assert.equal(data.media.videos[0].key, 'abc');
 
@@ -245,7 +245,7 @@ test('GET /api/films/:id сохраняет director и actors для старо
   assert.deepEqual(data.actors, ['Киану Ривз', 'Кэрри-Энн Мосс']);
 });
 
-test('схема Film: backdrops обрезаются до 10, creditType ограничен cast/crew', () => {
+test('схема Film: backdrops обрезаются до 3, creditType ограничен cast/crew', () => {
   // Валидация схемы не требует базы — проверяем её до любых запросов.
   const film = new Film({
     title: 'Без базы',
@@ -259,8 +259,8 @@ test('схема Film: backdrops обрезаются до 10, creditType огр
     }
   });
 
-  assert.equal(film.media.backdrops.length, 10, 'setter обязан обрезать 15 до 10');
-  assert.equal(film.media.backdrops[9].filePath, '/raw9.jpg');
+  assert.equal(film.media.backdrops.length, 3, 'setter обязан обрезать 15 до 3');
+  assert.equal(film.media.backdrops[2].filePath, '/raw2.jpg');
 
   const creditType = Film.schema.path('credits').schema.path('creditType');
   assert.ok(creditType, 'у credits должен быть путь creditType');

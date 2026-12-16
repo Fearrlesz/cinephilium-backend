@@ -69,8 +69,9 @@ const studioRefSchema = new mongoose.Schema({
 // DECISION: B-FILM/1-backdrops-limit — TMDB отдаёт десятки кадров, а странице
 // фильма хватает ограниченной галереи. Режем на записи (setter), а не на
 // чтении: иначе лишние пути занимают место в каждом документе и тянутся через
-// $project в ответ, который их всё равно отбросит.
-const MEDIA_BACKDROPS_LIMIT = 10;
+// $project в ответ, который их всё равно отбросит. 3 кадра — компромисс между
+// галереей/фоном карточки и памятью Layero Free.
+const MEDIA_BACKDROPS_LIMIT = 3;
 
 const backdropSchema = new mongoose.Schema({
   filePath: String,

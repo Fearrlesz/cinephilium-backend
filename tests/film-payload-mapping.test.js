@@ -318,17 +318,17 @@ test('studios маппятся из production_companies, включая отс�
   ]);
 });
 
-test('media.backdrops обрезаются до 10 и маппятся в filePath/width/height/lang', async () => {
+test('media.backdrops обрезаются до 3 и маппятся в filePath/width/height/lang', async () => {
   const payload = await fetchFilm(603);
 
-  assert.equal(payload.media.backdrops.length, 10, '12 кадров в TMDB → 10 в документе');
+  assert.equal(payload.media.backdrops.length, 3, '12 кадров в TMDB → 3 в документе');
   assert.deepEqual(payload.media.backdrops[0], {
     filePath: '/backdrop1.jpg',
     width: 1920,
     height: 1080,
     lang: 'ru'
   });
-  assert.equal(payload.media.backdrops[9].filePath, '/backdrop10.jpg');
+  assert.equal(payload.media.backdrops[2].filePath, '/backdrop3.jpg');
 });
 
 // === Скалярные поля и fallback на en-US ===
