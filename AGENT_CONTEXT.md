@@ -165,7 +165,9 @@
       объявлен **до** `/:id`, иначе `facets` перехватывается как id.
     - Регулярка экранируется через `escapeRegex`; фильтр по рейтингу —
       `stats.votesCount > 0` / `= 0` (C1/stats, п. 18).
-    - Тесты: `tests/catalog-filters.test.js` — 6/6.
+    - С 16.12.2026: `rated=2` (`many|more`) и `minVotes=N` — порог
+      `stats.votesCount >= N` («больше одной оценки» = `minVotes=2`).
+    - Тесты: `tests/catalog-filters.test.js` — 7/7.
 
 14. **6.0.2 — отмена вайба — реализована в этой ветке.**
     - `DELETE /api/ratings/:id` (auth, `writeLimiter`): только владелец и
@@ -345,6 +347,18 @@
        проверку отсутствия личных полей в гостевом ответе. Замер p95:
        `node scripts/bench-recommendations.js` (не входит в `npm test`).
      - Миграций нет: новых полей в схемах не появилось.
+
+ 23. **Защита Layero и удобство подбора фильмов — 16.12.2026.**
+     - `GET /api/films`: `rated=2`/`many`/`more` и `minVotes=N` → `votesCount >= N`
+       («больше одной оценки» — минимум две). `rated=1|0` без изменений.
+     - `GET /api/search` принимает `genre/yearFrom/yearTo/rated/minVotes` и
+       применяет их только к фильмам (люди/студии не фильтруются). Разбор —
+       `parseFilmFilter` в `services/search.js`, тот же контракт, что у каталога.
+     - In-process кэш `searchAllCached` (TTL 60 с, до 300 ключей, ключ включает
+       origin и фильтры; параллельные одинаковые запросы делят Promise).
+       `POST /api/films/import` сбрасывает `clearSearchCache()` вместе с фасетами.
+     - Тесты: `tests/catalog-filters.test.js` — 7/7, `tests/search.test.js` — 14/14.
+     - Миграций нет.
 
 > Важно: миграция уже прошла. Не запускай её на проде «на всякий случай». Для проверки
 > достаточно `countDocuments` из §7.

@@ -9,7 +9,12 @@
 const express = require('express');
 const asyncHandler = require('../utils/asyncHandler');
 const { ValidationError } = require('../utils/errors');
-const { clampLimit, searchAll, getSuggest } = require('../services/search');
+const {
+  clampLimit,
+  parseFilmFilter,
+  searchAllCached,
+  getSuggest
+} = require('../services/search');
 const { QUERY_MAX } = require('../utils/searchText');
 
 const router = express.Router();
@@ -38,8 +43,11 @@ router.get('/suggest', asyncHandler(async (req, res) => {
 router.get('/', asyncHandler(async (req, res) => {
   const query = parseQueryParam(req.query.q);
   const limit = clampLimit(req.query.limit);
+  // Фильтры те же, что у GET /api/films: поиск в пикере списка умеет
+  // сочетать жанр/годы/оценки с «умным» поиском по названию.
+  const filmFilter = parseFilmFilter(req.query);
 
-  res.json(await searchAll(query, { limit, req }));
+  res.json(await searchAllCached(query, { limit, req, filmFilter }));
 }));
 
 module.exports = router;

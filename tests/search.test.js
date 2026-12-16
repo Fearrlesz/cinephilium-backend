@@ -23,7 +23,7 @@ const { MongoMemoryServer } = require('mongodb-memory-server');
 const Film = require('../src/models/Film');
 const Person = require('../src/models/Person');
 const Studio = require('../src/models/Studio');
-const { clearSuggestCache } = require('../src/services/search');
+const { clearSuggestCache, clearSearchCache } = require('../src/services/search');
 const {
   toRussianLayout,
   toLatinLayout,
@@ -161,6 +161,7 @@ before(async () => {
 
 beforeEach(async () => {
   clearSuggestCache();
+  clearSearchCache();
   await Promise.all([
     Film.deleteMany({}),
     Person.deleteMany({}),
@@ -222,6 +223,21 @@ test('«нолан» и «nolan» находят и человека, и его 
   const { data } = await get('/api/search?q=%D0%BD%D0%BE%D0%BB%D0%B0%D0%BD');
   const nolanFilms = titlesOf(data).filter(title => ['Начало', 'Интерстеллар'].includes(title));
   assert.deepEqual(nolanFilms, ['Интерстеллар', 'Начало']);
+});
+
+test('фильтры /api/films работают в /api/search: жанр, годы, оценки', async () => {
+  const byGenre = await get(`/api/search?q=${encodeURIComponent('матрица')}&genre=${encodeURIComponent('Фантастика')}`);
+  assert.equal(byGenre.status, 200);
+  assert.deepEqual(titlesOf(byGenre.data), ['Матрица']);
+
+  const byYear = await get(`/api/search?q=${encodeURIComponent('нолан')}&yearFrom=2012`);
+  assert.equal(byYear.status, 200);
+  assert.deepEqual(titlesOf(byYear.data), ['Интерстеллар']);
+
+  const oneVote = await get(`/api/search?q=${encodeURIComponent('привет')}&rated=1`);
+  assert.ok(titlesOf(oneVote.data).includes('Привет, мир'));
+  const manyVotes = await get(`/api/search?q=${encodeURIComponent('привет')}&rated=2`);
+  assert.equal(titlesOf(manyVotes.data).includes('Привет, мир'), false);
 });
 
 test('опечатка в имени («ноolan») всё равно находит Нолана', async () => {

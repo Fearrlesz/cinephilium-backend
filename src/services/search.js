@@ -75,6 +75,47 @@ function clampLimit(raw) {
   return Math.min(SEARCH_LIMIT_MAX, Math.max(1, parsed));
 }
 
+// Фильтры фильмов для поиска — тот же контракт, что у GET /api/films:
+// genre/yearFrom/yearTo/rated (1 — есть оценки, 0 — без оценок, 2 — больше
+// одной оценки), плюс явный порог minVotes. Поиск по людям и студиям они не
+// ограничивают: это фильтр выдачи фильмов, а не всего ответа.
+function parseFilmFilter(query = {}) {
+  const filter = {};
+  const genre = String(query.genre || '').trim().slice(0, 80);
+  if (genre) filter.genres = genre;
+
+  const yearFrom = parseInt(query.yearFrom, 10);
+  const yearTo = parseInt(query.yearTo, 10);
+  if (Number.isFinite(yearFrom) || Number.isFinite(yearTo)) {
+    filter.year = {};
+    if (Number.isFinite(yearFrom)) filter.year.$gte = yearFrom;
+    if (Number.isFinite(yearTo)) filter.year.$lte = yearTo;
+  }
+
+  const ratedParam = String(query.rated || '').toLowerCase();
+  let minVotes = null;
+  if (['1', 'with', 'rated'].includes(ratedParam)) minVotes = 1;
+  else if (['2', 'many', 'more'].includes(ratedParam)) minVotes = 2;
+  else if (['0', 'without', 'unrated'].includes(ratedParam)) {
+    filter['stats.votesCount'] = { $in: [0, null] };
+  }
+
+  const rawMinVotes = parseInt(query.minVotes, 10);
+  if (Number.isFinite(rawMinVotes) && rawMinVotes > 0) {
+    minVotes = Math.min(Math.max(minVotes || 0, rawMinVotes), 100000);
+  }
+  if (minVotes !== null) {
+    filter['stats.votesCount'] = { $gte: minVotes };
+  }
+
+  return filter;
+}
+
+function combineFilter(condition, filmFilter) {
+  if (!filmFilter || Object.keys(filmFilter).length === 0) return condition;
+  return condition ? { $and: [condition, filmFilter] } : filmFilter;
+}
+
 function escapeValue(value) {
   return escapeRegex(value);
 }
@@ -175,15 +216,15 @@ function shapeStudio(studio) {
  * прямые совпадения не добрали лимит. Так обычный запрос с популярным префиксом
  * не платит за неиндексируемый regex.
  */
-async function findTitleFilms(variants, limit) {
+async function findTitleFilms(variants, limit, filmFilter = null) {
   const fields = ['titleLower', 'originalTitleLower'];
-  const exact = {
+  const exact = combineFilter({
     $or: fields.flatMap(field => ([{ [field]: { $in: variants } }]))
-  };
+  }, filmFilter);
 
   const [exactRows, prefixRows] = await Promise.all([
     Film.find(exact).select(FILM_SEARCH_PROJECTION).limit(TITLE_POOL).lean(),
-    Film.find(fieldsOr(fields, variants, true))
+    Film.find(combineFilter(fieldsOr(fields, variants, true), filmFilter))
       .select(FILM_SEARCH_PROJECTION)
       .limit(TITLE_POOL)
       .lean()
@@ -195,7 +236,7 @@ async function findTitleFilms(variants, limit) {
   }
 
   if (byId.size < limit) {
-    const substringRows = await Film.find(fieldsOr(fields, variants, false))
+    const substringRows = await Film.find(combineFilter(fieldsOr(fields, variants, false), filmFilter))
       .select(FILM_SEARCH_PROJECTION)
       .limit(TITLE_POOL)
       .lean();
@@ -218,13 +259,13 @@ function rankTitleFilms(films, variants, limit) {
  * нему не нашлось — по двум: «атрица»/«ноолан» теряют символ в начале слова, и
  * трёхбуквенный префикс уже не совпадает. Оба пула ограничены FUZZY_POOL.
  */
-async function findFuzzyFilms(variants, limit, excludeIds) {
+async function findFuzzyFilms(variants, limit, excludeIds, filmFilter = null) {
   const fields = ['titleLower', 'originalTitleLower'];
   const longVariants = variants.filter(value => value.length >= FUZZY_WORD_MIN);
   if (longVariants.length === 0) return [];
 
   const collect = async prefixes => {
-    const rows = await Film.find(fieldsOr(fields, prefixes, true))
+    const rows = await Film.find(combineFilter(fieldsOr(fields, prefixes, true), filmFilter))
       .select(FILM_SEARCH_PROJECTION)
       .limit(FUZZY_POOL)
       .lean();
@@ -432,7 +473,7 @@ async function findPersons(variants, limit) {
  * Фильмы человека: сначала по идентификаторам (индекс credits.tmdbPersonId /
  * personId), затем по имени — для ещё не разрешённых credit-строк.
  */
-async function findFilmsByPersons(persons, limit, excludeIds) {
+async function findFilmsByPersons(persons, limit, excludeIds, filmFilter = null) {
   if (!persons.length) return [];
 
   const tmdbIds = persons.map(person => person.tmdbId).filter(Number.isInteger);
@@ -447,7 +488,7 @@ async function findFilmsByPersons(persons, limit, excludeIds) {
   if (names.length) conditions.push({ 'credits.name': { $in: names } });
   if (!conditions.length) return [];
 
-  const rows = await Film.find({ $or: conditions })
+  const rows = await Film.find(combineFilter({ $or: conditions }, filmFilter))
     .select(FILM_SEARCH_PROJECTION)
     .sort({ 'stats.votesCount': -1 })
     .limit(CREDIT_FILMS_LIMIT + excludeIds.size + limit)
@@ -566,7 +607,11 @@ async function findStudios(variants, limit) {
  * если прямой поиск не добрал лимит — так типичный запрос остаётся в трёх
  * индексных выборках.
  */
-async function searchAll(rawQuery, { limit = SEARCH_LIMIT_DEFAULT, req = null } = {}) {
+async function searchAll(rawQuery, {
+  limit = SEARCH_LIMIT_DEFAULT,
+  req = null,
+  filmFilter = null
+} = {}) {
   const startedAt = process.hrtime.bigint();
   const variants = queryVariants(rawQuery);
   const personLimit = Math.min(limit, PERSON_LIMIT_MAX);
@@ -574,7 +619,7 @@ async function searchAll(rawQuery, { limit = SEARCH_LIMIT_DEFAULT, req = null } 
 
   const allPersonsPromise = findPersons(variants, PERSON_POOL);
   const [titleRows, allPersons, studios] = await Promise.all([
-    findTitleFilms(variants, limit),
+    findTitleFilms(variants, limit, filmFilter),
     allPersonsPromise,
     findStudios(variants, studioLimit)
   ]);
@@ -584,7 +629,7 @@ async function searchAll(rawQuery, { limit = SEARCH_LIMIT_DEFAULT, req = null } 
   const seen = new Set(films.map(row => String(row.film._id)));
 
   if (films.length < limit) {
-    const fuzzyRows = await findFuzzyFilms(variants, limit - films.length, seen);
+    const fuzzyRows = await findFuzzyFilms(variants, limit - films.length, seen, filmFilter);
     for (const row of fuzzyRows) {
       const key = String(row.film._id);
       if (seen.has(key)) continue;
@@ -596,7 +641,7 @@ async function searchAll(rawQuery, { limit = SEARCH_LIMIT_DEFAULT, req = null } 
   // Фильмы человека ищем по его совпадению с запросом, а не по уже усечённой
   // секции «Люди»: иначе шестой Нолан в выдаче людей выпал бы из фильмов.
   if (films.length < limit) {
-    const creditRows = await findFilmsByPersons(allPersons, limit - films.length, seen);
+    const creditRows = await findFilmsByPersons(allPersons, limit - films.length, seen, filmFilter);
     for (const row of creditRows) {
       const key = String(row.film._id);
       if (seen.has(key)) continue;
@@ -692,14 +737,69 @@ function clearSuggestCache() {
   suggestCache.clear();
 }
 
+// Кэш полного поиска: подсказки в пикере/каталоге часто повторяют один и тот
+// же запрос (возврат в поле, повторный ввод, несколько вкладок). TTL короткий,
+// как у suggest, память ограничена, ключ включает origin — URL постеров в
+// ответе зависят от хоста запроса. Как и у suggest, кэшируем Promise, чтобы
+// параллельные одинаковые запросы не запускали расчёт дважды.
+const SEARCH_CACHE_TTL_MS = 60 * 1000;
+const SEARCH_CACHE_MAX = 300;
+const searchCache = new Map();
+
+function requestOriginForCache(req) {
+  if (!req || typeof req.get !== 'function') return '';
+  const host = req.get('host');
+  if (!host) return '';
+  return `${req.protocol || 'http'}://${host}`;
+}
+
+function searchCacheKey(rawQuery, { limit, req, filmFilter }) {
+  return JSON.stringify([
+    normalizeSearchText(rawQuery),
+    limit,
+    requestOriginForCache(req),
+    filmFilter && Object.keys(filmFilter).length ? filmFilter : null
+  ]);
+}
+
+function searchAllCached(rawQuery, options = {}) {
+  const key = searchCacheKey(rawQuery, options);
+  const now = Date.now();
+  const cached = searchCache.get(key);
+
+  if (cached && cached.expiresAt > now) return cached.promise;
+  if (cached) searchCache.delete(key);
+
+  const promise = searchAll(rawQuery, options).catch(error => {
+    searchCache.delete(key);
+    throw error;
+  });
+
+  searchCache.set(key, { promise, expiresAt: now + SEARCH_CACHE_TTL_MS });
+
+  if (searchCache.size > SEARCH_CACHE_MAX) {
+    const oldest = searchCache.keys().next().value;
+    if (oldest !== undefined && oldest !== key) searchCache.delete(oldest);
+  }
+
+  return promise;
+}
+
+function clearSearchCache() {
+  searchCache.clear();
+}
+
 module.exports = {
   SEARCH_LIMIT_DEFAULT,
   SEARCH_LIMIT_MAX,
   CREDIT_FILMS_LIMIT,
   clampLimit,
+  parseFilmFilter,
   searchAll,
+  searchAllCached,
   getSuggest,
   clearSuggestCache,
+  clearSearchCache,
   // Экспорт для тестов ранжирования без базы.
   compareFilmRank,
   filmTier

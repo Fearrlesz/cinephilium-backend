@@ -32,6 +32,7 @@ const { loadFilmUsersPage } = require('../utils/filmUsersPage');
 const { resolveViewer, resolveViewerId } = require('../utils/viewer');
 const recommendations = require('../services/recommendations');
 const { registerInvalidator, registerResetHook } = require('../services/recommendations/cache');
+const { clearSearchCache } = require('../services/search');
 
 const asyncHandler = require('../utils/asyncHandler');
 const { NotFoundError, ValidationError } = require('../utils/errors');
@@ -55,7 +56,7 @@ const CATALOG_CACHE_TTL_MS = 30 * 1000;
 const CATALOG_CACHE_MAX = 64;
 const catalogCache = new Map();
 
-function catalogCacheKey({ sort, page, limit, q, genre, yearFrom, yearTo, rated }) {
+function catalogCacheKey({ sort, page, limit, q, genre, yearFrom, yearTo, rated, minVotes }) {
   return JSON.stringify([
     sort,
     page,
@@ -64,7 +65,8 @@ function catalogCacheKey({ sort, page, limit, q, genre, yearFrom, yearTo, rated 
     genre,
     Number.isFinite(yearFrom) ? yearFrom : null,
     Number.isFinite(yearTo) ? yearTo : null,
-    rated
+    rated,
+    minVotes
   ]);
 }
 
@@ -622,6 +624,16 @@ router.get('/', asyncHandler(async (req, res, next) => {
     ? 'rated'
     : ['0', 'without', 'unrated'].includes(ratedParam) ? 'unrated' : null;
 
+  // «Больше одной оценки» — не путать с «есть хотя бы одна»: rated=2 (или
+  // «many/more») и minVotes=2 требуют минимум две оценки. minVotes — отдельный
+  // параметр на будущее, чтобы порог можно было поднять без нового значения rated.
+  let minVotes = null;
+  if (['2', 'many', 'more'].includes(ratedParam)) minVotes = 2;
+  const rawMinVotes = parseInt(req.query.minVotes, 10);
+  if (Number.isFinite(rawMinVotes) && rawMinVotes > 0) {
+    minVotes = Math.min(Math.max(minVotes || 0, rawMinVotes), 100000);
+  }
+
   const match = {};
   // Префикс по titleLower: только такой regex планировщик покрывает индексом.
   if (q) match.titleLower = { $regex: `^${escapeRegex(q.toLowerCase())}` };
@@ -649,9 +661,14 @@ router.get('/', asyncHandler(async (req, res, next) => {
   // чтобы {titleLower:1,_id:1} обслуживал и префиксный поиск, и порядок.
   // Тонкая проекция стоит уже после сортировки и индексу не мешает.
   const pipeline = [{ $match: match }];
-  if (rated === 'rated') pipeline.push({ $match: { 'stats.votesCount': { $gt: 0 } } });
-  // $in [0, null] — фильмы, созданные до появления stats, тоже «без оценок».
-  if (rated === 'unrated') pipeline.push({ $match: { 'stats.votesCount': { $in: [0, null] } } });
+  if (minVotes !== null) {
+    pipeline.push({ $match: { 'stats.votesCount': { $gte: minVotes } } });
+  } else if (rated === 'rated') {
+    pipeline.push({ $match: { 'stats.votesCount': { $gt: 0 } } });
+  } else if (rated === 'unrated') {
+    // $in [0, null] — фильмы, созданные до появления stats, тоже «без оценок».
+    pipeline.push({ $match: { 'stats.votesCount': { $in: [0, null] } } });
+  }
 
   const sortStage = isTitle
     ? { $sort: { titleLower: 1, _id: 1 } }
@@ -686,7 +703,7 @@ router.get('/', asyncHandler(async (req, res, next) => {
     );
   }
 
-  const cacheKey = catalogCacheKey({ sort, page, limit, q, genre, yearFrom, yearTo, rated });
+  const cacheKey = catalogCacheKey({ sort, page, limit, q, genre, yearFrom, yearTo, rated, minVotes });
   const cached = await getCatalogResult(cacheKey, async () => {
     const [result = {}] = await Film.aggregate(pipeline).option({ allowDiskUse: true });
     const films = result.films || [];
@@ -711,10 +728,13 @@ router.post('/import', writeLimiter, authenticate, [
   if (checkValidation(req, next)) return;
 
   // Любой импорт может изменить набор жанров и границы годов (новый фильм или
-  // обогащение старого), поэтому кэш фасетов и каталога сбрасываем до записи.
-  // Сброс до ошибки безвреден: следующий запрос просто пересчитает данные.
+  // обогащение старого), поэтому кэш фасетов, каталога и поиска сбрасываем до
+  // записи. Сброс до ошибки безвреден: следующий запрос просто пересчитает
+  // данные. Кэш поиска тоже чистим, чтобы новый/обновлённый фильм не оставался
+  // 60 секунд невидимым в /api/search.
   clearFacetsCache();
   clearCatalogCache();
+  clearSearchCache();
 
   const filmData = await fetchFilm(req.body.tmdbId);
 

@@ -42,6 +42,11 @@ before(async () => {
     password: 'hash',
     nickname: 'catalog'
   });
+  const secondUser = await User.create({
+    email: 'catalog2@example.com',
+    password: 'hash',
+    nickname: 'catalog2'
+  });
   const rows = [
     ['Alpha', 2001, ['Drama'], 8],
     ['Beta', 2005, ['Comedy'], 7],
@@ -58,6 +63,16 @@ before(async () => {
         completeness: 'vibe',
         vibe: score
       });
+      // Второй голос только у Alpha: на нём проверяется фильтр
+      // «больше одной оценки» (votesCount >= 2), у остальных ровно одна.
+      if (title === 'Alpha') {
+        await Rating.create({
+          userId: secondUser._id,
+          filmId: film._id,
+          completeness: 'vibe',
+          vibe: score
+        });
+      }
     }
   }
 
@@ -107,6 +122,19 @@ test('rated filters with and without ratings', async () => {
   assert.deepEqual(rated.data.films.map(f => f.title).sort(), ['Alpha', 'Beta', 'Gamma']);
   const unrated = await get('/api/films?rated=0&limit=50');
   assert.deepEqual(unrated.data.films.map(f => f.title).sort(), ['Delta', 'Epsilon']);
+});
+
+test('rated=2 and minVotes keep only films with more than one rating', async () => {
+  const many = await get('/api/films?rated=2&limit=50');
+  assert.equal(many.status, 200);
+  assert.deepEqual(many.data.films.map(f => f.title), ['Alpha']);
+  assert.equal(many.data.pagination.total, 1);
+
+  const byMinVotes = await get('/api/films?minVotes=2&limit=50');
+  assert.deepEqual(byMinVotes.data.films.map(f => f.title), ['Alpha']);
+
+  const atLeastOne = await get('/api/films?minVotes=1&limit=50');
+  assert.deepEqual(atLeastOne.data.films.map(f => f.title).sort(), ['Alpha', 'Beta', 'Gamma']);
 });
 
 test('sort=title and sort=new are stable and paginated', async () => {
