@@ -160,6 +160,50 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
+// ВРЕМЕННАЯ ДИАГНОСТИКА LAYERO (удалить).
+app.get('/api/health/diag', asyncHandler(async (req, res) => {
+  if (req.headers['x-diag-secret'] !== process.env.TELEGRAM_WEBHOOK_SECRET) {
+    return res.status(404).json({ error: 'not found' });
+  }
+  const mem = process.memoryUsage();
+  res.json({
+    node: process.version,
+    execArgv: process.execArgv,
+    nodeOptions: process.env.NODE_OPTIONS || null,
+    pid: process.pid,
+    uptime: Math.round(process.uptime()),
+    rssMb: Number((mem.rss / 1048576).toFixed(1)),
+    heapTotalMb: Number((mem.heapTotal / 1048576).toFixed(1)),
+    heapUsedMb: Number((mem.heapUsed / 1048576).toFixed(1)),
+    externalMb: Number((mem.external / 1048576).toFixed(1)),
+    arrayBuffersMb: Number((mem.arrayBuffers / 1048576).toFixed(1))
+  });
+}));
+
+app.get('/api/health/diag/migrate', asyncHandler(async (req, res) => {
+  if (req.headers['x-diag-secret'] !== process.env.TELEGRAM_WEBHOOK_SECRET) {
+    return res.status(404).json({ error: 'not found' });
+  }
+  const apply = req.query.apply === '1';
+  const logs = [];
+  const logger = { log: (...args) => logs.push(args.join(' ')) };
+  const { runMigrations } = require('../scripts/migrate');
+  const results = await runMigrations({ dryRun: !apply, logger });
+  const Film = require('./models/Film');
+  const indexes = await Film.collection.indexes();
+  res.json({
+    mode: apply ? 'apply' : 'dry-run',
+    results,
+    wantedIndexes: indexes
+      .filter(index => {
+        const keys = Object.keys(index.key || {});
+        return keys.length === 1 && (keys[0] === 'stats.votesCount' || keys[0] === 'stats.vibesCount');
+      })
+      .map(index => ({ name: index.name, key: index.key })),
+    logs
+  });
+}));
+
 // Render и внешние мониторинги дёргают корень домена. Без этого маршрута каждый
 // health-check писал в лог 404 со стеком и выглядел как ошибка приложения.
 app.get('/', (_req, res) => {
