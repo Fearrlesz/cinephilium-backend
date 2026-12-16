@@ -21,7 +21,7 @@ const Film = require('../../models/Film');
 const Rating = require('../../models/Rating');
 const Watch = require('../../models/Watch');
 const { extractFilmFeatures, buildIdf, buildVector, cosineSimilarity, sharedAnchors, clamp } = require('./features');
-const { similarCache, registerResetHook } = require('./cache');
+const { similarCache, registerResetHook, registerInvalidator } = require('./cache');
 const { NotFoundError } = require('../../utils/errors');
 const { FILM_CARD_PROJECTION, shapeFilmAggregates } = require('../../utils/filmAggregates');
 const { withPosterUrl } = require('../../utils/poster');
@@ -67,7 +67,22 @@ const POPULARITY_PRIOR_VOTES = 20;
 // Общий режиссёр/сценарист/композитор/актёр — сильное свидетельство, ради
 // которого фильм показывают рядом даже при скромном косинусе. Жанр к таким не
 // относится: «ещё одна драма» — это ещё не «похожее».
-const PEOPLE_ANCHOR_KINDS = new Set(['director', 'writer', 'composer', 'actor']);
+// Битовая маска вместо Set на каждый фильм: computePool проходит по всему
+// снимку и раньше создавал Set/массив видов для каждого кандидата.
+const ANCHOR_KIND_BITS = Object.freeze({
+  director: 1 << 0,
+  writer: 1 << 1,
+  composer: 1 << 2,
+  actor: 1 << 3,
+  genre: 1 << 4,
+});
+const PEOPLE_ANCHOR_BITS =
+  ANCHOR_KIND_BITS.director |
+  ANCHOR_KIND_BITS.writer |
+  ANCHOR_KIND_BITS.composer |
+  ANCHOR_KIND_BITS.actor;
+
+const FALLBACK_REASONS = Object.freeze(['популярное в Cinephilium']);
 
 /**
  * Разбор общих признаков: какие якоря совпали, насколько они сильные и есть ли
@@ -79,20 +94,26 @@ const PEOPLE_ANCHOR_KINDS = new Set(['director', 'writer', 'composer', 'actor'])
  */
 function matchProfile(target, candidate) {
   const anchors = sharedAnchors(target, candidate);
-  const kinds = new Set(anchors.map((anchor) => anchor.kind));
   let boost = 0;
-  for (const kind of kinds) {
-    boost += config.similar.anchorWeights[kind] || 0;
+  let mask = 0;
+  let genreCount = 0;
+  let hasPeople = false;
+  for (const anchor of anchors) {
+    const bit = ANCHOR_KIND_BITS[anchor.kind];
+    if (anchor.kind === 'genre') genreCount += 1;
+    if (!bit || (mask & bit)) continue;
+    mask |= bit;
+    boost += config.similar.anchorWeights[anchor.kind] || 0;
+    if (bit & PEOPLE_ANCHOR_BITS) hasPeople = true;
   }
-  return {
-    anchors,
-    boost,
-    hasPeople: [...kinds].some((kind) => PEOPLE_ANCHOR_KINDS.has(kind)),
-    genreCount: anchors.filter((anchor) => anchor.kind === 'genre').length,
-  };
+  return { anchors, boost, hasPeople, genreCount };
 }
 
 let snapshot = null;
+let snapshotPromise = null;
+// Поколение снимка: инвалидация посреди сборки не должна оставить в кэше
+// устаревший результат старого промиса.
+let snapshotGeneration = 0;
 
 /**
  * Проекция карточки в той же форме, что отдаёт каталог. shapeFilmAggregates
@@ -192,38 +213,46 @@ function reasonsFor(target, candidate, anchors) {
  * @param {number} [now]
  * @returns {Promise<{builtAt: number, films: Map<string, any>, featuresByFilmId: Map<string, any>, vectorsByFilmId: Map<string, any>, idf: Map<string, number>}>}
  */
-async function loadSnapshot(now = Date.now()) {
-  if (snapshot && now - snapshot.builtAt < config.similar.catalogTtlMs) {
-    return snapshot;
-  }
-
+async function buildSnapshot(now) {
   const maxFilms = Math.max(1, Math.floor(Number(config.similar.snapshotMaxFilms) || 1));
-  const films = await Film.aggregate([
-    { $project: SIMILAR_PROJECTION },
-    {
-      $addFields: {
-        _snapshotHasCredits: {
-          $cond: [{ $gt: [{ $size: { $ifNull: ['$credits', []] } }, 0] }, 1, 0],
-        },
-        _snapshotVotes: {
-          $add: [
-            { $ifNull: ['$stats.votesCount', 0] },
-            { $ifNull: ['$tmdbVoteCount', 0] },
-          ],
+
+  // Сортировка нужна только когда каталог больше лимита снимка: она выбирает
+  // приоритетные фильмы с credits и голосами. Если вся коллекция помещается в
+  // снимок, blocking $sort по всем документам — чистая трата CPU на 0.25 vCPU.
+  // estimatedDocumentCount читает метаданные коллекции и не поднимает курсор.
+  const totalDocs = await Film.estimatedDocumentCount();
+  const pipeline = [{ $project: SIMILAR_PROJECTION }];
+  if (totalDocs > maxFilms) {
+    pipeline.push(
+      {
+        $addFields: {
+          _snapshotHasCredits: {
+            $cond: [{ $gt: [{ $size: { $ifNull: ['$credits', []] } }, 0] }, 1, 0],
+          },
+          _snapshotVotes: {
+            $add: [
+              { $ifNull: ['$stats.votesCount', 0] },
+              { $ifNull: ['$tmdbVoteCount', 0] },
+            ],
+          },
         },
       },
-    },
-    {
-      $sort: {
-        _snapshotHasCredits: -1,
-        _snapshotVotes: -1,
-        tmdbPopularity: -1,
-        _id: 1,
+      {
+        $sort: {
+          _snapshotHasCredits: -1,
+          _snapshotVotes: -1,
+          tmdbPopularity: -1,
+          _id: 1,
+        },
       },
-    },
-    { $limit: maxFilms },
-    { $project: { _snapshotHasCredits: 0, _snapshotVotes: 0 } },
-  ]);
+      { $limit: maxFilms },
+      { $project: { _snapshotHasCredits: 0, _snapshotVotes: 0 } }
+    );
+  } else {
+    pipeline.push({ $limit: maxFilms });
+  }
+  const films = await Film.aggregate(pipeline);
+
   const filmsById = new Map();
   const featuresByFilmId = new Map();
   for (const film of films) {
@@ -235,13 +264,58 @@ async function loadSnapshot(now = Date.now()) {
 
   const { idf } = buildIdf([...featuresByFilmId.values()]);
   const vectorsByFilmId = new Map();
+  const candidates = [];
+  const minVotes = config.similar.minVotes;
+  const minTmdbVotes = config.similar.snapshotMinTmdbVotes;
   for (const [filmId, feature] of featuresByFilmId) {
-    vectorsByFilmId.set(filmId, buildVector(feature, idf));
+    const vector = buildVector(feature, idf);
+    vectorsByFilmId.set(filmId, vector);
+    const film = filmsById.get(filmId);
+    // Популярность и признаки «фильм существует» не зависят от исходного
+    // фильма: считаем их один раз на снимок, а не на каждый computePool.
+    const hasSiteVotes = totalVotes(film) >= minVotes;
+    const hasTmdbEvidence = film.detailLevel === 'lite'
+      && Number(film.tmdbVoteCount) >= minTmdbVotes;
+    candidates.push({
+      filmId,
+      feature,
+      vector,
+      popularity: popularityOf(film),
+      hasVotes: hasSiteVotes || hasTmdbEvidence,
+    });
   }
 
-  snapshot = { builtAt: now, films: filmsById, featuresByFilmId, vectorsByFilmId, idf };
-  console.info(`[recs] similar snapshot rebuilt: ${filmsById.size} films (limit ${maxFilms})`);
-  return snapshot;
+  return {
+    builtAt: now,
+    films: filmsById,
+    featuresByFilmId,
+    vectorsByFilmId,
+    idf,
+    candidates,
+  };
+}
+
+async function loadSnapshot(now = Date.now()) {
+  if (snapshot && now - snapshot.builtAt < config.similar.catalogTtlMs) {
+    return snapshot;
+  }
+  // Сборка снимка тяжёлая (aggregate + признаки + IDF + векторы). Без
+  // coalescing холодный всплеск запросов одновременно запускал её несколько
+  // раз и умножал пик CPU/памяти на 0.25 vCPU / 256 МБ.
+  if (snapshotPromise) return snapshotPromise;
+
+  const generation = snapshotGeneration;
+  const promise = buildSnapshot(now)
+    .then((store) => {
+      if (generation === snapshotGeneration) snapshot = store;
+      return store;
+    })
+    .finally(() => {
+      if (snapshotPromise === promise) snapshotPromise = null;
+    });
+
+  snapshotPromise = promise;
+  return promise;
 }
 
 /**
@@ -250,6 +324,8 @@ async function loadSnapshot(now = Date.now()) {
  */
 function invalidateCatalogSnapshot() {
   snapshot = null;
+  snapshotPromise = null;
+  snapshotGeneration += 1;
 }
 
 /**
@@ -265,7 +341,9 @@ function snapshotFilmCount() {
 // весь каталог заново), но полный сброс обязан его ронять: тесты и админские
 // «пересчитать всё» не должны наследовать каталог из прошлой жизни.
 registerResetHook(() => {
-  snapshot = null;
+  invalidateCatalogSnapshot();
+  poolInFlight.clear();
+  poolGeneration += 1;
 });
 
 /**
@@ -293,16 +371,48 @@ async function loadExclusions(viewerId) {
   return excluded;
 }
 
+const poolInFlight = new Map();
+// Поколение пула: точечная инвалидация после оценки не должна дать старому
+// промису записать устаревший пул в кэш уже после сброса.
+let poolGeneration = 0;
+
+registerInvalidator('similarPool', ({ filmId }) => {
+  poolGeneration += 1;
+  if (filmId) poolInFlight.delete(String(filmId));
+  else poolInFlight.clear();
+});
+
 /**
- * Посчитать и закэшировать пул соседей для фильма. Ключ кэша — только filmId:
- * исключения зрителя применяются на выдаче, иначе кэш пришлось бы дробить по
- * каждому пользователю.
+ * Посчитать пул соседей для фильма с coalescing одинаковых холодных запросов.
+ * Ключ кэша — только filmId: исключения зрителя применяются на выдаче, иначе
+ * кэш пришлось бы дробить по каждому пользователю.
  * @param {any} filmId
  * @returns {Promise<Array<object>>}
  */
-async function computePool(filmId) {
-  const target = await Film.findById(filmId).select(SIMILAR_FIELDS).lean();
-  if (!target) throw new NotFoundError('Фильм не найден');
+function computePool(filmId) {
+  const key = String(filmId);
+  const existing = poolInFlight.get(key);
+  if (existing) return existing;
+
+  const promise = computePoolUncached(key).finally(() => {
+    if (poolInFlight.get(key) === promise) poolInFlight.delete(key);
+  });
+  poolInFlight.set(key, promise);
+  return promise;
+}
+
+async function computePoolUncached(targetKey) {
+  // Если снимок уже есть и фильм в нём, берём исходный фильм оттуда — без
+  // лишнего похода в Mongo. Иначе (холодный снимок / фильм вне лимита)
+  // читаем документ напрямую, как раньше.
+  const current = snapshot && Date.now() - snapshot.builtAt < config.similar.catalogTtlMs
+    ? snapshot
+    : null;
+  let target = current ? current.films.get(targetKey) : null;
+  if (!target) {
+    target = await Film.findById(targetKey).select(SIMILAR_FIELDS).lean();
+    if (!target) throw new NotFoundError('Фильм не найден');
+  }
 
   const targetFeature = extractFilmFeatures(target);
   if (!targetFeature) throw new NotFoundError('Фильм не найден');
@@ -310,28 +420,17 @@ async function computePool(filmId) {
   const store = await loadSnapshot();
   const targetVector = buildVector(targetFeature, store.idf);
   const weight = config.similar.popularityWeight;
-  const targetKey = String(filmId);
+  const scoredPool = config.similar.scoredPool;
 
   const similar = [];
   const popular = [];
 
-  for (const [candidateId, film] of store.films) {
-    if (candidateId === targetKey) continue;
-    const vector = store.vectorsByFilmId.get(candidateId);
-    const feature = store.featuresByFilmId.get(candidateId);
-    if (!vector || !feature) continue;
+  for (const candidate of store.candidates) {
+    if (candidate.filmId === targetKey) continue;
 
-    const similarity = cosineSimilarity(targetVector, vector);
-    const match = matchProfile(targetFeature, feature);
-    const popularity = popularityOf(film);
-    // Голоса сайта — основной признак существования. TMDB-голоса у lite — только
-    // свидетельство, что фильм существует и о нём есть данные, а не оценка
-    // сообщества Cinephilium: они открывают порог, но не дают приоритета над
-    // фильмами с оценками сайта (score/порог считаются одинаково).
-    const hasSiteVotes = totalVotes(film) >= config.similar.minVotes;
-    const hasTmdbEvidence = film.detailLevel === 'lite'
-      && Number(film.tmdbVoteCount) >= config.similar.snapshotMinTmdbVotes;
-    const hasVotes = hasSiteVotes || hasTmdbEvidence;
+    const similarity = cosineSimilarity(targetVector, candidate.vector);
+    const match = matchProfile(targetFeature, candidate.feature);
+    const popularity = candidate.popularity;
 
     // Слабый сосед — тот, у кого нет ни одного общего человека и меньше двух
     // общих жанров. Общая драма без людей — это заполнитель, а не сосед.
@@ -345,29 +444,52 @@ async function computePool(filmId) {
     const effective = isWeak ? similarity * config.similar.genreOnlyDamping : similarity;
     const score = clamp((effective + match.boost) * (1 - weight) + popularity * weight, 0, 1);
 
-    if (hasVotes && similarity >= threshold) {
+    if (candidate.hasVotes && similarity >= threshold) {
+      // Строки причин строим только для финального пула после сортировки:
+      // раньше reasonsFor вызывался для каждого похожего кандидата.
       similar.push({
-        filmId: candidateId,
+        filmId: candidate.filmId,
         score: round3(score),
         similarity: round3(similarity),
-        reasons: reasonsFor(targetFeature, feature, match.anchors),
+        _feature: candidate.feature,
+        _anchors: match.anchors,
       });
     } else {
       // Ни голосов, ни достаточной близости: фильм не рекомендация «похожего»,
       // но им можно добрать выдачу, честно назвав источник.
       popular.push({
-        filmId: candidateId,
+        filmId: candidate.filmId,
         score: round3(popularity),
         similarity: round3(similarity),
-        reasons: ['популярное в Cinephilium'],
       });
     }
   }
 
   similar.sort((a, b) => b.score - a.score || b.similarity - a.similarity);
-  popular.sort((a, b) => b.score - a.score);
 
-  return [...similar, ...popular].slice(0, config.similar.scoredPool);
+  const pool = [];
+  for (const entry of similar.slice(0, scoredPool)) {
+    pool.push({
+      filmId: entry.filmId,
+      score: entry.score,
+      similarity: entry.similarity,
+      reasons: reasonsFor(targetFeature, entry._feature, entry._anchors),
+    });
+  }
+
+  if (pool.length < scoredPool) {
+    popular.sort((a, b) => b.score - a.score);
+    for (const entry of popular.slice(0, scoredPool - pool.length)) {
+      pool.push({
+        filmId: entry.filmId,
+        score: entry.score,
+        similarity: entry.similarity,
+        reasons: [...FALLBACK_REASONS],
+      });
+    }
+  }
+
+  return pool;
 }
 
 /**
@@ -421,12 +543,15 @@ async function findSimilarFilms({ filmId, limit, viewerId = null, req = null }) 
 
   let pool = similarCache.get(key);
   const cached = Boolean(pool);
+  let exclusions;
   if (!pool) {
-    pool = await computePool(key);
-    similarCache.set(key, pool);
+    const generation = poolGeneration;
+    // Исключения зрителя не зависят от пула: тянем их параллельно с расчётом.
+    [pool, exclusions] = await Promise.all([computePool(key), loadExclusions(viewerId)]);
+    if (generation === poolGeneration) similarCache.set(key, pool);
+  } else {
+    exclusions = await loadExclusions(viewerId);
   }
-
-  const exclusions = await loadExclusions(viewerId);
   const selected = pool
     .filter((entry) => entry.filmId !== key && !exclusions.has(entry.filmId))
     .slice(0, cappedLimit);

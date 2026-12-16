@@ -29,8 +29,9 @@ const { loadFilmDetail } = require('../services/filmDetailView');
 const { loadFilmCommentPage } = require('../utils/commentPage');
 const { loadFilmReviewPage } = require('../utils/reviewPage');
 const { loadFilmUsersPage } = require('../utils/filmUsersPage');
-const { resolveViewer } = require('../utils/viewer');
+const { resolveViewer, resolveViewerId } = require('../utils/viewer');
 const recommendations = require('../services/recommendations');
+const { registerInvalidator, registerResetHook } = require('../services/recommendations/cache');
 
 const asyncHandler = require('../utils/asyncHandler');
 const { NotFoundError, ValidationError } = require('../utils/errors');
@@ -38,6 +39,67 @@ const { checkValidation } = require('../utils/validate');
 const { parsePaging, pagingFromQuery } = require('../utils/paging');
 
 const router = express.Router();
+
+// ─────────────────────────────────────────────
+// Кэш публичной выдачи каталога
+//
+// Каталог — самый частый экран, а каждый его запрос на 0.25 vCPU делает
+// blocking $sort по всему каталогу и $facet с подсчётом total. Страницы
+// листаются одними и теми же URL, поэтому держим результат (сырые карточки
+// без абсолютных URL постеров) на 30 секунд и объединяем одновременные
+// одинаковые запросы одним промисом. Постер-URL накладывается уже на ответ,
+// потому что зависит от origin запроса. В NODE_ENV=test кэш выключен: тесты
+// меняют базу между запросами и должны видеть свежие данные.
+// ─────────────────────────────────────────────
+const CATALOG_CACHE_TTL_MS = 30 * 1000;
+const CATALOG_CACHE_MAX = 64;
+const catalogCache = new Map();
+
+function catalogCacheKey({ sort, page, limit, q, genre, yearFrom, yearTo, rated }) {
+  return JSON.stringify([
+    sort,
+    page,
+    limit,
+    q,
+    genre,
+    Number.isFinite(yearFrom) ? yearFrom : null,
+    Number.isFinite(yearTo) ? yearTo : null,
+    rated
+  ]);
+}
+
+function clearCatalogCache() {
+  catalogCache.clear();
+}
+
+async function getCatalogResult(key, compute) {
+  if (process.env.NODE_ENV === 'test' || CATALOG_CACHE_TTL_MS <= 0) return compute();
+
+  const now = Date.now();
+  const existing = catalogCache.get(key);
+  if (existing && existing.expiresAt > now) {
+    // Переустановка двигает ключ в конец — LRU.
+    catalogCache.delete(key);
+    catalogCache.set(key, existing);
+    return existing.promise;
+  }
+  if (existing) catalogCache.delete(key);
+
+  const promise = compute().catch((error) => {
+    // Ошибку не кэшируем: следующий запрос должен попробовать снова.
+    if (catalogCache.get(key)?.promise === promise) catalogCache.delete(key);
+    throw error;
+  });
+  catalogCache.set(key, { promise, expiresAt: now + CATALOG_CACHE_TTL_MS });
+  while (catalogCache.size > CATALOG_CACHE_MAX) {
+    catalogCache.delete(catalogCache.keys().next().value);
+  }
+  return promise;
+}
+
+// Оценка/лайк/импорт меняют поля карточки и порядок каталога — сбрасываем.
+registerInvalidator('catalog', () => clearCatalogCache());
+registerResetHook(() => clearCatalogCache());
 
 // Экранирование пользовательского ввода перед сборкой RegExp:
 // без этого "[" / "(" / "+" роняют запрос в 500, а "(a+)+$" даёт ReDoS.
@@ -227,15 +289,21 @@ router.get('/:id/page', validateObjectId('id'), asyncHandler(async (req, res, ne
 
   // Зритель разрешается один раз: и комментарии, и рецензии смотрят на
   // isAdmin/viewerId, второй запрос User.findById за тем же флагом не нужен.
-  const viewer = await resolveViewer(req);
+  // User.findById для авторизованного гостя не блокирует остальные чтения:
+  // карточка, «все оценки» и списки стартуют параллельно с ним.
+  const viewerPromise = resolveViewer(req);
 
-  const [film, comments, reviews, users] = await Promise.all([
+  const [film, comments, reviews, users, viewer] = await Promise.all([
     loadFilmDetail({ filmId: req.params.id, req }),
-    loadFilmCommentPage({ filmId: req.params.id, viewer, ...commentPaging }),
-    loadFilmReviewPage({ filmId: req.params.id, req, viewer, ...reviewPaging }),
-    loadFilmUsersPage({ filmId: req.params.id, paging: usersPaging })
+    viewerPromise.then(viewer => loadFilmCommentPage({ filmId: req.params.id, viewer, ...commentPaging })),
+    viewerPromise.then(viewer => loadFilmReviewPage({ filmId: req.params.id, req, viewer, ...reviewPaging })),
+    loadFilmUsersPage({ filmId: req.params.id, paging: usersPaging }),
+    viewerPromise
   ]);
 
+  // Гость видит одинаковый публичный бандл; авторизованному он персонализирован
+  // (свои черновики/оценки), поэтому public-кэш ему запрещён.
+  res.set('Cache-Control', viewer.viewerId ? 'private, no-store' : 'public, max-age=30');
   res.json({
     film,
     // Состояние зрителя продублировано отдельным объектом: карточка фильма —
@@ -269,17 +337,19 @@ router.get('/:id/page', validateObjectId('id'), asyncHandler(async (req, res, ne
 router.get('/:id/similar', validateObjectId('id'), asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
 
-  const viewer = await resolveViewer(req);
+  // «Похожее» персонализируется только исключениями по viewerId, поэтому
+  // отдельный запрос User.findById за isAdmin здесь лишний.
+  const viewerId = resolveViewerId(req);
   const { items, meta } = await recommendations.findSimilarFilms({
     filmId: req.params.id,
     limit: req.query.limit,
-    viewerId: viewer.viewerId,
+    viewerId,
     req,
   });
 
   // У гостя ответ одинаков для всех — его можно кэшировать на 5 минут.
   // Авторизованному он персонализирован исключениями: public-кэш запрещён.
-  res.set('Cache-Control', viewer.viewerId ? 'private, no-store' : 'public, max-age=300');
+  res.set('Cache-Control', viewerId ? 'private, no-store' : 'public, max-age=300');
   res.set('X-Recommendation-Cache', meta.cached ? 'hit' : 'miss');
   return res.json({ items, meta });
 }));
@@ -293,7 +363,11 @@ router.get('/:id/similar', validateObjectId('id'), asyncHandler(async (req, res,
 router.get('/:id', validateObjectId('id'), asyncHandler(async (req, res, next) => {
   if (checkValidation(req, next)) return;
 
-  res.json(await loadFilmDetail({ filmId: req.params.id, req }));
+  const film = await loadFilmDetail({ filmId: req.params.id, req });
+  // Без токена ответ публичный (только состояние зрителя по умолчанию),
+  // с токеном — персонализированный и не кэшируется.
+  res.set('Cache-Control', resolveViewerId(req) ? 'private, no-store' : 'public, max-age=60');
+  res.json(film);
 }));
 
 // POST /api/films/:id/like — поставить сердечко (идемпотентно).
@@ -351,6 +425,7 @@ router.post('/:id/like', likeLimiter, authenticate, validateObjectId('id'), asyn
     await Film.updateOne({ _id: filmId }, { $inc: { likesCount: 1 } });
   }
   await incCounter(req.userId, 'filmLikes', 1);
+  clearCatalogCache();
 
   res.json({ liked: true, likesCount: await currentLikesCount(filmId) });
 }));
@@ -378,6 +453,7 @@ router.delete('/:id/like', likeLimiter, authenticate, validateObjectId('id'), as
       await Film.updateOne({ _id: filmId, likesCount: { $gt: 0 } }, { $inc: { likesCount: -1 } });
     }
     await incCounter(req.userId, 'filmLikes', -1);
+    clearCatalogCache();
   }
 
   res.json({ liked: false, likesCount: await currentLikesCount(filmId) });
@@ -610,13 +686,20 @@ router.get('/', asyncHandler(async (req, res, next) => {
     );
   }
 
-  const [result = {}] = await Film.aggregate(pipeline).option({ allowDiskUse: true });
-  const films = result.films || [];
-  const total = result.total?.[0]?.total || 0;
+  const cacheKey = catalogCacheKey({ sort, page, limit, q, genre, yearFrom, yearTo, rated });
+  const cached = await getCatalogResult(cacheKey, async () => {
+    const [result = {}] = await Film.aggregate(pipeline).option({ allowDiskUse: true });
+    const films = result.films || [];
+    const total = result.total?.[0]?.total || 0;
+    // Формируем карточки внутри кэша, а withPosterUrl (зависит от origin
+    // запроса) накладываем на каждый ответ отдельно.
+    return { films: films.map(film => shapeFilmAggregates(film)), total };
+  });
 
+  res.set('Cache-Control', 'public, max-age=30');
   res.json({
-    films: films.map(film => withPosterUrl(shapeFilmAggregates(film), req)),
-    pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+    films: cached.films.map(film => withPosterUrl(film, req)),
+    pagination: { page, limit, total: cached.total, pages: Math.ceil(cached.total / limit) },
     sort: isNew ? 'createdAt' : isTitle ? 'title' : sortField
   });
 }));
@@ -628,9 +711,10 @@ router.post('/import', writeLimiter, authenticate, [
   if (checkValidation(req, next)) return;
 
   // Любой импорт может изменить набор жанров и границы годов (новый фильм или
-  // обогащение старого), поэтому кэш фасетов сбрасываем до записи. Сброс до
-  // ошибки безвреден: следующий запрос просто пересчитает фасеты.
+  // обогащение старого), поэтому кэш фасетов и каталога сбрасываем до записи.
+  // Сброс до ошибки безвреден: следующий запрос просто пересчитает данные.
   clearFacetsCache();
+  clearCatalogCache();
 
   const filmData = await fetchFilm(req.body.tmdbId);
 

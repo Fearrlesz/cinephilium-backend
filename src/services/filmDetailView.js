@@ -63,19 +63,27 @@ async function loadFilmViewerState(filmId, req) {
  * Бросает NotFoundError, если фильма нет.
  */
 async function loadFilmDetail({ filmId, req }) {
-  const [film] = await Film.aggregate([
-    { $match: { _id: new mongoose.Types.ObjectId(String(filmId)) } },
-    { $project: FILM_DETAIL_PROJECTION }
+  const objectId = new mongoose.Types.ObjectId(String(filmId));
+
+  // Все три чтения независимы: карточка фильма, состояние зрителя и число
+  // просмотров идут параллельно. Раньше они были строго последовательными
+  // (aggregate → viewerState → watchesCount), то есть страница платила три
+  // сетевых раунд-трипа к Mongo подряд; на 0.25 vCPU и удалённой базе это
+  // заметная доля latency. При отсутствии фильма лишние запросы безвредны.
+  const [rows, viewerState, watchesCount] = await Promise.all([
+    Film.aggregate([
+      { $match: { _id: objectId } },
+      { $project: FILM_DETAIL_PROJECTION }
+    ]),
+    loadFilmViewerState(objectId, req),
+    // DECISION: B5/6 — «N просмотров» публично и считает ВСЕ записи дневника,
+    // включая записи пользователей с weight: 0: дневник не гейтится и не
+    // взвешивается, анти-накрутка живёт в агрегатах оценок, а сортировки по
+    // просмотрам нет. Считаем отдельным запросом по индексу filmId.
+    Watch.countDocuments({ filmId: objectId })
   ]);
+  const [film] = rows;
   if (!film) throw new NotFoundError('Фильм не найден');
-
-  const viewerState = await loadFilmViewerState(film._id, req);
-
-  // DECISION: B5/6 — «N просмотров» публично и считает ВСЕ записи дневника,
-  // включая записи пользователей с weight: 0: дневник не гейтится и не
-  // взвешивается, анти-накрутка живёт в агрегатах оценок, а сортировки по
-  // просмотрам нет. Считаем отдельным запросом по индексу filmId.
-  const watchesCount = await Watch.countDocuments({ filmId: film._id });
 
   return {
     ...withPosterUrl(shapeFilmDetail(film), req),
