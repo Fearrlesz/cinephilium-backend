@@ -188,13 +188,14 @@ async function catalogCounts() {
       { 'media.backdrops.0': { $exists: false } }
     ]
   };
-  const [catalogCount, fullCount, pendingCount, withCreditsCount, withBackdropsCount] =
+  const [catalogCount, fullCount, pendingCount, withCreditsCount, withBackdropsCount, backdropsOver3Count] =
     await Promise.all([
       Film.countDocuments(),
       Film.countDocuments({ detailLevel: 'full' }),
       Film.countDocuments(pendingFilter),
       Film.countDocuments({ 'credits.0': { $exists: true } }),
-      Film.countDocuments({ 'media.backdrops.0': { $exists: true } })
+      Film.countDocuments({ 'media.backdrops.0': { $exists: true } }),
+      Film.countDocuments({ 'media.backdrops.3': { $exists: true } })
     ]);
   return {
     catalogCount,
@@ -202,7 +203,8 @@ async function catalogCounts() {
     liteCount: catalogCount - fullCount,
     pendingCount,
     withCreditsCount,
-    withBackdropsCount
+    withBackdropsCount,
+    backdropsOver3Count
   };
 }
 
@@ -216,6 +218,34 @@ app.get('/api/health/diag', asyncHandler(async (req, res) => {
     micros: process.cpuUsage(),
     memory: memoryMb(),
     ...(await catalogCounts())
+  });
+}));
+
+app.post('/api/health/diag/cap-backdrops', asyncHandler(async (req, res) => {
+  if (!diagAuthorized(req)) return res.status(404).json({ error: 'not found' });
+  const Film = require('./models/Film');
+  const cap = 3;
+  const overFilter = { 'media.backdrops.3': { $exists: true } };
+  const before = memoryMb();
+  if (req.query.apply !== '1') {
+    return res.json({
+      mode: 'dry-run',
+      cap,
+      wouldTrim: await Film.countDocuments(overFilter),
+      counts: await catalogCounts(),
+      memory: { before, after: memoryMb() }
+    });
+  }
+  const result = await Film.collection.updateMany(overFilter, [
+    { $set: { 'media.backdrops': { $slice: ['$media.backdrops', cap] } } }
+  ]);
+  res.json({
+    mode: 'apply',
+    cap,
+    matchedCount: result.matchedCount,
+    modifiedCount: result.modifiedCount,
+    counts: await catalogCounts(),
+    memory: { before, after: memoryMb() }
   });
 }));
 
