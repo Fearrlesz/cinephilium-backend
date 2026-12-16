@@ -38,7 +38,7 @@ require('dotenv').config();
 
 const mongoose = require('mongoose');
 const Film = require('../src/models/Film');
-const { fetchFilm, buildEnrichment } = require('../src/services/tmdb/filmPayload');
+const { fetchFilm, buildEnrichment, detailFieldsFor } = require('../src/services/tmdb/filmPayload');
 
 const DEFAULT_SLEEP_MS = 250;
 const PROGRESS_EVERY = 100;
@@ -143,6 +143,9 @@ async function backfillFilmCredits({
             'TMDB не вернул непустых полей — пропуск'
           );
         } else {
+          // Тот же контракт, что у POST /api/films/import: запись credits
+          // поднимает detailLevel до full и ставит enrichedAt.
+          Object.assign(enrichment, detailFieldsFor(enrichment));
           planned += 1;
           if (dryRun) {
             logger.log(`[backfill-film-credits] dry-run ${planLine(film, enrichment)}`);

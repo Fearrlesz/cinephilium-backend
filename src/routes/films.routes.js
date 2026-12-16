@@ -18,7 +18,7 @@ const {
 } = require('../utils/filmAggregates');
 const { addPoints }  = require('../utils/points');
 const { createEvent, updateAchievements } = require('../utils/helpers');
-const { fetchFilm, buildCreateFields, buildEnrichment } = require('../services/tmdb/filmPayload');
+const { fetchFilm, buildCreateFields, buildEnrichment, detailFieldsFor } = require('../services/tmdb/filmPayload');
 const { computePosterColor } = require('../services/tmdb/posterColor');
 const { withPosterUrl } = require('../utils/poster');
 const { toPublicFilm } = require('../utils/filmView');
@@ -660,6 +660,10 @@ router.post('/import', writeLimiter, authenticate, [
     .lean();
   const createFields = buildCreateFields(filmData, req.userId);
   const enrichment = buildEnrichment(filmData, existing?.manualFields);
+  // DECISION: detailLevel/enrichedAt выставляем после buildEnrichment — по
+  // тому, что реально уйдёт в $set, а не по сырому ответу TMDB. $setOnInsert
+  // и createFields не меняются: уровень — часть обогащения, а не создания.
+  Object.assign(enrichment, detailFieldsFor(enrichment));
 
   // DECISION: posterColor считается только когда его ещё нет. Повторный
   // импорт не должен делать лишний запрос в TMDB, а ручной цвет (если он

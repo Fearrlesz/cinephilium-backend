@@ -410,6 +410,26 @@ function positiveIntOrNull(value) {
   return Number.isInteger(number) && number > 0 ? number : null;
 }
 
+// DECISION: метрики TMDB — необязательные сигналы: у фильма без голосов
+// vote_average = 0, а popularity иногда отсутствует в ответе. 0/пустое значит
+// «нет данных», а не валидное значение, поэтому buildEnrichment (hasValue) не
+// затрёт ими уже сохранённые метрики. Дробный vote_average не округляем.
+function positiveNumberOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : null;
+}
+
+// fallback на en: метрики одинаковы для обоих языков, но если ru-ответ пришёл
+// частичным, берём значение из английского, а при отсутствии обоих — 0.
+function tmdbMetricsFrom(ru, en) {
+  return {
+    tmdbPopularity: positiveNumberOrNull(ru?.popularity) ?? positiveNumberOrNull(en?.popularity) ?? 0,
+    tmdbVoteAverage: positiveNumberOrNull(ru?.vote_average) ?? positiveNumberOrNull(en?.vote_average) ?? 0,
+    tmdbVoteCount: positiveNumberOrNull(ru?.vote_count) ?? positiveNumberOrNull(en?.vote_count) ?? 0
+  };
+}
+
 // DECISION: release_date проверяем по форме, а не через new Date() вслепую:
 // «1999» или мусор не должны превращаться в 1 января и затирать дату релиза.
 function releaseDateFrom(value) {
@@ -590,8 +610,18 @@ async function fetchFilm(tmdbId) {
     studios: studiosFrom(ru.production_companies),
     // release_dates в ответе не используется: поля сертификата в Film ещё нет,
     // поэтому запрос идёт «про запас», вторым раундом его добавлять не придётся.
-    media: { backdrops: backdropsFrom(ru.images) }
+    media: { backdrops: backdropsFrom(ru.images) },
+    ...tmdbMetricsFrom(ru, en)
   };
+}
+
+// Один дешёвый запрос метрик для backfill-tmdb-metrics: без append_to_response,
+// только language=ru-RU. Старый каталог получает popularity/vote для сортировки
+// пула, не оплачивая credits/videos/images повторно.
+async function fetchFilmMetrics(tmdbId) {
+  const id = Number(tmdbId);
+  const ru = await tmdbGet(`/movie/${encodeURIComponent(id)}`, { language: 'ru-RU' });
+  return tmdbMetricsFrom(ru);
 }
 
 const SEARCH_RESULT_LIMIT = 20;
@@ -716,7 +746,13 @@ const ENRICHABLE_FIELDS = [
   'releaseDate',
   'credits',
   'studios',
-  'media'
+  'media',
+  // Метрики TMDB: пишутся тем же $set, что и остальные поля. detailLevel сюда
+  // намеренно не входит — его уровень зависит от того, что реально записалось,
+  // и выставляется отдельно через detailFieldsFor().
+  'tmdbPopularity',
+  'tmdbVoteAverage',
+  'tmdbVoteCount'
 ];
 
 // DECISION: пустое вложение — не данные. media с пустыми backdrops/videos не
@@ -771,13 +807,29 @@ function buildEnrichment(payload, manualFields = []) {
   return fields;
 }
 
+// DECISION: уровень полноты считается по enrichment после buildEnrichment, а
+// не по ответу TMDB и не по существующему документу: full — только если в этом
+// импорте реально записывается непустой credits. Иначе lite; enrichedAt не
+// трогаем у lite, чтобы не затирать дату прошлого полного обогащения.
+// Функция чистая (не мутирует enrichment) и возвращает ровно те поля, которые
+// роут/бэкфилл докидывают в $set.
+function detailFieldsFor(enrichment, now = new Date()) {
+  const credits = enrichment?.credits;
+  if (Array.isArray(credits) && credits.length > 0) {
+    return { detailLevel: 'full', enrichedAt: now };
+  }
+  return { detailLevel: 'lite' };
+}
+
 module.exports = {
   fetchFilm,
+  fetchFilmMetrics,
   searchFilms,
   searchMovie,
   findMovieByImdb,
   buildCreateFields,
   buildEnrichment,
+  detailFieldsFor,
   buildRelayUrl,
   resolveRelayBaseUrl,
   ENRICHABLE_FIELDS

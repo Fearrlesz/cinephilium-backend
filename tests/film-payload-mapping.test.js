@@ -14,7 +14,7 @@ process.env.NODE_ENV = 'test';
 const { test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { fetchFilm, buildEnrichment } = require('../src/services/tmdb/filmPayload');
+const { fetchFilm, fetchFilmMetrics, buildEnrichment, detailFieldsFor } = require('../src/services/tmdb/filmPayload');
 
 const originalFetch = global.fetch;
 let fetchCalls = [];
@@ -361,6 +361,63 @@ test('пустой ответ TMDB даёт безопасные дефолты,
   assert.equal(payload.tagline, '');
   assert.equal(payload.director, '');
   assert.deepEqual(payload.actors, []);
+  assert.equal(payload.tmdbPopularity, 0);
+  assert.equal(payload.tmdbVoteAverage, 0);
+  assert.equal(payload.tmdbVoteCount, 0);
+});
+
+test('метрики TMDB берутся из ru, а при отсутствии — fallback на en', async () => {
+  mockFetch(
+    {
+      id: 603,
+      title: 'Тестовый фильм',
+      popularity: 123.45,
+      vote_average: 7.8,
+      vote_count: 500,
+      credits: { cast: [], crew: [] }
+    },
+    { id: 603, title: 'Test Movie', popularity: 1, vote_average: 1, vote_count: 1 }
+  );
+
+  const ruMetrics = await fetchFilm(603);
+  assert.equal(ruMetrics.tmdbPopularity, 123.45);
+  assert.equal(ruMetrics.tmdbVoteAverage, 7.8);
+  assert.equal(ruMetrics.tmdbVoteCount, 500);
+
+  mockFetch(
+    { id: 604, title: 'Без метрик', credits: { cast: [], crew: [] } },
+    { id: 604, title: 'No metrics', popularity: 42.5, vote_average: 6.4, vote_count: 90 }
+  );
+
+  const enFallback = await fetchFilm(604);
+  assert.equal(enFallback.tmdbPopularity, 42.5);
+  assert.equal(enFallback.tmdbVoteAverage, 6.4);
+  assert.equal(enFallback.tmdbVoteCount, 90);
+});
+
+test('fetchFilmMetrics делает один запрос без append_to_response и возвращает метрики', async () => {
+  fetchCalls = [];
+  global.fetch = async url => {
+    const parsed = new URL(url.toString());
+    fetchCalls.push({ href: parsed.toString(), params: parsed.searchParams });
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ id: 550, popularity: 77.7, vote_average: 8.4, vote_count: 26000 })
+    };
+  };
+
+  const metrics = await fetchFilmMetrics(550);
+
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(new URL(fetchCalls[0].href).pathname, '/3/movie/550');
+  assert.equal(fetchCalls[0].params.get('language'), 'ru-RU');
+  assert.equal(fetchCalls[0].params.has('append_to_response'), false);
+  assert.deepEqual(metrics, {
+    tmdbPopularity: 77.7,
+    tmdbVoteAverage: 8.4,
+    tmdbVoteCount: 26000
+  });
 });
 
 // === buildEnrichment: что уходит в $set ===
@@ -437,6 +494,46 @@ test('buildEnrichment: непустой media с одним кадром про�
 
   assert.equal(withMedia.media.backdrops.length, 1);
   assert.equal('year' in withMedia, false, 'год 0 не является данными');
+});
+
+test('buildEnrichment: метрики TMDB попадают в $set только при положительных значениях', () => {
+  const withMetrics = buildEnrichment({
+    title: 'T',
+    tmdbPopularity: 12.5,
+    tmdbVoteAverage: 7.1,
+    tmdbVoteCount: 100
+  });
+  assert.equal(withMetrics.tmdbPopularity, 12.5);
+  assert.equal(withMetrics.tmdbVoteAverage, 7.1);
+  assert.equal(withMetrics.tmdbVoteCount, 100);
+
+  const zeroMetrics = buildEnrichment({
+    title: 'T',
+    tmdbPopularity: 0,
+    tmdbVoteAverage: 0,
+    tmdbVoteCount: 0
+  });
+  for (const field of ['tmdbPopularity', 'tmdbVoteAverage', 'tmdbVoteCount']) {
+    assert.equal(field in zeroMetrics, false, `${field}=0 не должен затирать сохранённое`);
+  }
+});
+
+test('detailFieldsFor: непустой credits даёт full + enrichedAt, пустой — только lite', () => {
+  const now = new Date('2026-12-16T12:00:00.000Z');
+  const full = detailFieldsFor({ title: 'T', credits: [{ name: 'Актёр', creditType: 'cast' }] }, now);
+  assert.equal(full.detailLevel, 'full');
+  assert.equal(full.enrichedAt, now, 'enrichedAt должен браться из now');
+  assert.equal(Object.keys(full).sort().join(','), 'detailLevel,enrichedAt');
+
+  const empty = detailFieldsFor({ title: 'T', credits: [] });
+  assert.deepEqual(empty, { detailLevel: 'lite' });
+
+  const missing = detailFieldsFor({ title: 'T' });
+  assert.deepEqual(missing, { detailLevel: 'lite' });
+
+  const input = { credits: [] };
+  detailFieldsFor(input);
+  assert.equal('detailLevel' in input, false, 'функция не мутирует enrichment');
 });
 
 // === manualFields: ручная правка не откатывается переимпортом ===
