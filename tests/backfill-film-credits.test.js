@@ -178,3 +178,101 @@ test('apply записывает кадры в выбранный фильм и 
   assert.equal(untouched.media.backdrops.length, 1);
   assert.equal(untouched.media.backdrops[0].filePath, '/keep.jpg');
 });
+
+test('afterId позволяет идти дальше, даже если у фильма в TMDB нет кадров', async () => {
+  await Film.deleteMany({});
+  const [first, second, complete] = await Film.create([
+    {
+      tmdbId: 201,
+      title: 'Без кадров',
+      detailLevel: 'lite',
+      enrichedAt: null
+    },
+    {
+      tmdbId: 202,
+      title: 'С кадрами',
+      detailLevel: 'lite',
+      enrichedAt: null
+    },
+    {
+      tmdbId: 203,
+      title: 'Уже полный',
+      detailLevel: 'full',
+      credits: [{ tmdbPersonId: 1, name: 'Кто-то', creditType: 'cast' }],
+      media: {
+        backdrops: [{ filePath: '/keep.jpg', width: 1280, height: 720, lang: 'en' }]
+      }
+    }
+  ]);
+
+  const requested = [];
+  global.fetch = async url => {
+    const parsed = new URL(url.toString());
+    const match = parsed.pathname.match(/\/movie\/(\d+)/);
+    const tmdbId = match ? Number(match[1]) : null;
+    requested.push({ tmdbId, language: parsed.searchParams.get('language') });
+    const body = tmdbBody(tmdbId, parsed.searchParams.get('language'));
+    if (tmdbId === 201) body.images = { backdrops: [] };
+    return { ok: true, status: 200, json: async () => body };
+  };
+
+  try {
+    const firstBatch = await backfillFilmCredits({
+      dryRun: false,
+      limit: 1,
+      sleepMs: 0,
+      logger: silentLogger
+    });
+
+    assert.equal(firstBatch.films, 1);
+    assert.equal(firstBatch.updated, 1);
+    assert.equal(firstBatch.lastId, String(first._id));
+    assert.equal(requested.filter(item => item.tmdbId === 201).length, 2,
+      'ru- и en-запросы для 201');
+
+    const firstAfter = await Film.findById(first._id).lean();
+    assert.equal(firstAfter.detailLevel, 'full');
+    assert.ok(firstAfter.enrichedAt instanceof Date);
+    assert.deepEqual(firstAfter.credits.map(item => item.tmdbPersonId), [9201, 8201]);
+    assert.deepEqual(firstAfter.studios.map(item => item.name), ['Студия']);
+    assert.equal(firstAfter.media.backdrops.length, 0);
+    assert.equal(firstAfter.runtime, null);
+
+    // 201 всё ещё подходит под фильтр (нет media.backdrops.0). Без afterId
+    // второй запуск снова взял бы его; с курсором — переходит к 202.
+    const secondBatch = await backfillFilmCredits({
+      dryRun: false,
+      limit: 1,
+      afterId: firstBatch.lastId,
+      sleepMs: 0,
+      logger: silentLogger
+    });
+
+    assert.equal(secondBatch.films, 1);
+    assert.equal(secondBatch.updated, 1);
+    assert.equal(secondBatch.lastId, String(second._id));
+    assert.equal(requested.filter(item => item.tmdbId === 201).length, 2,
+      '201 повторно не запрашивался');
+    assert.equal(requested.filter(item => item.tmdbId === 202).length, 2);
+
+    const secondAfter = await Film.findById(second._id).lean();
+    assert.equal(secondAfter.detailLevel, 'full');
+    assert.equal(secondAfter.media.backdrops.length, 2);
+    assert.deepEqual(
+      secondAfter.media.backdrops.map(item => item.filePath),
+      ['/bd1.jpg', '/bd2.jpg']
+    );
+
+    const completeAfter = await Film.findById(complete._id).lean();
+    assert.equal(completeAfter.title, 'Уже полный');
+    assert.equal(completeAfter.media.backdrops.length, 1);
+    assert.equal(completeAfter.media.backdrops[0].filePath, '/keep.jpg');
+
+    await assert.rejects(
+      () => backfillFilmCredits({ afterId: 'not-an-object-id', sleepMs: 0 }),
+      /afterId/
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});

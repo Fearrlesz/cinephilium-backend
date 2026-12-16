@@ -15,6 +15,7 @@
  * Флаги:
  *   --dry-run      показать план, ничего не писать;
  *   --limit <n>    обработать не больше n фильмов;
+ *   --after-id <id> продолжить после указанного _id (курсор прошлого запуска);
  *   --sleep <ms>   пауза между фильмами (по умолчанию 250 мс ≈ 4 rps —
  *                  TMDb разрешает 50 rps, запас нужен на два запроса внутри
  *                  fetchFilm и на живые импорты).
@@ -93,6 +94,7 @@ function planLine(film, enrichment) {
 async function backfillFilmCredits({
   dryRun = false,
   limit = null,
+  afterId = null,
   sleepMs = DEFAULT_SLEEP_MS,
   logger = console,
   progressEvery = PROGRESS_EVERY
@@ -103,6 +105,16 @@ async function backfillFilmCredits({
       { 'media.backdrops.0': { $exists: false } }
     ]
   };
+  // Курсор для порционных прогонов: фильм, у которого в TMDB нет кадров,
+  // навсегда остаётся в выборке, поэтому без afterId он занимал бы место в
+  // начале каждой партии. Сортировка по _id и _id > afterId дают движение
+  // вперёд; повторные полные проходы по-прежнему идемпотентны.
+  if (afterId) {
+    if (!mongoose.Types.ObjectId.isValid(String(afterId))) {
+      throw new Error('afterId: нужен корректный ObjectId');
+    }
+    filter._id = { $gt: new mongoose.Types.ObjectId(String(afterId)) };
+  }
 
   // Курсор, а не find().lean(): каталог бывает большим. Сортировка по _id
   // делает прогон детерминированным и возобновляемым (см. шапку файла).
@@ -210,13 +222,18 @@ if (require.main === module) {
     const dryRun = argv.includes('--dry-run');
     const limit = intArg(argv, '--limit', null, { min: 1 });
     const sleepMs = intArg(argv, '--sleep', DEFAULT_SLEEP_MS, { min: 0 });
+    const afterIdIndex = argv.indexOf('--after-id');
+    const afterId = afterIdIndex === -1 ? null : argv[afterIdIndex + 1];
+    if (afterIdIndex !== -1 && !afterId) {
+      throw new Error('--after-id: нужен ObjectId');
+    }
 
     if (!process.env.MONGODB_URI) {
       throw new Error('MONGODB_URI не задан');
     }
 
     await mongoose.connect(process.env.MONGODB_URI);
-    const result = await backfillFilmCredits({ dryRun, limit, sleepMs });
+    const result = await backfillFilmCredits({ dryRun, limit, afterId, sleepMs });
     console.log(`[backfill-film-credits] итог: ${JSON.stringify(result)}`);
     await mongoose.disconnect();
   })().catch(async error => {
