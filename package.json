@@ -26,6 +26,7 @@
     "eval:recommendations": "node scripts/evaluate-recommendations.js --out=docs/RECOMMENDATIONS_EVAL.md",
     "audit:recommendations": "node scripts/audit-recommendations.js",
     "migrate": "node scripts/migrate.js",
+    "catalog:import": "node scripts/import-tmdb-catalog.js",
     "reconcile:film-stats": "node scripts/reconcile-film-stats.js",
     "reconcile:follows": "node scripts/reconcile-follows.js",
     "digest:weekly": "node scripts/send-weekly-digest.js",

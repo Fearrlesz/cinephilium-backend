@@ -222,3 +222,36 @@ JSON-размеры выросли из-за новых полей полнот�
 `npm test` и `npm run test:recommendations` зелёные; тест `similar` проверяет
 непустую выдачу для фильма с `credits`, тесты пула/снимка/гостя — границы,
 приоритет `full`/`lite`, TMDB-fallback и раннюю остановку гостевого пула.
+
+## Порционное пополнение каталога
+
+Для постепенного роста каталога без полного P4-импорта есть отдельный путь:
+`src/services/tmdb/catalogImport.js` и CLI `scripts/import-tmdb-catalog.js`
+(`npm run catalog:import`). Он тянет только лёгкую discover-выдачу TMDB
+(20 фильмов на страницу) и один справочник жанров, без `credits/videos/images`
+и без `append_to_response`.
+
+```bash
+node scripts/import-tmdb-catalog.js --dry-run --limit 200 --start-page 1
+node scripts/import-tmdb-catalog.js --apply --limit 200 --start-page 1 --max-pages 15
+```
+
+- по умолчанию включён `--dry-run`; запись — только с `--apply`;
+- `--limit` ограничивает число новых фильмов за запуск, `--max-pages` — число
+  страниц discover, `--min-votes` задаёт `vote_count.gte` (по умолчанию 20);
+- в ответе есть `nextPage`: его можно передать в `--start-page` следующего
+  запуска; повторный проход по тем же страницам идемпотентен;
+- новые документы создаются как `detailLevel: 'lite'` с `tmdbPopularity`,
+  `tmdbVoteAverage`, `tmdbVoteCount`; `detailLevel`, `enrichedAt`, `createdAt`,
+  `createdBy` и `poster` пишутся только через `$setOnInsert`;
+- существующие `full`-карточки (и карточки с `enrichedAt`) пропускаются;
+  существующие `lite`-карточки получают только безопасные lite-поля с учётом
+  `manualFields` и без потери `poster`, `likesCount`, `stats`, `createdAt`,
+  `createdBy`;
+- массовый импорт не создаёт пользователей, не начисляет баллы и не пишет
+  `Action`/`Event` — это не пользовательский `POST /api/films/import`.
+
+На Layero Free запускать только небольшими партиями (ориентир — 100–200 новых
+карточек на запрос) с проверкой RSS и latency `/api/recommendations/guest` и
+`/api/films/:id/similar` между партиями; полный 50k-импорт по-прежнему не
+безопасен для 256 МБ.

@@ -624,6 +624,98 @@ async function fetchFilmMetrics(tmdbId) {
   return tmdbMetricsFrom(ru);
 }
 
+// Справочник жанров для массового lite-импорта: discover-выдача отдаёт только
+// genre_ids, а карточке Film нужны названия жанров. Один запрос на запуск.
+async function fetchGenreMap(language = 'ru-RU') {
+  const data = await tmdbGet('/genre/movie/list', { language });
+  const map = {};
+  if (Array.isArray(data?.genres)) {
+    for (const genre of data.genres) {
+      const id = Number(genre?.id);
+      const name = text(genre?.name);
+      if (Number.isInteger(id) && id > 0 && name) map[id] = name;
+    }
+  }
+  return map;
+}
+
+// Маппит один элемент discover-выдачи в lite-полезную нагрузку Film.
+// Полноценные credits/studios/media здесь не запрашиваются: lite-карточке они
+// не нужны, а массовый импорт не должен тянуть полный ответ TMDB на каждый фильм.
+function mapCatalogLiteItem(item, genreMap = {}) {
+  const tmdbId = tmdbIdOf(item?.id);
+  if (!tmdbId) return null;
+  if (item?.adult === true || item?.video === true) return null;
+
+  const title = firstText(item?.title, item?.original_title);
+  if (!title) return null;
+
+  const genres = [];
+  const seenGenres = new Set();
+  if (Array.isArray(item?.genre_ids)) {
+    for (const rawId of item.genre_ids) {
+      const id = Number(rawId);
+      const name = genreMap[id] || genreMap[String(rawId)];
+      if (!name || seenGenres.has(name)) continue;
+      seenGenres.add(name);
+      genres.push(name);
+    }
+  }
+
+  return {
+    tmdbId,
+    title,
+    year: yearFromReleaseDate(item?.release_date),
+    posterPath: text(item?.poster_path),
+    description: text(item?.overview).slice(0, DESCRIPTION_MAX),
+    genres,
+    director: '',
+    actors: [],
+    trailer: '',
+    runtime: null,
+    originalTitle: text(item?.original_title),
+    originalLanguage: text(item?.original_language),
+    tagline: '',
+    releaseDate: releaseDateFrom(item?.release_date),
+    credits: [],
+    studios: [],
+    media: { backdrops: [] },
+    ...tmdbMetricsFrom(item, null)
+  };
+}
+
+// Одна страница discover-выдачи TMDB (20 фильмов) для порционного пополнения
+// каталога. Сортировка по популярности и минимальный порог голосов отсекают
+// случайный шум; существующие фильмы обрабатываются вызывающей стороной.
+async function fetchDiscoverCatalogPage({
+  page = 1,
+  language = 'ru-RU',
+  minVoteCount = 20,
+  genreMap = {}
+} = {}) {
+  const currentPage = Math.max(1, Math.floor(Number(page) || 1));
+  const params = new URLSearchParams({
+    sort_by: 'popularity.desc',
+    include_adult: 'false',
+    include_video: 'false',
+    page: String(currentPage)
+  });
+  const minVotes = Math.max(0, Math.floor(Number(minVoteCount) || 0));
+  if (minVotes > 0) params.set('vote_count.gte', String(minVotes));
+
+  const data = await tmdbGet(`/discover/movie?${params.toString()}`, { language });
+  const results = Array.isArray(data?.results) ? data.results : [];
+
+  return {
+    page: Math.max(1, Number(data?.page) || currentPage),
+    totalPages: Math.max(0, Number(data?.total_pages) || 0),
+    totalResults: Math.max(0, Number(data?.total_results) || 0),
+    items: results
+      .map(item => mapCatalogLiteItem(item, genreMap))
+      .filter(Boolean)
+  };
+}
+
 const SEARCH_RESULT_LIMIT = 20;
 
 /**
@@ -824,6 +916,9 @@ function detailFieldsFor(enrichment, now = new Date()) {
 module.exports = {
   fetchFilm,
   fetchFilmMetrics,
+  fetchGenreMap,
+  fetchDiscoverCatalogPage,
+  mapCatalogLiteItem,
   searchFilms,
   searchMovie,
   findMovieByImdb,
