@@ -1,9 +1,15 @@
 // Чтение списков: каталог, featured и элементы.
 const List = require('../models/List');
 const ListItem = require('../models/ListItem');
+const Film = require('../models/Film');
 const User = require('../models/User');
 const { parsePaging, paginationMeta } = require('./paging');
-const { LIST_FILM_SELECT, toListSummary } = require('./listView');
+const {
+  LIST_FILM_SELECT,
+  LIST_PREVIEW_POSTERS,
+  toListPreview,
+  toListSummary
+} = require('./listView');
 
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -72,8 +78,12 @@ async function buildListsFilter({ viewer, query = {}, featuredOnly = false, offi
 }
 
 /**
- * Сводки списков одним пакетом: списки, количество элементов и пользователи
- * (владелец/куратор) читаются тремя запросами, а не N+1.
+ * Сводки списков одним пакетом: списки, количество элементов, первые постеры
+ * и пользователи (владелец/куратор) читаются пачкой запросов, а не N+1.
+ *
+ * Первые четыре фильма в порядке позиций нужны галерее на карточке списка.
+ * $topN сортирует элементы только внутри группы и не тянет весь список в
+ * память, а Film.find добирает постеры одним запросом на все списки.
  */
 async function hydrateListSummaries(lists, viewer) {
   if (!lists.length) return [];
@@ -85,10 +95,22 @@ async function hydrateListSummaries(lists, viewer) {
     if (list.curatorId) userIds.push(list.curatorId);
   }
 
-  const [counts, users] = await Promise.all([
+  const [rows, users] = await Promise.all([
     ListItem.aggregate([
       { $match: { listId: { $in: listIds } } },
-      { $group: { _id: '$listId', count: { $sum: 1 } } }
+      {
+        $group: {
+          _id: '$listId',
+          count: { $sum: 1 },
+          previewFilmIds: {
+            $topN: {
+              n: LIST_PREVIEW_POSTERS,
+              output: '$filmId',
+              sortBy: { position: 1, _id: 1 }
+            }
+          }
+        }
+      }
     ]),
     userIds.length
       ? User.find({ _id: { $in: [...new Set(userIds.map(String))] } })
@@ -97,15 +119,35 @@ async function hydrateListSummaries(lists, viewer) {
       : []
   ]);
 
-  const countByList = new Map(counts.map(row => [String(row._id), row.count]));
+  const countByList = new Map(rows.map(row => [String(row._id), row.count]));
+  const previewIdsByList = new Map(
+    rows.map(row => [String(row._id), Array.isArray(row.previewFilmIds) ? row.previewFilmIds : []])
+  );
+  const previewFilmIds = [...new Set(
+    rows.flatMap(row => (row.previewFilmIds || []).map(String))
+  )];
+
+  const films = previewFilmIds.length
+    ? await Film.find({ _id: { $in: previewFilmIds } })
+      .select('title year poster posterPath posterColor')
+      .lean()
+    : [];
+  const filmById = new Map(films.map(film => [String(film._id), film]));
   const userById = new Map(users.map(user => [String(user._id), user]));
 
-  return lists.map(list => toListSummary(list, {
-    owner: userById.get(String(list.ownerId)),
-    curator: list.curatorId ? userById.get(String(list.curatorId)) : null,
-    itemsCount: countByList.get(String(list._id)) || 0,
-    viewer
-  }));
+  return lists.map(list => {
+    const previewPosters = (previewIdsByList.get(String(list._id)) || [])
+      .map(filmId => toListPreview(filmById.get(String(filmId))))
+      .filter(Boolean);
+
+    return toListSummary(list, {
+      owner: userById.get(String(list.ownerId)),
+      curator: list.curatorId ? userById.get(String(list.curatorId)) : null,
+      itemsCount: countByList.get(String(list._id)) || 0,
+      previewPosters,
+      viewer
+    });
+  });
 }
 
 async function fetchLists({ viewer, query = {}, featuredOnly = false, officialOnly = false } = {}) {

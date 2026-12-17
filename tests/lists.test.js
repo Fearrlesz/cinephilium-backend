@@ -413,6 +413,57 @@ test('элементы: добавление, дубль 409, заметка, «
   assert.equal(appended.json.item.position, 3);
 });
 
+test('каталог: previewPosters — первые 4 фильма по позиции с постером', async () => {
+  const owner = await createUser();
+  const token = signAccessToken(owner._id);
+  const list = await createList(owner, { isPublic: true });
+
+  const films = await Promise.all([
+    createFilm('Первый', { posterPath: '/p1.jpg', posterColor: '#112233' }),
+    createFilm('Второй', {
+      poster: 'https://image.tmdb.org/t/p/w500/p2.jpg',
+      posterColor: '#223344'
+    }),
+    createFilm('Третий', { posterPath: '/p3.jpg' }),
+    createFilm('Четвёртый', { posterPath: '/p4.jpg' }),
+    createFilm('Пятый', { posterPath: '/p5.jpg' })
+  ]);
+  for (const film of films) {
+    const added = await addItem(list._id, token, film._id);
+    assert.equal(added.status, 201);
+  }
+
+  // Перестановка меняет порядок галереи: четвёртый фильм становится первым.
+  const detail = await call(`/api/lists/${list._id}`, { token });
+  const fourthItem = detail.json.list.items[3];
+  assert.equal(detail.json.list.previewPosters.length, 4);
+  const moved = await call(`/api/lists/${list._id}/items/${fourthItem._id}`, {
+    method: 'PATCH', token, body: { position: 1 }
+  });
+  assert.equal(moved.status, 200);
+
+  const catalog = await call('/api/lists');
+  assert.equal(catalog.status, 200);
+  const summary = catalog.json.lists.find(item => String(item.id) === String(list._id));
+  assert.ok(summary);
+  assert.equal(summary.itemsCount, 5);
+  assert.deepEqual(
+    summary.previewPosters.map(item => item.title),
+    ['Четвёртый', 'Первый', 'Второй', 'Третий']
+  );
+  assert.equal(summary.previewPosters[0].posterPath, '/p4.jpg');
+  assert.equal(summary.previewPosters[1].posterPath, '/p1.jpg');
+  assert.equal(summary.previewPosters[1].posterColor, '#112233');
+  // Легаси-ссылка TMDB превращается в путь постера.
+  assert.equal(summary.previewPosters[2].posterPath, '/p2.jpg');
+  assert.equal(summary.previewPosters[2].posterColor, '#223344');
+  assert.ok(summary.previewPosters.every(item => /^[a-f0-9]{24}$/i.test(item.filmId)));
+
+  // Пустой список отдаёт пустую галерею, а не пропущенное поле.
+  const empty = await createList(owner, { title: 'Пустой', isPublic: true });
+  assert.deepEqual(empty.previewPosters, []);
+});
+
 // ─────────────────────────── КЛОНИРОВАНИЕ ───────────────────────────
 
 test('клонирование: любой авторизованный, копия приватная, куратор сброшен, элементы и заметки перенесены', async () => {
