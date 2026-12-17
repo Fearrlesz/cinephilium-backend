@@ -32,6 +32,10 @@ function csvRow(values) {
 /**
  * @param {Array<{film?: object, note?: string}>} items
  * @returns {string} CSV с CRLF — так его понимают Excel и Letterboxd.
+ *
+ * BOM в начале обязателен: без него Excel на Windows открывает UTF-8 CSV как
+ * ANSI (cp1251) и русские названия/заметки превращаются в кракозябры.
+ * Letterboxd и наш парсер BOM игнорируют.
  */
 function buildLetterboxdCsv(items = []) {
   const lines = [csvRow(CSV_COLUMNS)];
@@ -46,7 +50,7 @@ function buildLetterboxdCsv(items = []) {
     ]));
   }
 
-  return `${lines.join('\r\n')}\r\n`;
+  return `\uFEFF${lines.join('\r\n')}\r\n`;
 }
 
 function exportFilename(list) {

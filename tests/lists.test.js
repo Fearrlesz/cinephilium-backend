@@ -541,6 +541,13 @@ test('CSV-экспорт: заголовок Letterboxd, tmdbID/Title/Year/Revie
   assert.equal(lines[1], `${filmA.tmdbId},"Фильм, с запятой",1999,"Мнение, с запятой"`);
   assert.equal(lines[2], `${filmB.tmdbId},"Фильм ""Б""",2005,`);
 
+  // Сырые байты начинаются с UTF-8 BOM: иначе Excel покажет кириллицу
+  // кракозябрами. fetch().text() BOM срезает, поэтому проверяем arrayBuffer.
+  const rawResponse = await fetch(`${baseUrl}/api/lists/${list._id}/export`);
+  const rawBytes = Buffer.from(await rawResponse.arrayBuffer());
+  assert.deepEqual([...rawBytes.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+  assert.ok(rawBytes.toString('utf8').includes('Фильм, с запятой'));
+
   const privateList = await createList(owner, { title: 'Закрытый', isPublic: false });
   await addItem(privateList._id, token, filmA._id);
 
