@@ -10,6 +10,9 @@ const reviewSchema = new mongoose.Schema({
   // DECISION: B4/migration — миграция не нужна: default false, а старые документы
   // Mongoose дочитывает как false при гидрации.
   isSpoiler: { type: Boolean, default: false },
+  // Причина отклонения от модерации: видна автору в профиле и в уведомлении.
+  // Пустая строка у одобренных/ожидающих — очищается при approve.
+  rejectionReason: { type: String, default: '', maxlength: 500 },
   likes:    [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   status:   { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
   createdAt: { type: Date, default: Date.now },

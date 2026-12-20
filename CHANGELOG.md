@@ -2,6 +2,17 @@
 
 **Дата и время среза: 15.12.2026 (Europe/Moscow, UTC+03:00)**
 
+## Модерация рецензий — правка и причина отклонения (20.12.2026)
+
+- `PATCH /api/admin/reviews/:id`: админ правит `title`/`text` (мат, опечатки) и
+  `isSpoiler` без смены статуса; лимиты title 1..100, text 350..15000; только admin.
+- `PUT /api/admin/reviews/:id/reject` принимает `{ reason? }` (до 500 символов):
+  причина пишется в `Review.rejectionReason`, `payload.reason` уведомления
+  `moderation` и отдаётся автору в `/api/reviews/user` и вкладке `/reviews`
+  профиля; `approve` очищает причину.
+- В админ-очереди `/pending/reviews` у фильма теперь есть `year`; тесты —
+  `tests/admin-review-moderation.test.js`.
+
 ## Оптимизация под Layero Free — каталог, «похожее» и страница фильма (16.12.2026)
 
 - `GET /api/films`: in-process LRU-кэш на 30 с (до 64 ключей) с coalescing

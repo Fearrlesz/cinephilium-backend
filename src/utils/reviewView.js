@@ -15,6 +15,7 @@ const PUBLIC_REVIEW_FIELDS = [
   'text',
   'isSpoiler',
   'status',
+  'rejectionReason',
   'likes',
   'createdAt',
   'updatedAt'

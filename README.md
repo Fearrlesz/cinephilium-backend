@@ -263,7 +263,7 @@ Refresh — это **ротация**: при обновлении старый 
 | `contactrequests` | nickname, contact, message, status (`new`/`approved`/`rejected`), ip, inviteId, reviewedBy, reviewedAt | `{status, createdAt}`, `{ip, createdAt}` |
 | `films` | tmdbId*, title, titleLower, originalTitle, originalTitleLower, year, posterPath, poster (legacy), posterColor, description, genres, director, actors, credits, studios, trailer, createdBy, likesCount (публичный агрегат, weight > 0), stats (средние и счётчики), detailLevel (`lite`/`full`, служебное), enrichedAt, tmdbPopularity, tmdbVoteAverage, tmdbVoteCount | `tmdbId` unique, `titleLower`, `originalTitleLower`, `stats.averageTechnical`, `stats.averageCombined`, `{detailLevel, tmdbPopularity}` |
 | `ratings` | userId, filmId, completeness (`vibe`/`full`), genrePreset, blockWeights, scores (15 полей), vibe, technicalScore, combinedScore (0 = не вычислено), textReview, likes, weight, ip, vibeCreatedAt | `{userId, filmId}` unique, `filmId`, `userId`, `{userId, vibeCreatedAt}` |
-| `reviews` | userId, filmId, ratingId, title, text (350..15000), isSpoiler, likes, status | `{filmId, createdAt}`, `{userId, filmId}` unique |
+| `reviews` | userId, filmId, ratingId, title, text (350..15000), isSpoiler, rejectionReason (<=500, причина отклонения), likes, status | `{filmId, createdAt}`, `{userId, filmId}` unique |
 | `watches` | userId, filmId, watchedAt, isRewatch, tags (1–30 символов, до 10), ratingId, reviewId | `{userId, watchedAt}`, `{filmId}`, `{userId, filmId}` |
 | `watchlistitems` | userId, filmId, addedAt | `{userId, filmId}` unique, `{userId, addedAt}`, `{filmId}` |
 | `filmlikes` | userId, filmId, weight (снимок trustWeight), addedAt | `{userId, filmId}` unique, `{userId, addedAt}`, `{filmId, weight}` |
@@ -755,7 +755,8 @@ nextBeforeId, limit, filter }`, `limit` — до 50. `GET /api/events` оста�
 | POST | `/api/admin/users/:id/reset-link` | admin — одноразовая ссылка сброса |
 | GET | `/api/admin/pending/comments` / `reviews` | admin |
 | PUT | `/api/admin/comments/:id/approve` / `reject` | admin |
-| PUT | `/api/admin/reviews/:id/approve` / `reject` | admin |
+| PATCH | `/api/admin/reviews/:id` | admin — правка `title`/`text`/`isSpoiler` без смены статуса (лимиты как при создании) |
+| PUT | `/api/admin/reviews/:id/approve` / `reject` | admin — `reject` принимает `{ reason? }` (<=500), причина сохраняется в `rejectionReason`, уходит автору в уведомлении и профиле; `approve` очищает причину |
 | GET | `/api/tmdb/search` | access |
 | GET | `/api/tmdb-image` | — (алиас `/api/poster/:size/*`) |
 
@@ -883,6 +884,9 @@ vibe, только full, пустой фильм, `weight: 0`, участник�
 привязка оценки и рецензии, `watchesCount` с `weight: 0`, миграция.
 `review-gating.test.js`: `npm run test:reviews` — гейт рецензий, игнор `ratingId`,
 границы длины, `isSpoiler` во всех выдачах, полный текст в админ-очереди.
+`admin-review-moderation.test.js` — `PATCH /api/admin/reviews/:id` (правка мата,
+заголовка, спойлера), права/валидация, причина отклонения в `rejectionReason`,
+уведомлении и профиле автора, очистка причины при `approve`.
 `privacy.test.js`: `npm run test:privacy` — флаги и лог, TTL, заглушки скрытого профиля,
 права владельца/админа, 404 на достижения и дневник, публичный контент скрытого,
 агрегаты, лента, топ, `Event.userId` и обе миграции.

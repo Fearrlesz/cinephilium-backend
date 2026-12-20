@@ -170,7 +170,7 @@ router.get('/pending/reviews', authenticate, isAdmin, asyncHandler(async (req, r
   const [reviews, total] = await Promise.all([
     Review.find({ status: 'pending' })
       .populate('userId', 'nickname')
-      .populate('filmId', 'title')
+      .populate('filmId', 'title year')
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit),
@@ -273,12 +273,84 @@ router.put('/comments/:id/reject', authenticate, isAdmin, asyncHandler(async (re
   }
 }));
 
+// PATCH /api/admin/reviews/:id — правка текста/заголовка и флаг спойлера.
+// Нужно модератору, чтобы исправить мат/опечатки или пометить спойлер, не
+// отклоняя рецензию. Статус и автор не меняются; лимиты длины — как в схеме
+// Review (350..15000 и заголовок до 100), чтобы правка не сохранила документ,
+// который потом не пройдёт валидацию Mongoose.
+router.patch('/reviews/:id', authenticate, isAdmin, asyncHandler(async (req, res, next) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    throw new AppError('REVIEW_NOT_FOUND', 'Рецензия не найдена', 404);
+  }
+
+  const body = req.body || {};
+  const updates = {};
+
+  if (body.title !== undefined) {
+    if (typeof body.title !== 'string') {
+      throw new ValidationError('Заголовок должен быть строкой');
+    }
+    const title = body.title.trim();
+    if (!title || title.length > 100) {
+      throw new ValidationError('Заголовок должен быть от 1 до 100 символов');
+    }
+    updates.title = title;
+  }
+
+  if (body.text !== undefined) {
+    if (typeof body.text !== 'string') {
+      throw new ValidationError('Текст рецензии должен быть строкой');
+    }
+    const text = body.text.trim();
+    if (text.length < 350 || text.length > 15000) {
+      throw new ValidationError('Текст рецензии должен быть от 350 до 15000 символов');
+    }
+    updates.text = text;
+  }
+
+  if (body.isSpoiler !== undefined) {
+    if (typeof body.isSpoiler === 'boolean') {
+      updates.isSpoiler = body.isSpoiler;
+    } else if (body.isSpoiler === 'true' || body.isSpoiler === 'false') {
+      updates.isSpoiler = body.isSpoiler === 'true';
+    } else {
+      throw new ValidationError('isSpoiler должен быть true или false');
+    }
+  }
+
+  if (Object.keys(updates).length === 0) {
+    throw new ValidationError('Укажите, что изменить: title, text или isSpoiler');
+  }
+
+  updates.updatedAt = new Date();
+
+  const review = await Review.findByIdAndUpdate(
+    req.params.id,
+    { $set: updates },
+    { returnDocument: 'after', runValidators: true }
+  )
+    .populate('userId', 'nickname isAdmin')
+    .populate('filmId', 'title year');
+
+  if (!review) {
+    throw new AppError('REVIEW_NOT_FOUND', 'Рецензия не найдена', 404);
+  }
+
+  console.info('[admin] review edited', {
+    reviewId: String(review._id),
+    fields: Object.keys(updates).filter(key => key !== 'updatedAt'),
+    by: String(req.userId)
+  });
+
+  res.json(review);
+}));
+
 // PUT /api/admin/reviews/:id/approve
 router.put('/reviews/:id/approve', authenticate, isAdmin, asyncHandler(async (req, res, next) => {
   try {
     const before = await Review.findOneAndUpdate(
       { _id: req.params.id, status: { $ne: 'approved' } },
-      { $set: { status: 'approved' } },
+      { $set: { status: 'approved', rejectionReason: '', updatedAt: new Date() } },
       { new: false }
     ).select('status userId');
 
@@ -331,7 +403,22 @@ router.put('/reviews/:id/approve', authenticate, isAdmin, asyncHandler(async (re
 }));
 
 // PUT /api/admin/reviews/:id/reject
+// Тело: { reason? } — необязательная причина отклонения (до 500 символов).
+// Она сохраняется в Review.rejectionReason, уходит автору в уведомлении
+// payload.reason и показывается в его профиле рядом со статусом.
 router.put('/reviews/:id/reject', authenticate, isAdmin, asyncHandler(async (req, res, next) => {
+  const rawReason = req.body?.reason ?? req.body?.rejectionReason;
+  let reason = '';
+  if (rawReason !== undefined && rawReason !== null) {
+    if (typeof rawReason !== 'string') {
+      throw new ValidationError('Причина отклонения должна быть строкой');
+    }
+    reason = rawReason.trim();
+    if (reason.length > 500) {
+      throw new ValidationError('Причина отклонения не длиннее 500 символов');
+    }
+  }
+
   // DECISION: B-SOCIAL/hook-reject — уведомляем до перехода статуса, потому
   // что отклонение чаще всего идёт из pending и не попадает в ветку
   // «было approved». Повторный reject уже отклонённой рецензии ничего не шлёт.
@@ -344,13 +431,13 @@ router.put('/reviews/:id/reject', authenticate, isAdmin, asyncHandler(async (req
       filmId: rejecting.filmId,
       targetType: 'review',
       targetId: rejecting._id,
-      payload: { status: 'rejected' }
+      payload: { status: 'rejected', reason }
     });
   }
   try {
     const before = await Review.findOneAndUpdate(
       { _id: req.params.id, status: { $ne: 'rejected' } },
-      { $set: { status: 'rejected' } },
+      { $set: { status: 'rejected', rejectionReason: reason, updatedAt: new Date() } },
       { new: false }
     ).select('status userId');
 
@@ -361,7 +448,7 @@ router.put('/reviews/:id/reject', authenticate, isAdmin, asyncHandler(async (req
 
     const review = await Review.findById(req.params.id)
       .populate('userId', 'nickname')
-      .populate('filmId', 'title');
+      .populate('filmId', 'title year');
 
     if (before && before.status === 'approved') {
       const removed = await removePointsByAction(before.userId, before.userId, before._id, 'review');

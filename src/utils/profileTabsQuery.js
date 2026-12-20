@@ -50,6 +50,8 @@ function presentReview(review, req) {
     isSpoiler: review.isSpoiler === true,
     // Владелец и админ видят pending/rejected, поэтому статус нужен для UI.
     status: review.status,
+    // Причина отклонения нужна автору в профиле (у approved всегда пустая).
+    rejectionReason: review.rejectionReason || '',
     likes: review.likes,
     createdAt: review.createdAt
   };
