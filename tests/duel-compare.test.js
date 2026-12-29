@@ -576,9 +576,11 @@ test('OG дуэли: дерево карточки содержит имена, 
   assert.ok(serialized.includes('Зритель А'));
   assert.ok(serialized.includes('Зритель Б'));
   assert.ok(serialized.includes('72%'));
-  assert.ok(serialized.includes('выше на 2,0'));
+  assert.ok(serialized.includes('выше на 20'));
+  assert.ok(serialized.includes('/ 100'));
   assert.ok(serialized.includes('Сюжет'));
-  assert.ok(serialized.includes('8,4'));
-  assert.ok(serialized.includes('6,4'));
+  assert.ok(serialized.includes('84'));
+  assert.ok(serialized.includes('64'));
+  assert.ok(!serialized.includes('8,4'));
   assert.ok(serialized.includes('Возможная любовь'));
 });

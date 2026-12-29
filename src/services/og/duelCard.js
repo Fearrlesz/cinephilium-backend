@@ -26,7 +26,7 @@ const {
 
 const WIDTH = 1200;
 const HEIGHT = 630;
-const CARD_VERSION = 2;
+const CARD_VERSION = 3;
 
 // Бюджет меньше, чем у filmCard/reviewCard: дуэль — редкий шаринг, а на
 // Layero Free (256 МБ) каждый мегабайт кэшей на счету.
@@ -117,11 +117,17 @@ function sideModel(side, fallbackName) {
 
 function sideScore(side, basis) {
   if (basis === 'combined') {
-    if (side.combined !== null) return formatTenth(side.combined / 10);
+    // Комбинированный балл — шкала 10..100, не делим его на 10.
+    if (side.combined !== null) return formatPlain(side.combined);
     if (side.vibe !== null) return formatPlain(side.vibe);
     return '—';
   }
   return side.vibe !== null ? formatPlain(side.vibe) : '—';
+}
+
+function sideScoreMax(side, basis) {
+  if (basis === 'combined' && side.combined !== null) return '/ 100';
+  return '/ 10';
 }
 
 function metaLine(film) {
@@ -394,7 +400,7 @@ function buildSideBlock(side, { align, color, top, basis }) {
       fontFamily: FONT.sans,
       marginLeft: '10px',
       marginBottom: '7px'
-    }, '/ 10')
+    }, sideScoreMax(side, basis))
   ]);
 
   const sublineParts = [];
@@ -561,9 +567,7 @@ function buildLeaderBlock(comparison, sideA, sideB, top) {
   const isTie = leader.side === 'tie';
   const leaderSide = leader.side === 'a' ? sideA : sideB;
   const color = leader.side === 'a' ? C.cyanBright : leader.side === 'b' ? PINK_BRIGHT : C.inkSoft;
-  const diff = leader.basis === 'combined'
-    ? formatTenth(Number(leader.diff) / 10)
-    : formatPlain(leader.diff);
+  const diff = formatPlain(leader.diff);
   const compared = Number(comparison?.compared) || 0;
   const exact = Number(comparison?.exact) || 0;
 
