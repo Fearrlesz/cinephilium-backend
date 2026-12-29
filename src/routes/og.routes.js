@@ -17,6 +17,8 @@ const Rating = require('../models/Rating');
 const User = require('../models/User');
 const { renderFilmCard } = require('../services/og/filmCard');
 const { renderReviewCard } = require('../services/og/reviewCard');
+const { renderDuelCard } = require('../services/og/duelCard');
+const { compareRatings } = require('../utils/filmCompare');
 
 const router = express.Router();
 
@@ -103,6 +105,57 @@ router.get('/review/:id.png', asyncHandler(async (req, res) => {
     score: rating?.combinedScore
   });
 
+  return sendPng(req, res, result);
+}));
+
+// GET /api/og/duel/:filmId/:aId/:bId.png — «дуэль вкусов»: две оценки одного
+// фильма на одной картинке (для превью ссылки в чате).
+//
+// Карточка публичная и кэшируется на год, поэтому скрытые данные на неё не
+// попадают: скрытый профиль любого из участников и оценка с weight: 0
+// (теневой бан) дают 404, как и отсутствие оценки или неизвестный id.
+router.get('/duel/:filmId/:aId/:bId.png', asyncHandler(async (req, res) => {
+  const { filmId, aId, bId } = req.params;
+  if (!OBJECT_ID.test(String(filmId || '')) ||
+      !OBJECT_ID.test(String(aId || '')) ||
+      !OBJECT_ID.test(String(bId || '')) ||
+      String(aId) === String(bId)) {
+    throw new NotFoundError('Сравнение не найдено');
+  }
+
+  const [film, users, ratings] = await Promise.all([
+    Film.findById(filmId).select('_id title year genres').lean(),
+    User.find({ _id: { $in: [aId, bId] } }).select('_id nickname avatar privacy').lean(),
+    Rating.find({ filmId, userId: { $in: [aId, bId] } })
+      .select('userId completeness vibe scores technicalScore combinedScore weight')
+      .lean()
+  ]);
+
+  const userA = users.find(user => String(user._id) === String(aId));
+  const userB = users.find(user => String(user._id) === String(bId));
+  if (!film || !userA || !userB) {
+    throw new NotFoundError('Сравнение не найдено');
+  }
+
+  if (userA.privacy?.hideProfile === true || userB.privacy?.hideProfile === true) {
+    throw new NotFoundError('Сравнение не найдено');
+  }
+
+  const ratingA = ratings.find(rating => String(rating.userId) === String(aId));
+  const ratingB = ratings.find(rating => String(rating.userId) === String(bId));
+  if (!ratingA || !ratingB || ratingA.weight === 0 || ratingB.weight === 0) {
+    throw new NotFoundError('Сравнение не найдено');
+  }
+
+  const comparison = compareRatings(ratingA, ratingB);
+  if (!comparison) throw new NotFoundError('Сравнение не найдено');
+
+  const result = await renderDuelCard({
+    film,
+    a: { user: userA, rating: ratingA },
+    b: { user: userB, rating: ratingB },
+    comparison
+  });
   return sendPng(req, res, result);
 }));
 

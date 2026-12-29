@@ -920,6 +920,23 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 `400 ACHIEVEMENT_NOT_EARNED`, потерянное достижение → `null` + `[WARN]`.
 Миграция `scripts/add-pinned-achievement.js` — до деплоя. Подробности — CHANGELOG 5.9.
 
+### «Дуэль вкусов» — сравнение двух оценок (сделано, 6.2.0+)
+
+`GET /api/films/:id/compare/:userId` (access) — сравнение оценок зрителя (`a`)
+и пользователя `b` на одном фильме. `:id` и `:userId` — ObjectId; с собой 400;
+скрытый профиль → 404 `PROFILE_HIDDEN` (владелец/админ видят); чужая оценка с
+`weight: 0` скрыта, своя видна (без `cardUrl`). Если кто-то не оценил — 200,
+`ready: false`, `missing: ['a'|'b']`, `comparison: null`. `comparison` считает
+`src/utils/filmCompare.js` (чистая функция `compareRatings`): `vibe` всегда;
+`technical`/`combined`/`blocks` (5 блоков)/`criteria` (15) — только когда обе
+оценки `completeness: 'full'`; `agreement` 0..100 по 16 метрикам (15 критериев +
+вайб) для двух полных, иначе по одной оси вайба; `leader` по `combined`, иначе
+по `vibe`; `winner: 'a'|'b'|'tie'`; `roundTenth`. `cardUrl` — публичная
+OG-карточка `/api/og/duel/:filmId/:aId/:bId.png` (`duelCard.js`, 1200x630,
+LRU 8 МБ, `immutable`, ETag/304, постер не тянется); 404, если скрыт профиль,
+`weight: 0` или нет оценки. `cardUrl` в compare-ответе `null`, если карточка
+недоступна. Тесты — `tests/duel-compare.test.js` (16, `npm run test:duel`).
+
 ### F1 — фронтенд
 
 - Лайт-форма: один слайдер vibe.
@@ -1000,6 +1017,8 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 | `src/utils/ratingGate.js` | B3/B4: `hasRatingForFilm()`, `findRatingForFilm()`, middleware `requireRatingForFilm({ completeness, code, message, attachAs })` |
 | `src/utils/watchLink.js` | B5: `findOwnWatch()`, `setWatchLink()` — привязка по явному `watchId` |
 | `src/utils/privacy.js` | B-PRIVACY: `canViewProfile()` (ветка «друзья» — TODO B-SOCIAL), `privacyOf()`, `hiddenProfileStub()` |
+| `src/utils/filmCompare.js` | «Дуэль вкусов»: `compareRatings()` — оси, блоки, 15 критериев, `agreement`, `leader`; чистый код без Mongo/Express |
+| `src/services/og/duelCard.js` | OG-карточка дуэли 1200x630, кэш 8 МБ, `buildDuelCardElement()`, `renderDuelCard()`, `clearDuelCache()` |
 | `src/utils/diaryQuery.js` | общая выдача дневника для `/watches/me`, `/watches/user/:id`, `/users/:id/watches` |
 | `src/utils/watchlistQuery.js` | B6: общая выдача watchlist (`/watchlist/user`, `/users/:id/watchlist`) |
 | `src/utils/filmLikesQuery.js` | B7: общая выдача «Понравившихся» (`/users/me/likes`, `/users/:id/likes`); `weight` наружу не отдаётся |
@@ -1039,6 +1058,7 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 | `tests/film-likes.test.js` | 21 тест B7 (in-memory MongoDB), включая B3 dry-run/пагинацию |
 | `tests/comment-targets.test.js` | 23 теста B8 (in-memory MongoDB) |
 | `tests/profile-tabs.test.js` | 22 теста B9 (in-memory MongoDB) |
+| `tests/duel-compare.test.js` | 16 тестов «дуэли вкусов» (in-memory MongoDB) |
 | `tests/counters.test.js` | `vibes`/`watches`/`watchlist`/`filmLikes` в ожиданиях; мокает `Rating.exists` (B3) |
 | `tests/poster.test.js` | заглушка `Watch.countDocuments`: файл работает без Mongo |
 | `tests/rate-limit-ip.test.js` | 15 тестов C-2: `clientIp()` без Mongo + интеграция с `express-rate-limit` |
@@ -1052,7 +1072,7 @@ achievementsCount } }`; массивы `ratings`, `reviews`, `comments`, `watche
 ## 13. Быстрый чек-лист перед изменениями
 
 1. `git status` — не в чужой ли ветке; ожидаем `feature/p1-vibe-ratings`.
-2. `npm run test:vibe` (17/17), `npm run test:aggregates` (14/14),
+2. `npm run test:vibe` (17/17), `npm run test:aggregates` (14/14), `npm run test:duel` (16/16),
    `npm run test:gating` (15/15), `npm run test:reviews` (15/15),
    `npm run test:watches` (23/23), `npm run test:privacy` (25/25),
    `npm run test:watchlist` (17/17), `npm run test:likes` (21/21),

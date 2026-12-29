@@ -389,6 +389,7 @@ Stats после пометки пересчитывается явным bulk-�
 | GET | `/api/films/:id/similar` | — | `limit` (1..24, по умолчанию 12) → `{ items, meta }`; у элемента `reasons` и `score` |
 | GET | `/api/films/:id/ratings` | — | оценки фильма с авторами |
 | GET | `/api/films/:id/users` | — | кто оценивал |
+| GET | `/api/films/:id/compare/:userId` | access | «дуэль вкусов»: сравнение своей оценки (`a`) с оценкой пользователя (`b`) на одном фильме |
 | POST | `/api/films/import` | access | импорт из TMDB, +2 балла (+5 админу) |
 
 `GET /api/films/top` отвечает `{ films, sort, limit, total, fallback }`. `total` — сколько
@@ -411,6 +412,22 @@ credits/медиа, в списки не попадают. Белый списо
 `trailer`, `createdAt`. `createdBy` не входит и здесь: это служебная ссылка,
 фронтенду она не нужна. Новые поля B-FILM (credits/медиа/studios) нужно добавлять
 в список явно — сами они в ответ не попадут.
+
+`GET /api/films/:id/compare/:userId` — «дуэль вкусов»: две независимые оценки
+одного фильма на одном экране. Автор запроса (`a`, по токену) сравнивается с
+пользователем `:userId` (`b`); `:id` и `:userId` — ObjectId. Ответ:
+`{ film, a: { user, rating }, b: { user, rating }, ready, missing, comparison, cardUrl }`,
+`Cache-Control: private, no-store`. Если кто-то ещё не оценил фильм, это не ошибка:
+`ready: false`, `missing: ['a'|'b']`, `comparison: null`. С собой — 400; скрытый
+профиль (`privacy.hideProfile`) для посторонних — 404 `PROFILE_HIDDEN`; оценка
+`weight: 0` второго участника не раскрывается (как в `filmRatings.js`), своя —
+видна владельцу. `comparison`: `basis: 'full'|'vibe'`, `agreement` 0..100
+(по 15 критериям + вайбу для двух полных, иначе только по вайбу), `compared`,
+`exact`, оси `vibe`/`technical`/`combined` (`{ a, b, diff, winner }`,
+`winner: 'a'|'b'|'tie'`), `blocks` (5 блоков) и `criteria` (15) — только когда
+обе оценки полные, `leader: { side, diff, basis }`. `cardUrl` — ссылка на
+публичную OG-карточку; `null`, если сравнение не готово, профиль скрыт или
+оценка в теневом бане.
 
 ### Признак полноты документа Film (`detailLevel`)
 
@@ -772,6 +789,7 @@ nextBeforeId, limit, filter }`, `limit` — до 50. `GET /api/events` оста�
 | GET | `/api/seo/shell/studio/:id` | — (боты) | то же для студии |
 | GET | `/api/og/film/:id.png` | — | OG-картинка фильма (satori + resvg, `immutable`) |
 | GET | `/api/og/review/:id.png` | — | OG-картинка рецензии |
+| GET | `/api/og/duel/:filmId/:aId/:bId.png` | — | OG-картинка «дуэли вкусов» 1200x630 (две оценки, совпадение, блоки); 404 при скрытом профиле, `weight: 0` или отсутствии оценки |
 | GET | `/api/tmdb-image?size=&path=&fmt=` | — | прокси постеров; `fmt=auto\|webp\|avif\|jpg`, `auto` выбирает формат по `Accept`; без `sharp` — jpg |
 | GET | `/api/poster/:size/*` | — | алиас прокси для старого фронта |
 
@@ -798,6 +816,7 @@ npm run test:watchlist   # только B6, тоже со своей in-memory M
 npm run test:likes       # только B7, тоже со своей in-memory MongoDB
 npm run test:targets     # только B8, тоже со своей in-memory MongoDB
 npm run test:tabs        # только B9, тоже со своей in-memory MongoDB
+npm run test:duel        # только «дуэль вкусов», тоже со своей in-memory MongoDB
 npm run test:rating-privacy  # только C-1, тоже со своей in-memory MongoDB
 npm run test:poster-cors     # только CORS постеров, Mongo не нужен
 npm run test:rate-limit-ip   # только C-2, Mongo не нужен
@@ -806,7 +825,7 @@ npm run test:bootstrap       # только C-4 auth, тоже со своей i
 npm run test:auth-cookie     # только F-AUTH (атрибуты cookie), тоже со своей in-memory MongoDB
 ```
 
-621 тест на `node:test` в 50 файлах. Часть файлов сама поднимает in-memory
+637 тестов на `node:test` в 51 файле. Часть файлов сама поднимает in-memory
 MongoDB; `poster-cors.test.js` и `rate-limit-ip.test.js` работают без БД.
 У каждого файла своя БД, поэтому параллельный запуск безопасен.
 
@@ -826,6 +845,7 @@ MongoDB; `poster-cors.test.js` и `rate-limit-ip.test.js` работают бе�
 | `tests/concurrency.test.js` | 14 |
 | `tests/contact.test.js` | 13 |
 | `tests/counters.test.js` | 15 |
+| `tests/duel-compare.test.js` | 16 |
 | `tests/errorHandler.test.js` | 11 |
 | `tests/film-aggregates.test.js` | 16 |
 | `tests/film-card-fields.test.js` | 4 |
@@ -884,6 +904,10 @@ vibe, только full, пустой фильм, `weight: 0`, участник�
 привязка оценки и рецензии, `watchesCount` с `weight: 0`, миграция.
 `review-gating.test.js`: `npm run test:reviews` — гейт рецензий, игнор `ratingId`,
 границы длины, `isSpoiler` во всех выдачах, полный текст в админ-очереди.
+`duel-compare.test.js` — «дуэль вкусов»: `compareRatings` (две полные оценки,
+только вайб, полная + vibe, 100% и ничьи, крайние значения), API сравнения
+(готово/ждём оценку, приватность, теневой бан, отсутствие утечек `ip`/`weight`),
+OG-карточка дуэли (PNG 1200x630, кэш, ETag/304, 404 для скрытых/битых данных).
 `admin-review-moderation.test.js` — `PATCH /api/admin/reviews/:id` (правка мата,
 заголовка, спойлера), права/валидация, причина отклонения в `rejectionReason`,
 уведомлении и профиле автора, очистка причины при `approve`.

@@ -2,6 +2,27 @@
 
 **Дата и время среза: 15.12.2026 (Europe/Moscow, UTC+03:00)**
 
+## «Дуэль вкусов» — сравнение двух оценок одного фильма (29.12.2026)
+
+- `GET /api/films/:id/compare/:userId` (access): сравнивает оценку зрителя (`a`)
+  с оценкой другого пользователя (`b`) на одном фильме; `Cache-Control: private,
+  no-store`. Готовый ответ: `{ film, a, b, ready, missing, comparison, cardUrl }`.
+  Если кто-то ещё не оценил — 200 с `ready: false`, `missing: ['a'|'b']`.
+  С собой — 400; скрытый профиль — 404 `PROFILE_HIDDEN` (владелец и админ видят);
+  чужая оценка с `weight: 0` скрыта, своя — видна без `cardUrl`.
+- `comparison` (чистая логика `src/utils/filmCompare.js`): `basis: 'full'|'vibe'`,
+  `agreement` 0..100 (16 метрик: 15 критериев + вайб для двух полных оценок,
+  1 метрика вайба иначе), оси `vibe`/`technical`/`combined` с `diff` и
+  `winner: 'a'|'b'|'tie'`, `blocks` (5 блоков) и `criteria` (15) только при двух
+  полных оценках, `leader: { side, diff, basis }`, `compared`, `exact`.
+- `GET /api/og/duel/:filmId/:aId/:bId.png`: публичная OG-карточка 1200x630
+  (`src/services/og/duelCard.js`, satori + resvg, LRU 8 МБ, `immutable`,
+  ETag/304). 404, если фильм/пользователь не найдены, профиль скрыт, оценка с
+  `weight: 0` или кто-то не оценил фильм. Постер не тянется — карточка
+  текстовая: ники, баллы, совпадение, лидер и (для полных оценок) 5 блоков.
+- Тесты: `tests/duel-compare.test.js` (16, `npm run test:duel`), без внешней
+  MongoDB; `README.md` обновлён (API, OG, тесты). Новых коллекций и миграций нет.
+
 ## Модерация рецензий — правка и причина отклонения (20.12.2026)
 
 - `PATCH /api/admin/reviews/:id`: админ правит `title`/`text` (мат, опечатки) и

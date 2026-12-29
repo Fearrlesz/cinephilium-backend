@@ -4,6 +4,7 @@ const { body } = require('express-validator');
 const Film    = require('../models/Film');
 const Rating  = require('../models/Rating');
 const FilmLike = require('../models/FilmLike');
+const User    = require('../models/User');
 const { authenticate }   = require('../middleware/auth');
 const { validateObjectId } = require('../middleware/validate');
 const { writeLimiter, likeLimiter } = require('../middleware/security');
@@ -35,9 +36,12 @@ const { registerInvalidator, registerResetHook } = require('../services/recommen
 const { clearSearchCache } = require('../services/search');
 
 const asyncHandler = require('../utils/asyncHandler');
-const { NotFoundError, ValidationError } = require('../utils/errors');
+const { AppError, NotFoundError, ValidationError } = require('../utils/errors');
 const { checkValidation } = require('../utils/validate');
 const { parsePaging, pagingFromQuery } = require('../utils/paging');
+const { canViewProfile, privacyOf } = require('../utils/privacy');
+const { toPublicRating } = require('../utils/ratingView');
+const { compareRatings } = require('../utils/filmCompare');
 
 const router = express.Router();
 
@@ -354,6 +358,100 @@ router.get('/:id/similar', validateObjectId('id'), asyncHandler(async (req, res,
   res.set('Cache-Control', viewerId ? 'private, no-store' : 'public, max-age=300');
   res.set('X-Recommendation-Cache', meta.cached ? 'hit' : 'miss');
   return res.json({ items, meta });
+}));
+
+// GET /api/films/:id/compare/:userId — «дуэль вкусов»: сравнение оценок
+// зрителя (a) и другого пользователя (b) на одном фильме.
+//
+// Зачем: совместный просмотр превращается в сравнение — две независимые
+// оценки одного фильма, разница по осям, блокам и 15 критериям, совпадение
+// вкусов в процентах и ссылка на OG-карточку для шеринга в чат.
+//
+// Правила:
+// - :userId — id второго участника; сравнение с самим собой — 400.
+// - Скрытый профиль (privacy.hideProfile) для посторонних — 404 PROFILE_HIDDEN,
+//   как и остальные личные разделы (B-PRIVACY). Владелец и админ видят.
+// - Оценка с weight: 0 («теневой бан») не участвует в публичных выдачах
+//   (filmRatings.js). Здесь она скрыта так же, если это оценка второго
+//   участника; свою оценку владелец видит всегда.
+// - Если кто-то ещё не оценил фильм — не ошибка: 200 с ready: false,
+//   missing: ['a'|'b'] и comparison: null. Фронт показывает «ждём оценку».
+// - cardUrl — абсолютный адрес публичной OG-карточки. Он null, когда карточка
+//   недоступна: сравнение не готово, профиль скрыт или оценка в теневом бане
+//   (публичная картинка не должна раскрывать скрытые данные).
+router.get('/:id/compare/:userId', authenticate, validateObjectId('id'), validateObjectId('userId'), asyncHandler(async (req, res, next) => {
+  if (checkValidation(req, next)) return;
+
+  if (String(req.userId) === String(req.params.userId)) {
+    throw new ValidationError('Нельзя сравнить оценку с самой собой');
+  }
+
+  const film = await Film.findById(req.params.id)
+    .select('_id tmdbId title year posterPath poster genres')
+    .lean();
+  if (!film) throw new NotFoundError('Фильм не найден');
+
+  const target = await User.findById(req.params.userId)
+    .select('_id nickname avatar privacy')
+    .lean();
+  if (!target) throw new NotFoundError('Пользователь не найден');
+
+  const viewer = { userId: req.userId, isAdmin: Boolean(req.isAdmin) };
+  if (!canViewProfile(viewer, target)) {
+    throw new AppError('PROFILE_HIDDEN', 'Профиль скрыт', 404);
+  }
+
+  const ratings = await Rating.find({
+    filmId: film._id,
+    userId: { $in: [req.userId, target._id] }
+  }).lean();
+  const ratingByUser = new Map(ratings.map(rating => [String(rating.userId), rating]));
+
+  const viewerRating = ratingByUser.get(String(req.userId)) || null;
+  const targetRatingRaw = ratingByUser.get(String(target._id)) || null;
+  // weight — антифрод-поле: наружу не отдаётся (toPublicRating), но здесь по
+  // нему решается видимость чужой оценки в сравнении.
+  const targetRating = targetRatingRaw && targetRatingRaw.weight !== 0 ? targetRatingRaw : null;
+
+  const comparison = compareRatings(viewerRating, targetRating);
+  const missing = [];
+  if (!viewerRating) missing.push('a');
+  if (!targetRating) missing.push('b');
+  const ready = Boolean(comparison);
+
+  const publicProfiles = !privacyOf(req.user).hideProfile && !privacyOf(target).hideProfile;
+  const publicRatings = Boolean(
+    viewerRating && targetRating &&
+    viewerRating.weight !== 0 && targetRating.weight !== 0
+  );
+  const cardUrl = ready && publicProfiles && publicRatings
+    ? `${req.protocol}://${req.get('host')}/api/og/duel/${film._id}/${req.userId}/${target._id}.png`
+    : null;
+
+  res.set('Cache-Control', 'private, no-store');
+  res.json({
+    film: withPosterUrl(film, req),
+    a: {
+      user: {
+        id: req.user._id,
+        nickname: req.user.nickname,
+        avatar: req.user.avatar || ''
+      },
+      rating: viewerRating ? toPublicRating(viewerRating) : null
+    },
+    b: {
+      user: {
+        id: target._id,
+        nickname: target.nickname,
+        avatar: target.avatar || ''
+      },
+      rating: targetRating ? toPublicRating(targetRating) : null
+    },
+    ready,
+    missing,
+    comparison,
+    cardUrl
+  });
 }));
 
 // GET /api/films/:id
