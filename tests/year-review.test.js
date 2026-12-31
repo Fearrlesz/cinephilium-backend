@@ -255,22 +255,22 @@ after(async () => {
 
 // ===== ЮНИТЫ =====
 
-test('computePercentile: порог 100 пользователей, ничьи и худшее место группы', () => {
-  const ninetyNine = Array.from({ length: 99 }, () => 1);
-  assert.deepEqual(computePercentile(ninetyNine, 1), {
-    shown: false, topPercent: null, rank: null, users: 99
+test('computePercentile: порог 3 участника, ничьи и худшее место группы', () => {
+  const two = [10, 1];
+  assert.deepEqual(computePercentile(two, 10), {
+    shown: false, topPercent: null, rank: null, users: 2
   });
 
-  const hundred = [10, 10, ...Array.from({ length: 98 }, () => 1)];
-  const tie = computePercentile(hundred, 10);
+  const three = [10, 10, 1];
+  const tie = computePercentile(three, 10);
   assert.equal(tie.shown, true);
-  assert.equal(tie.users, 100);
+  assert.equal(tie.users, 3);
   assert.equal(tie.rank, 2);
-  assert.equal(tie.topPercent, 2);
+  assert.equal(tie.topPercent, 67);
 
-  const top = computePercentile([10, ...Array.from({ length: 99 }, () => 1)], 10);
+  const top = computePercentile([10, 1, 1], 10);
   assert.equal(top.rank, 1);
-  assert.equal(top.topPercent, 1);
+  assert.equal(top.topPercent, 34);
 });
 
 test('OG-карточка итогов содержит слово года и цитату', () => {
@@ -430,8 +430,12 @@ test('снимок: цифры года, персентиль, топ, жанр,
   assert.equal(snap.topFilms.length, 5);
   assert.equal(snap.topFilms[0].title, 'Фильм А');
   assert.equal(snap.genreOfYear.genre, 'Драма');
-  assert.ok(snap.people.find(person => person.name === 'Режиссёр Два' && person.count >= 2));
+  assert.ok(Array.isArray(snap.genreOfYear.films) && snap.genreOfYear.films.length > 0);
+  const directorTwo = snap.people.find(person => person.name === 'Режиссёр Два' && person.count >= 2);
+  assert.ok(directorTwo);
+  assert.ok(Array.isArray(directorTwo.films) && directorTwo.films.length > 0);
   assert.equal(snap.era.top.label, '2020-е');
+  assert.ok(Array.isArray(snap.era.top.films) && snap.era.top.films.length > 0);
 
   // Глубокие категории.
   assert.equal(snap.categories.exception.film.title, 'Фильм В');
@@ -675,6 +679,33 @@ test('слово, письмо и цитата: нормализация, лим
   assert.equal(missing.status, 404);
   const badId = await call('/api/og/year-review/not-an-id.png');
   assert.equal(badId.status, 404);
+});
+
+test('одобренное письмо администратора отдаётся как завершающее обращение всем', async () => {
+  const owner = await createUser();
+  const ownerToken = signAccessToken(owner._id);
+  await seedTenRatings(owner);
+
+  const draft = await call(`/api/year-reviews/${YEAR}`, { token: ownerToken });
+  assert.equal(draft.status, 200);
+  assert.equal(draft.json.closing, null);
+
+  const admin = await createUser({ isAdmin: true, nickname: 'admin/' });
+  await YearReview.create({
+    userId: admin._id,
+    year: YEAR,
+    word: 'Осмысление',
+    note: 'Привет, это я, admin/.\n\nЗаключительный абзац.',
+    noteQuote: '',
+    noteStatus: 'approved',
+    noteUpdatedAt: new Date()
+  });
+
+  const withClosing = await call(`/api/year-reviews/${YEAR}`, { token: ownerToken });
+  assert.equal(withClosing.status, 200);
+  assert.equal(withClosing.json.closing.note, 'Привет, это я, admin/.\n\nЗаключительный абзац.');
+  assert.equal(withClosing.json.closing.author.nickname, 'admin/');
+  assert.equal(withClosing.json.closing.word, 'Осмысление');
 });
 
 test('неопубликованные итоги не отдаются публично и не рисуются в OG', async () => {

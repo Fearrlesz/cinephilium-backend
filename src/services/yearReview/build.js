@@ -23,8 +23,11 @@ const FilmLike = require('../../models/FilmLike');
 const { peopleForFilm } = require('../recommendations/tasteMap');
 
 const REQUIRED_FULL_RATINGS = 10;
-const MIN_USERS_FOR_PERCENTILE = 100;
-const SNAPSHOT_VERSION = 1;
+// DECISION: на старте проекта пользователей мало, поэтому порог 100 человек
+// никогда не достигался. Персентиль считаем с 3 участников — этого достаточно,
+// чтобы «верхние N%» не были сравнением с самим собой.
+const MIN_USERS_FOR_PERCENTILE = 3;
+const SNAPSHOT_VERSION = 2;
 
 function round(value, digits = 1) {
   const number = Number(value);
@@ -70,10 +73,10 @@ function isoOrNull(value) {
  * Персентиль активности по числу полных оценок за год.
  *
  * DECISION: N — все пользователи с хотя бы одной полной оценкой за год
- * (weight != 0). При N < 100 процент не показываем: на маленькой базе «топ-1%»
- * — это один человек, и цифра вводит в заблуждение. Ничьи получают худшее
- * место группы: aboveOrEqual включает всех с count >= моего, поэтому при
- * равенстве топ-процент не улучшается.
+ * (weight != 0). При N < MIN_USERS_FOR_PERCENTILE процент не показываем: на
+ * базе из одного-двух человек «топ-1%» — это сравнение с самим собой. Ничьи
+ * получают худшее место группы: aboveOrEqual включает всех с count >= моего,
+ * поэтому при равенстве топ-процент не улучшается.
  */
 function computePercentile(counts, myCount, { minUsers = MIN_USERS_FOR_PERCENTILE } = {}) {
   const list = (Array.isArray(counts) ? counts : [])
@@ -97,6 +100,7 @@ function filmSummary(rating, film) {
     title: film?.title || 'Без названия',
     year: Number.isFinite(Number(film?.year)) ? Number(film.year) : null,
     posterPath: film?.posterPath || '',
+    posterColor: film?.posterColor || '',
     genres: Array.isArray(film?.genres) ? film.genres.filter(Boolean) : [],
     combinedScore: round(rating.combinedScore, 1),
     technicalScore: round(rating.technicalScore, 1),
@@ -232,9 +236,10 @@ function buildGenres(filmEntries) {
       const genre = normalizeGenre(rawGenre);
       if (!genre || seen.has(genre)) continue;
       seen.add(genre);
-      const current = acc.get(genre) || { genre, count: 0, scoreSum: 0 };
+      const current = acc.get(genre) || { genre, count: 0, scoreSum: 0, films: [] };
       current.count += 1;
       current.scoreSum += Number(entry.rating.combinedScore) || 0;
+      current.films.push(entry.summary);
       acc.set(genre, current);
     }
   }
@@ -245,7 +250,8 @@ function buildGenres(filmEntries) {
       genre: item.genre,
       count: item.count,
       share: round(item.count / total, 2),
-      averageCombined: round(item.scoreSum / item.count, 1)
+      averageCombined: round(item.scoreSum / item.count, 1),
+      films: item.films.slice().sort(compareRatedFilms).slice(0, 5)
     }))
     .sort((a, b) =>
       b.count - a.count ||
@@ -269,10 +275,12 @@ function buildPeople(filmEntries) {
         name: person.name,
         role: person.role,
         count: 0,
-        scoreSum: 0
+        scoreSum: 0,
+        films: []
       };
       current.count += 1;
       current.scoreSum += Number(entry.rating.combinedScore) || 0;
+      current.films.push(entry.summary);
       acc.set(person.key, current);
     }
   }
@@ -283,7 +291,8 @@ function buildPeople(filmEntries) {
       name: item.name,
       role: item.role,
       count: item.count,
-      averageCombined: round(item.scoreSum / item.count, 1)
+      averageCombined: round(item.scoreSum / item.count, 1),
+      films: item.films.slice().sort(compareRatedFilms).slice(0, 4)
     }))
     .sort((a, b) =>
       b.count - a.count ||
@@ -299,14 +308,18 @@ function buildEra(filmEntries) {
   for (const entry of filmEntries) {
     const decade = decadeOf(entry.film?.year);
     if (decade == null) continue;
-    acc.set(decade, (acc.get(decade) || 0) + 1);
+    const current = acc.get(decade) || { count: 0, films: [] };
+    current.count += 1;
+    current.films.push(entry.summary);
+    acc.set(decade, current);
   }
   const decades = [...acc.entries()]
-    .map(([decade, count]) => ({
+    .map(([decade, item]) => ({
       decade,
       label: `${decade}-е`,
-      count,
-      share: round(count / total, 2)
+      count: item.count,
+      share: round(item.count / total, 2),
+      films: item.films.slice().sort(compareRatedFilms).slice(0, 5)
     }))
     .sort((a, b) => b.count - a.count || b.decade - a.decade);
 
@@ -430,6 +443,7 @@ function buildCategories({ filmEntries, genreOfYear, watches, filmsById, ratings
         title: film?.title || 'Без названия',
         year: Number.isFinite(Number(film?.year)) ? Number(film.year) : null,
         posterPath: film?.posterPath || '',
+        posterColor: film?.posterColor || '',
         genres: Array.isArray(film?.genres) ? film.genres.filter(Boolean) : [],
         watches: info.count,
         rewatches: info.rewatches,
@@ -571,7 +585,7 @@ async function buildSnapshot({ userId, year, now = new Date() }) {
   for (const watch of watches) filmIds.add(String(watch.filmId));
 
   const films = await Film.find({ _id: { $in: [...filmIds].map(toObjectId) } })
-    .select('title year posterPath genres director actors credits runtime stats')
+    .select('title year posterPath posterColor genres director actors credits runtime stats')
     .lean();
   const filmsById = new Map(films.map(film => [String(film._id), film]));
 

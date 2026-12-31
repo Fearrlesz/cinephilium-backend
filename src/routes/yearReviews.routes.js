@@ -131,7 +131,40 @@ function publicNoteFields(doc, { privileged = false } = {}) {
   };
 }
 
-function ownerResponse(doc, snapshot, req) {
+// Общее завершающее обращение к пользователям: одобренное письмо любого
+// администратора (сейчас это основатель проекта). Показываем его в конце
+// каждого отчёта — и личного, и публичного — независимо от публикации самого
+// админского итога. Текст уже прошёл модерацию (noteStatus: approved).
+async function loadClosingAddress() {
+  const admins = await User.find({ isAdmin: true })
+    .select('_id nickname')
+    .lean();
+  if (admins.length === 0) return null;
+
+  const byId = new Map(admins.map(admin => [String(admin._id), admin]));
+  const doc = await YearReview.findOne({
+    userId: { $in: admins.map(admin => admin._id) },
+    noteStatus: 'approved',
+    note: { $type: 'string', $ne: '' }
+  })
+    .sort({ noteUpdatedAt: -1, updatedAt: -1 })
+    .lean();
+  if (!doc || typeof doc.note !== 'string' || doc.note.trim() === '') return null;
+
+  const author = byId.get(String(doc.userId)) || {};
+  return {
+    year: doc.year,
+    word: doc.word || DEFAULT_WORD,
+    note: doc.note,
+    noteQuote: doc.noteQuote || '',
+    author: {
+      id: String(doc.userId),
+      nickname: author.nickname || 'Cinephilium'
+    }
+  };
+}
+
+function ownerResponse(doc, snapshot, req, closing) {
   return {
     id: String(doc._id),
     year: doc.year,
@@ -146,13 +179,17 @@ function ownerResponse(doc, snapshot, req) {
     rejectionReason: doc.rejectionReason || '',
     noteUpdatedAt: doc.noteUpdatedAt || null,
     snapshot,
+    closing: closing || null,
     share: doc.publishedAt ? shareInfo(doc, req) : null
   };
 }
 
 async function ownerView(doc, req) {
-  const snapshot = await decorateSnapshot(doc.snapshot, { userId: doc.userId });
-  return ownerResponse(doc, snapshot, req);
+  const [snapshot, closing] = await Promise.all([
+    decorateSnapshot(doc.snapshot, { userId: doc.userId }),
+    loadClosingAddress()
+  ]);
+  return ownerResponse(doc, snapshot, req, closing);
 }
 
 async function publicView(doc, targetUser, req) {
@@ -167,7 +204,10 @@ async function publicView(doc, targetUser, req) {
 
   const isOwner = Boolean(req.userId && String(req.userId) === String(doc.userId));
   const privileged = isOwner || Boolean(req.isAdmin);
-  const snapshot = await decorateSnapshot(doc.snapshot, { userId: doc.userId });
+  const [snapshot, closing] = await Promise.all([
+    decorateSnapshot(doc.snapshot, { userId: doc.userId }),
+    loadClosingAddress()
+  ]);
 
   return {
     id: String(doc._id),
@@ -181,6 +221,7 @@ async function publicView(doc, targetUser, req) {
     word: doc.word || DEFAULT_WORD,
     ...publicNoteFields(doc, { privileged }),
     snapshot,
+    closing: closing || null,
     share: shareInfo(doc, req)
   };
 }
