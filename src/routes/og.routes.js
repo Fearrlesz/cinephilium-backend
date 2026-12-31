@@ -15,9 +15,11 @@ const Film = require('../models/Film');
 const Review = require('../models/Review');
 const Rating = require('../models/Rating');
 const User = require('../models/User');
+const YearReview = require('../models/YearReview');
 const { renderFilmCard } = require('../services/og/filmCard');
 const { renderReviewCard } = require('../services/og/reviewCard');
 const { renderDuelCard } = require('../services/og/duelCard');
+const { renderYearReviewCard } = require('../services/og/yearReviewCard');
 const { compareRatings } = require('../utils/filmCompare');
 
 const router = express.Router();
@@ -156,6 +158,46 @@ router.get('/duel/:filmId/:aId/:bId.png', asyncHandler(async (req, res) => {
     b: { user: userB, rating: ratingB },
     comparison
   });
+  return sendPng(req, res, result);
+}));
+
+// GET /api/og/year-review/:id.png — карточка-цитата опубликованных итогов.
+// Скрытый профиль, неопубликованные итоги и неодобренные цитаты наружу не
+// отдаём: картинка публичная и кэшируется на год.
+router.get('/year-review/:id.png', asyncHandler(async (req, res) => {
+  if (!OBJECT_ID.test(String(req.params.id || ''))) {
+    throw new NotFoundError('Итоги года не найдены');
+  }
+
+  const review = await YearReview.findById(req.params.id)
+    .select('_id userId year snapshot word noteQuote noteStatus noteUpdatedAt publishedAt updatedAt')
+    .lean();
+
+  if (!review || !review.publishedAt) {
+    throw new NotFoundError('Итоги года не найдены');
+  }
+
+  const author = await User.findById(review.userId)
+    .select('_id nickname avatar privacy')
+    .lean();
+  if (!author || author.privacy?.hideProfile === true) {
+    throw new NotFoundError('Итоги года не найдены');
+  }
+
+  const approvedQuote = review.noteStatus === 'approved' ? (review.noteQuote || '') : '';
+  const topFilm = review.snapshot?.filmOfYear?.title
+    ? `Фильм года — ${review.snapshot.filmOfYear.title}`
+    : '';
+
+  const result = await renderYearReviewCard({
+    review: {
+      ...review,
+      noteQuote: approvedQuote
+    },
+    author,
+    fallbackLine: topFilm
+  });
+
   return sendPng(req, res, result);
 }));
 

@@ -6,6 +6,7 @@ const User    = require('../models/User');
 const Invite  = require('../models/Invite');
 const Comment = require('../models/Comment');
 const Review  = require('../models/Review');
+const YearReview = require('../models/YearReview');
 const Event   = require('../models/Event');
 const { authenticate, isAdmin } = require('../middleware/auth');
 const { adminSecretLimiter, writeLimiter } = require('../middleware/security');
@@ -813,6 +814,52 @@ router.post('/users/:id/reset-link', authenticate, isAdmin, asyncHandler(async (
     expiresAt,
     message: `Ссылка действует ${PASSWORD_RESET_TTL_MIN} минут и срабатывает один раз`
   });
+}));
+
+// ===== МОДЕРАЦИЯ ПИСЕМ «ИТОГОВ ГОДА» =====
+// Письмо «После титров» — UGC: до одобрения публичная страница и OG-картинка
+// показывают только слово года и цифры, без текста. Одобрение/отклонение
+// двигает noteUpdatedAt, чтобы у мессенджеров сменился URL OG-картинки.
+
+router.get('/pending/year-reviews', authenticate, isAdmin, asyncHandler(async (req, res) => {
+  const { page, limit, skip } = parsePaging(req.query);
+  const [reviews, total] = await Promise.all([
+    YearReview.find({ noteStatus: 'pending' })
+      .populate('userId', 'nickname')
+      .sort({ noteUpdatedAt: -1, updatedAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+    YearReview.countDocuments({ noteStatus: 'pending' })
+  ]);
+  res.json({ reviews, pagination: paginationMeta({ page, limit, total }) });
+}));
+
+router.put('/year-reviews/:id/approve', authenticate, isAdmin, asyncHandler(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    throw new NotFoundError('Итоги года не найдены');
+  }
+  const updated = await YearReview.findByIdAndUpdate(
+    req.params.id,
+    { $set: { noteStatus: 'approved', rejectionReason: '', noteUpdatedAt: new Date() } },
+    { new: true }
+  ).lean();
+  if (!updated) throw new NotFoundError('Итоги года не найдены');
+  res.json({ id: String(updated._id), noteStatus: updated.noteStatus });
+}));
+
+router.put('/year-reviews/:id/reject', authenticate, isAdmin, asyncHandler(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    throw new NotFoundError('Итоги года не найдены');
+  }
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 500) : '';
+  const updated = await YearReview.findByIdAndUpdate(
+    req.params.id,
+    { $set: { noteStatus: 'rejected', rejectionReason: reason, noteUpdatedAt: new Date() } },
+    { new: true }
+  ).lean();
+  if (!updated) throw new NotFoundError('Итоги года не найдены');
+  res.json({ id: String(updated._id), noteStatus: updated.noteStatus, rejectionReason: updated.rejectionReason });
 }));
 
 module.exports = router;

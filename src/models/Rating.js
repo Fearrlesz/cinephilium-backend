@@ -65,8 +65,19 @@ const ratingSchema = new mongoose.Schema({
   ip:             { type: String, default: '', select: false },
   // Когда именно поставлена vibe-оценка. Нужно для дневного капа и не
   // сбрасывается при апгрейде: создание vibe уже израсходовало слот.
-  vibeCreatedAt:  { type: Date, default: null, select: false }
+  vibeCreatedAt:  { type: Date, default: null, select: false },
+  // DECISION: «Итоги года» привязывают полную оценку к календарному году по
+  // моменту, когда она стала полной. Не createdAt: vibe мог быть поставлен в
+  // декабре, а апгрейд до полной — уже в январе. При повторном сохранении
+  // полной оценки дата не переписывается. Для старых записей бэкфилл — 014.
+  fullRatedAt:    { type: Date, default: null }
 }, { timestamps: true });
+
+ratingSchema.pre('save', function setFullRatedAt() {
+  if ((this.completeness || 'full') === 'full' && !this.fullRatedAt) {
+    this.fullRatedAt = this.isNew ? new Date() : (this.createdAt || new Date());
+  }
+});
 
 ratingSchema.pre('validate', function ensureFullScores() {
   if (this.completeness !== 'full') return;
@@ -151,6 +162,9 @@ ratingSchema.post('insertMany', function refreshFilmStats(docs) {
 });
 
 ratingSchema.index({ userId: 1, filmId: 1 }, { unique: true });
+// «Итоги года»: выборка полных оценок за диапазон года по всем пользователям
+// (персентиль активности) и по конкретному пользователю.
+ratingSchema.index({ completeness: 1, fullRatedAt: 1 });
 // DECISION: составной { filmId: 1, weight: 1 } не заводим — обоснование в
 // migrations/004-comment-review-indexes.js. filmId — ведущий ключ всех выборок
 // по фильму, а weight: { $ne: 0 } фильтрует документы, а не сужает индексный

@@ -44,9 +44,29 @@ const authenticate = async (req, res, next) => {
   }
 };
 
+// Публичные страницы (итоги года, общие ссылки) должны уметь отличить
+// владельца/админа, чтобы показать черновик или ещё не одобренный текст, но
+// без токена не падать 401. Невалидный токен просто трактуем как аноним.
+const optionalAuthenticate = async (req, _res, next) => {
+  const token = extractBearer(req);
+  if (!token) return next();
+
+  try {
+    const decoded = verifyAccessToken(token);
+    const user = await User.findById(decoded.userId).select(AUTH_USER_FIELDS);
+    if (!user) return next();
+    req.userId = user._id;
+    req.user = user;
+    req.isAdmin = user.isAdmin || false;
+  } catch {
+    // Анонимный просмотр.
+  }
+  return next();
+};
+
 const isAdmin = async (req, res, next) => {
   if (!req.isAdmin) return next(new ForbiddenError('Требуются права администратора'));
   return next();
 };
 
-module.exports = { authenticate, isAdmin };
+module.exports = { authenticate, optionalAuthenticate, isAdmin };

@@ -146,7 +146,7 @@ after(async () => {
 
 test('миграция дважды подряд не падает и пишет манифест один раз', async () => {
   const first = await runMigrations({ logger: silent });
-  assert.equal(first.length, 13);
+  assert.equal(first.length, 14);
   assert.deepEqual(
     first.map(item => item.name),
     [
@@ -162,7 +162,8 @@ test('миграция дважды подряд не падает и пишет
       '010-list-import-jobs',
       '011-list-official-index',
       '012-film-detail-level',
-      '013-film-guest-pool-indexes'
+      '013-film-guest-pool-indexes',
+      '014-rating-full-rated-at'
     ]
   );
   assert.equal(first[0].status, 'applied');
@@ -180,6 +181,7 @@ test('миграция дважды подряд не падает и пишет
   assert.equal(first[10].status, 'applied');
   assert.equal(first[11].status, 'applied');
   assert.equal(first[12].status, 'applied');
+  assert.equal(first[13].status, 'applied');
 
   const second = await runMigrations({ logger: silent });
   assert.ok(
@@ -283,7 +285,7 @@ test('004 не удаляет индексы, которых нет в схем�
 
 test('dry-run не создаёт индексы и не пишет манифест', async () => {
   const results = await runMigrations({ dryRun: true, logger: silent });
-  assert.equal(results.length, 13);
+  assert.equal(results.length, 14);
   assert.ok(results.every(item => item.status === 'dry-run'));
   assert.equal(results[0].status, 'dry-run');
   assert.equal(results[1].status, 'dry-run');

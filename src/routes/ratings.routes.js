@@ -378,6 +378,11 @@ router.post('/', attachRecommendationInvalidation, writeLimiter, ratingLimiter, 
     const weight = existing && typeof existing.weight === 'number'
       ? existing.weight
       : trustWeight;
+    // Первая полная оценка (новая или апгрейд vibe→full) получает текущий
+    // момент. Правка уже полной оценки не переносит её в другой год.
+    const fullRatedAt = existing && (existing.completeness || 'full') === 'full'
+      ? (existing.fullRatedAt || existing.createdAt || new Date())
+      : new Date();
 
     const fullUpdate = {
       $set: {
@@ -388,6 +393,7 @@ router.post('/', attachRecommendationInvalidation, writeLimiter, ratingLimiter, 
         vibe: effectiveVibe,
         technicalScore,
         combinedScore,
+        fullRatedAt,
         textReview: textReview || '',
         // Анти-накрутка: вес существующей записи не пересчитываем,
         // иначе помеченная оценка могла бы «ожиреть» при апдейте.
